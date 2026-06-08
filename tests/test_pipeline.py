@@ -1,0 +1,260 @@
+
+import pytest
+
+from domain import Book, Chapter
+from pipeline import BookCorrectionPipeline
+
+
+class TestBookCorrectionPipeline:
+    @pytest.fixture
+    def mock_correction(self, mocker):
+        return mocker.MagicMock(spec=["correct"])
+
+    @pytest.fixture
+    def mock_review(self, mocker):
+        return mocker.MagicMock(spec=["review", "re_correct", "check_fidelity"])
+
+    @pytest.fixture
+    def mock_repo(self, mocker):
+        return mocker.MagicMock(spec=["save_copy", "replace_chapter_html"])
+
+    @pytest.fixture
+    def pipeline(self, mock_correction, mock_review, mock_repo):
+        return BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir="/output",
+        )
+
+    @pytest.fixture
+    def book(self):
+        book = Book()
+        book.source_epub = "test.epub"
+        book.chapters = [
+            Chapter(["ch1p1", "ch1p2"], "ch1.xhtml"),
+            Chapter(["ch2p1", "ch2p2"], "ch2.xhtml"),
+        ]
+        return book
+
+    def test_run_basic(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import FidelityCheck, ReviewVerdict
+
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        pipeline.run(book)
+
+        assert mock_correction.correct.call_count == 2
+        assert mock_review.review.call_count == 2
+        assert mock_review.check_fidelity.call_count == 2
+        assert mock_repo.replace_chapter_html.call_count == 2
+
+    def test_run_no_opinion(self, mock_correction, mock_review, mock_repo, book):
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=True,
+            output_dir="/output",
+        )
+
+        pipeline.run(book)
+
+        assert mock_correction.correct.call_count == 2
+        mock_review.review.assert_not_called()
+        assert mock_repo.replace_chapter_html.call_count == 2
+
+    def test_run_with_range(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import FidelityCheck, ReviewVerdict
+
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        pipeline.run(book, initial=0, final=1)
+
+        assert mock_correction.correct.call_count == 1
+        mock_repo.replace_chapter_html.assert_called_once()
+
+    def test_run_re_correct_on_original(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import FidelityCheck, ReviewVerdict
+
+        # First review says TEXT_A, second says TEXT_B
+        mock_review.review.side_effect = [
+            ReviewVerdict(
+                better="TEXT_A",
+                reasoning="Try again.",
+                text_a_quality="Good",
+                text_b_quality="Poor",
+                comparison="Worse.",
+                recommendation="Preserve tone.",
+            ),
+            ReviewVerdict(
+                better="TEXT_B",
+                reasoning="Better now.",
+                text_a_quality="Poor",
+                text_b_quality="Good",
+                comparison="Better.",
+                recommendation="Improve flow.",
+            ),
+        ]
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        pipeline.run(book, initial=0, final=1)
+
+        # correct is called once by the thread pool; re_correct handles retries
+        assert mock_correction.correct.call_count == 1
+        mock_review.re_correct.assert_called_once_with(book.chapters[0], "Preserve tone.")
+
+    def test_run_keeps_corrected_after_three_attempts(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import ReviewVerdict
+
+        # Always says TEXT_A
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_A",
+            reasoning="Still bad.",
+            text_a_quality="Good",
+            text_b_quality="Poor",
+            comparison="Worse.",
+            recommendation="Preserve tone.",
+        )
+
+        pipeline.run(book, initial=0, final=1)
+
+        # correct called once by thread pool; 2 re-corrections via re_correct
+        assert mock_correction.correct.call_count == 1
+        assert mock_review.re_correct.call_count == 2
+        assert mock_review.review.call_count == 3
+        mock_repo.replace_chapter_html.assert_called_once()
+
+    def test_run_fidelity_issues_trigger_re_correction(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import FidelityCheck, ReviewVerdict
+
+        # Blind review likes corrected, but fidelity fails then passes
+        mock_review.review.side_effect = [
+            ReviewVerdict(
+                better="TEXT_B",
+                reasoning="Good.",
+                text_a_quality="Poor",
+                text_b_quality="Good",
+                comparison="Better.",
+                recommendation="Improve flow.",
+            ),
+            ReviewVerdict(
+                better="TEXT_B",
+                reasoning="Good.",
+                text_a_quality="Poor",
+                text_b_quality="Good",
+                comparison="Better.",
+                recommendation="Improve flow.",
+            ),
+        ]
+        mock_review.check_fidelity.side_effect = [
+            FidelityCheck(has_issues=True, issues="Names changed.", recommendation="Restore names."),
+            FidelityCheck(has_issues=False, issues="", recommendation=""),
+        ]
+
+        pipeline.run(book, initial=0, final=1)
+
+        assert mock_correction.correct.call_count == 1
+        assert mock_review.review.call_count == 2
+        assert mock_review.check_fidelity.call_count == 2
+        mock_review.re_correct.assert_called_once_with(book.chapters[0], "Restore names.")
+        mock_repo.replace_chapter_html.assert_called_once()
+
+    def test_run_fidelity_issues_exhausted(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from models import FidelityCheck, ReviewVerdict
+
+        # Blind review always likes corrected, but fidelity always fails
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=True, issues="Omissions.", recommendation="Restore omitted content.")
+
+        pipeline.run(book, initial=0, final=1)
+
+        assert mock_correction.correct.call_count == 1
+        assert mock_review.review.call_count == 3
+        assert mock_review.check_fidelity.call_count == 3
+        assert mock_review.re_correct.call_count == 2
+        mock_repo.replace_chapter_html.assert_called_once()
+
+    def test_run_invalid_initial_negative(self, pipeline, book):
+        with pytest.raises(ValueError, match="Initial chapter out of range"):
+            pipeline.run(book, initial=-1)
+
+    def test_run_invalid_initial_too_large(self, pipeline, book):
+        with pytest.raises(ValueError, match="Initial chapter out of range"):
+            pipeline.run(book, initial=10)
+
+    def test_run_invalid_final_negative(self, pipeline, book):
+        with pytest.raises(ValueError, match="Final chapter out of range"):
+            pipeline.run(book, final=-1)
+
+    def test_run_invalid_final_too_large(self, pipeline, book):
+        with pytest.raises(ValueError, match="Final chapter out of range"):
+            pipeline.run(book, final=10)
+
+    def test_run_final_less_than_initial(self, pipeline, book):
+        with pytest.raises(ValueError, match="Final must be >= initial"):
+            pipeline.run(book, initial=2, final=1)
+
+    def test_run_no_fidelity(self, mock_correction, mock_review, mock_repo, book):
+        from models import ReviewVerdict
+
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=False,
+            output_dir="/output",
+        )
+
+        pipeline.run(book, initial=0, final=1)
+
+        assert mock_correction.correct.call_count == 1
+        assert mock_review.review.call_count == 1
+        mock_review.check_fidelity.assert_not_called()
+        mock_repo.replace_chapter_html.assert_called_once()
+
+    def test_run_empty_book(self, pipeline):
+        empty_book = Book()
+        empty_book.source_epub = "empty.epub"
+        pipeline.run(empty_book)
+        mock_correction = pipeline._correction
+        mock_correction.correct.assert_not_called()

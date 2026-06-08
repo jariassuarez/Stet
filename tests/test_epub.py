@@ -1,0 +1,182 @@
+
+import pytest
+
+from domain import Book, Chapter
+from epub import ChapterExtractor, ChapterHtmlSerializer, EpubParser
+
+
+class TestChapterExtractor:
+    def test_extracts_paragraphs(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html>
+<body>
+<p>First paragraph.</p>
+<p>Second paragraph.</p>
+</body>
+</html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file), "test.html")
+        assert chapter.paragraphs == ["First paragraph.", "Second paragraph."]
+        assert chapter.source_path == "test.html"
+
+    def test_removes_scripts_and_styles(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html>
+<body>
+<p>Valid paragraph.</p>
+<script>alert('bad')</script>
+<style>.red{color:red}</style>
+<noscript>No script</noscript>
+<p>Another valid.</p>
+</body>
+</html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file))
+        assert "alert" not in " ".join(chapter.paragraphs)
+        assert ".red" not in " ".join(chapter.paragraphs)
+        assert chapter.paragraphs == ["Valid paragraph.", "Another valid."]
+
+    def test_replaces_br_with_newline(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html>
+<body>
+<p>Line one<br/>Line two</p>
+</body>
+</html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file))
+        # <br/> is replaced with \n, then text is split on newlines
+        assert "Line one" in chapter.paragraphs
+        assert "Line two" in chapter.paragraphs
+
+    def test_appends_newline_to_block_tags(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html>
+<body>
+<div>Block one</div>
+<div>Block two</div>
+</body>
+</html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file))
+        assert "Block one" in chapter.paragraphs
+        assert "Block two" in chapter.paragraphs
+
+    def test_empty_html(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html><body></body></html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file))
+        assert chapter.paragraphs == []
+
+    def test_no_body_tag(self, tmp_path):
+        html_file = tmp_path / "test.html"
+        html_file.write_text("""<!DOCTYPE html>
+<html>
+<p>Standalone paragraph.</p>
+</html>""", encoding="utf-8")
+
+        chapter = ChapterExtractor.from_html(str(html_file))
+        assert chapter.paragraphs == ["Standalone paragraph."]
+
+
+class TestChapterHtmlSerializer:
+    def test_serialize_corrected(self):
+        chapter = Chapter(["p1", "p2"], "ch.xhtml")
+        chapter.corrected = ["c1", "c2"]
+        html = ChapterHtmlSerializer.serialize(chapter)
+        assert "<p>c1</p>" in html
+        assert "<p>c2</p>" in html
+        assert "p1" not in html
+
+    def test_serialize_fallback_to_original(self):
+        chapter = Chapter(["p1", "p2"], "ch.xhtml")
+        html = ChapterHtmlSerializer.serialize(chapter)
+        assert "<p>p1</p>" in html
+        assert "<p>p2</p>" in html
+
+    def test_escapes_html_entities(self):
+        chapter = Chapter(["5 < 10 & 10 > 5"])
+        html = ChapterHtmlSerializer.serialize(chapter)
+        assert "5 &lt; 10 &amp; 10 &gt; 5" in html
+
+    def test_output_structure(self):
+        chapter = Chapter(["hello"])
+        html = ChapterHtmlSerializer.serialize(chapter)
+        assert html.startswith("<!DOCTYPE html>")
+        assert '<html xmlns="http://www.w3.org/1999/xhtml">' in html
+        assert '<meta charset="utf-8"/>' in html
+        assert "<body>" in html
+        assert "</html>" in html
+
+
+class TestEpubParser:
+    def test_parse_minimal_epub(self, minimal_epub_path):
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+
+        assert isinstance(book, Book)
+        assert book.source_epub == minimal_epub_path
+        assert len(book.chapters) == 2
+
+    def test_chapter_content(self, minimal_epub_path):
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+
+        ch1 = book.chapters[0]
+        assert ch1.source_path == "OEBPS/chapter1.xhtml"
+        assert "It was a dark and stormy night." in ch1.paragraphs
+        assert "The wind howled through the trees." in ch1.paragraphs
+
+        ch2 = book.chapters[1]
+        assert ch2.source_path == "OEBPS/chapter2.xhtml"
+        assert "The morning sun revealed the truth." in ch2.paragraphs
+        assert "Hidden treasure was found." in ch2.paragraphs
+        # script content should be stripped
+        assert not any("alert" in p for p in ch2.paragraphs)
+        # empty paragraphs should be filtered
+        assert not any(p.strip() == "" for p in ch2.paragraphs)
+
+    def test_fallback_without_spine(self, epub_without_spine):
+        parser = EpubParser()
+        book = parser.parse(epub_without_spine)
+        assert len(book.chapters) == 1
+        assert book.chapters[0].paragraphs == ["Standalone page."]
+
+    def test_parse_nonexistent_file(self):
+        parser = EpubParser()
+        with pytest.raises(FileNotFoundError):
+            parser.parse("/nonexistent/file.epub")
+
+    def test_find_opf_path_invalid_xml(self, tmp_path):
+        parser = EpubParser()
+        bad_xml = tmp_path / "bad.xml"
+        bad_xml.write_text("not xml")
+        assert parser._find_opf_path(str(bad_xml)) is None
+
+    def test_find_opf_path_no_rootfile(self, tmp_path):
+        parser = EpubParser()
+        xml = tmp_path / "container.xml"
+        xml.write_text('<?xml version="1.0"?><container></container>')
+        assert parser._find_opf_path(str(xml)) is None
+
+    def test_parse_opf_invalid_xml(self, tmp_path):
+        parser = EpubParser()
+        bad_opf = tmp_path / "bad.opf"
+        bad_opf.write_text("not xml")
+        manifest, spine = parser._parse_opf(str(bad_opf))
+        assert manifest == {}
+        assert spine == []
+
+    def test_parse_opf_no_manifest_or_spine(self, tmp_path):
+        parser = EpubParser()
+        opf = tmp_path / "content.opf"
+        opf.write_text('<?xml version="1.0"?><package></package>')
+        manifest, spine = parser._parse_opf(str(opf))
+        assert manifest == {}
+        assert spine == []

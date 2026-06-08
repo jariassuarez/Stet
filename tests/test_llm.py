@@ -1,0 +1,268 @@
+import json
+from unittest.mock import MagicMock
+
+import pytest
+from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
+
+from llm import OpenAILLMClient, retry_api_call
+from models import CorrectedChapter, FidelityCheck, ReviewVerdict
+
+
+class TestRetryApiCall:
+    def test_success_no_retry(self, mocker):
+        def mock_func(arg):
+            return "success"
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        result = decorated("arg")
+        assert result == "success"
+
+    def test_retry_on_connection_error(self, mocker):
+        call_count = 0
+        def mock_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise APIConnectionError(request=MagicMock())
+            return "success"
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        mocker.patch("llm.time.sleep")
+        result = decorated()
+        assert result == "success"
+        assert call_count == 2
+
+    def test_retry_on_timeout_error(self, mocker):
+        call_count = 0
+        def mock_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise APITimeoutError(request=MagicMock())
+            return "success"
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        mocker.patch("llm.time.sleep")
+        result = decorated()
+        assert result == "success"
+        assert call_count == 2
+
+    def test_retry_on_rate_limit(self, mocker):
+        call_count = 0
+        def mock_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RateLimitError("rate limit", response=MagicMock(), body=None)
+            return "success"
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        mocker.patch("llm.time.sleep")
+        result = decorated()
+        assert result == "success"
+        assert call_count == 2
+
+    def test_retry_on_api_error_502(self, mocker):
+        call_count = 0
+        def mock_func():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                exc = APIError("bad gateway", request=MagicMock(), body=None)
+                exc.status_code = 502
+                raise exc
+            return "success"
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        mocker.patch("llm.time.sleep")
+        result = decorated()
+        assert result == "success"
+        assert call_count == 2
+
+    def test_no_retry_on_api_error_400(self, mocker):
+        def mock_func():
+            exc = APIError("bad request", request=MagicMock(), body=None)
+            exc.status_code = 400
+            raise exc
+        decorated = retry_api_call(max_retries=3)(mock_func)
+        with pytest.raises(APIError):
+            decorated()
+
+    def test_exhausts_retries(self, mocker):
+        call_count = 0
+        def mock_func():
+            nonlocal call_count
+            call_count += 1
+            raise APIConnectionError(request=MagicMock())
+        decorated = retry_api_call(max_retries=2)(mock_func)
+        mocker.patch("llm.time.sleep")
+        with pytest.raises(APIConnectionError):
+            decorated()
+        assert call_count == 2
+
+
+class TestOpenAILLMClient:
+    @pytest.fixture
+    def mock_openai(self, mocker):
+        return mocker.patch("llm.OpenAI")
+
+    @pytest.fixture
+    def client(self, mock_openai):
+        return OpenAILLMClient(base_url="http://test", api_key="key", model="test-model")
+
+    def _make_parsed_message(self, parsed):
+        msg = MagicMock()
+        msg.parsed = parsed
+        msg.content = None
+        return msg
+
+    def _make_content_message(self, content):
+        msg = MagicMock()
+        msg.parsed = None
+        msg.content = content
+        return msg
+
+    def test_correct_parsed_response(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_parsed_message(
+            CorrectedChapter(paragraphs=["corrected1", "corrected2"])
+        )
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.correct("original text")
+        assert result == ["corrected1", "corrected2"]
+
+    def test_correct_fallback_json(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_content_message(
+            json.dumps({"paragraphs": ["p1", "p2"]})
+        )
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.correct("original text")
+        assert result == ["p1", "p2"]
+
+    def test_correct_empty_response(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        msg = MagicMock()
+        msg.parsed = None
+        msg.content = None
+        mock_response.choices[0].message = msg
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.correct("original text")
+        assert result == []
+
+    def test_correct_invalid_json_fallback(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_content_message("not json")
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        with pytest.raises(RuntimeError, match="Failed to parse correction response"):
+            client.correct("original text")
+
+    def test_review_parsed_response(self, client, mock_openai):
+        verdict = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Better flow.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Improved.",
+            recommendation="Improve transitions.",
+        )
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_parsed_message(verdict)
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.review("text_a", "text_b")
+        assert result.better == "TEXT_B"
+        assert result.reasoning == "Better flow."
+
+    def test_review_fallback_json(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_content_message(
+            json.dumps({
+                "better": "TEXT_A",
+                "reasoning": "Worse.",
+                "text_a_quality": "Good",
+                "text_b_quality": "Poor",
+                "comparison": "Worse.",
+                "recommendation": "Preserve tone.",
+            })
+        )
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.review("text_a", "text_b")
+        assert result.better == "TEXT_A"
+
+    def test_review_empty_response(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        msg = MagicMock()
+        msg.parsed = None
+        msg.content = None
+        mock_response.choices[0].message = msg
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        with pytest.raises(RuntimeError, match="Review response contained no content"):
+            client.review("text_a", "text_b")
+
+    def test_check_fidelity_parsed_response(self, client, mock_openai):
+        check = FidelityCheck(has_issues=True, issues="Names changed.", recommendation="Restore original names.")
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_parsed_message(check)
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.check_fidelity("original", "corrected")
+        assert result.has_issues is True
+        assert result.issues == "Names changed."
+        assert result.recommendation == "Restore original names."
+
+    def test_check_fidelity_fallback_json(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_content_message(
+            json.dumps({"has_issues": False, "issues": "", "recommendation": ""})
+        )
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.check_fidelity("original", "corrected")
+        assert result.has_issues is False
+        assert result.issues == ""
+
+    def test_check_fidelity_empty_response(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        msg = MagicMock()
+        msg.parsed = None
+        msg.content = None
+        mock_response.choices[0].message = msg
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        with pytest.raises(RuntimeError, match="Fidelity check response contained no content"):
+            client.check_fidelity("original", "corrected")
+
+    def test_correct_with_feedback_parsed(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message = self._make_parsed_message(
+            CorrectedChapter(paragraphs=["fixed"])
+        )
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.correct_with_feedback("text", "feedback")
+        assert result == ["fixed"]
+
+    def test_correct_with_feedback_empty(self, client, mock_openai):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        msg = MagicMock()
+        msg.parsed = None
+        msg.content = None
+        mock_response.choices[0].message = msg
+        mock_openai.return_value.beta.chat.completions.parse.return_value = mock_response
+
+        result = client.correct_with_feedback("text", "feedback")
+        assert result == []

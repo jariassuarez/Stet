@@ -1,0 +1,242 @@
+import os
+import zipfile
+from unittest.mock import MagicMock
+
+from epub import EpubParser
+from pipeline import BookCorrectionPipeline
+from repository import EpubRepository
+from services import CorrectionService, ReviewService
+
+
+class TestFullPipeline:
+    def test_end_to_end_with_mock_llm(self, minimal_epub_path, tmp_path):
+        """Test the full pipeline with a real EPUB and mocked LLM."""
+        from models import FidelityCheck, ReviewVerdict
+
+        # Parse the real EPUB
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+        assert len(book.chapters) == 2
+
+        # Mock LLM
+        mock_llm = MagicMock()
+        mock_llm.correct.side_effect = [
+            ["It was a bright and sunny morning."],
+            ["The evening stars revealed the secret."],
+        ]
+        mock_llm.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Improved.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_llm.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        # Build services
+        correction = CorrectionService(mock_llm)
+        review = ReviewService(mock_llm, mock_llm)
+        repo = EpubRepository()
+
+        output_dir = str(tmp_path / "output")
+        saved = repo.save_copy(book, output_dir)
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=correction,
+            review_service=review,
+            repository=repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir=output_dir,
+        )
+
+        pipeline.run(book)
+
+        # Verify output EPUB exists
+        assert os.path.exists(saved)
+
+        # Verify chapters were updated inside the EPUB
+        with zipfile.ZipFile(saved, "r") as zf:
+            ch1 = zf.read("OEBPS/chapter1.xhtml").decode("utf-8")
+            ch2 = zf.read("OEBPS/chapter2.xhtml").decode("utf-8")
+
+        assert "It was a bright and sunny morning." in ch1
+        assert "The evening stars revealed the secret." in ch2
+        assert "dark and stormy" not in ch1
+
+    def test_end_to_end_no_opinion(self, minimal_epub_path, tmp_path):
+        """Test pipeline without review step."""
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+
+        mock_llm = MagicMock()
+        mock_llm.correct.side_effect = [
+            ["Fixed chapter 1."],
+            ["Fixed chapter 2."],
+        ]
+
+        correction = CorrectionService(mock_llm)
+        review = ReviewService(mock_llm, mock_llm)
+        repo = EpubRepository()
+
+        output_dir = str(tmp_path / "output")
+        repo.save_copy(book, output_dir)
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=correction,
+            review_service=review,
+            repository=repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=True,
+            output_dir=output_dir,
+        )
+
+        pipeline.run(book)
+
+        mock_llm.review.assert_not_called()
+
+        output_epub = os.path.join(output_dir, "minimal.epub")
+        with zipfile.ZipFile(output_epub, "r") as zf:
+            ch1 = zf.read("OEBPS/chapter1.xhtml").decode("utf-8")
+        assert "Fixed chapter 1." in ch1
+
+    def test_end_to_end_with_re_correction(self, minimal_epub_path, tmp_path):
+        """Test that re-correction happens when review says TEXT_A."""
+        from models import ReviewVerdict
+
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+
+        mock_llm = MagicMock()
+        mock_llm.correct.return_value = ["First attempt."]
+        mock_llm.correct_with_feedback.return_value = ["Second attempt."]
+        mock_llm.review.return_value = ReviewVerdict(
+            better="TEXT_A",
+            reasoning="Names were changed.",
+            text_a_quality="Good",
+            text_b_quality="Poor",
+            comparison="Worse.",
+            recommendation="Preserve original names.",
+        )
+
+        correction = CorrectionService(mock_llm)
+        review = ReviewService(mock_llm, mock_llm)
+        repo = EpubRepository()
+
+        output_dir = str(tmp_path / "output")
+        repo.save_copy(book, output_dir)
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=correction,
+            review_service=review,
+            repository=repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir=output_dir,
+        )
+
+        # Run only first chapter to keep test focused
+        pipeline.run(book, initial=0, final=1)
+
+        # Review always says ORIGINAL, so 2 re-corrections happen before giving up
+        assert mock_llm.correct_with_feedback.call_count == 2
+
+    def test_epub_roundtrip_structure_preserved(self, minimal_epub_path, tmp_path):
+        """Ensure the output EPUB preserves non-chapter files."""
+        from models import FidelityCheck, ReviewVerdict
+
+        parser = EpubParser()
+        book = parser.parse(minimal_epub_path)
+
+        mock_llm = MagicMock()
+        mock_llm.correct.side_effect = [
+            ["Updated."],
+            ["Updated too."],
+        ]
+        mock_llm.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Fine.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_llm.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        correction = CorrectionService(mock_llm)
+        review = ReviewService(mock_llm, mock_llm)
+        repo = EpubRepository()
+
+        output_dir = str(tmp_path / "output")
+        repo.save_copy(book, output_dir)
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=correction,
+            review_service=review,
+            repository=repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir=output_dir,
+        )
+        pipeline.run(book)
+
+        output_epub = os.path.join(output_dir, "minimal.epub")
+        with zipfile.ZipFile(output_epub, "r") as zf:
+            names = zf.namelist()
+            assert "mimetype" in names
+            assert "META-INF/container.xml" in names
+            assert "OEBPS/content.opf" in names
+
+    def test_fixture_epub_from_file(self, fixtures_dir, tmp_path):
+        """Test using the pre-built fixture EPUB file."""
+        from models import FidelityCheck, ReviewVerdict
+
+        epub_path = os.path.join(fixtures_dir, "minimal.epub")
+        assert os.path.exists(epub_path), "Fixture EPUB should exist"
+
+        parser = EpubParser()
+        book = parser.parse(epub_path)
+        assert len(book.chapters) == 2
+
+        mock_llm = MagicMock()
+        mock_llm.correct.side_effect = [
+            ["Fixture chapter 1 corrected."],
+            ["Fixture chapter 2 corrected."],
+        ]
+        mock_llm.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_llm.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+
+        correction = CorrectionService(mock_llm)
+        review = ReviewService(mock_llm, mock_llm)
+        repo = EpubRepository()
+
+        output_dir = str(tmp_path / "fixture_output")
+        repo.save_copy(book, output_dir)
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=correction,
+            review_service=review,
+            repository=repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir=output_dir,
+        )
+        pipeline.run(book)
+
+        output_epub = os.path.join(output_dir, "minimal.epub")
+        with zipfile.ZipFile(output_epub, "r") as zf:
+            ch1 = zf.read("OEBPS/chapter1.xhtml").decode("utf-8")
+        assert "Fixture chapter 1 corrected." in ch1

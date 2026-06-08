@@ -1,0 +1,36 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Coverage
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv
+
+# Books
+books/*
+output/*
+
+# Models
+models/*
+
+# env files
+.env
+.env.local
+.env.*.local
+
+# Other
+TODO
+AGENTS.md
+.vscode
