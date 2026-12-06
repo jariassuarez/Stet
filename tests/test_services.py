@@ -1,8 +1,6 @@
-
-
-from domain import Chapter
-from models import FidelityCheck, ReviewVerdict
-from services import CorrectionService, ReviewService
+from stet.domain import Chapter
+from stet.models import FidelityCheck, ReviewVerdict
+from stet.services import CorrectionService, ReviewService
 
 
 class TestCorrectionService:
@@ -29,6 +27,19 @@ class TestCorrectionService:
 
         mock_llm.correct.assert_called_once_with("")
         assert chapter.corrected == []
+
+    def test_correct_with_feedback(self, mocker):
+        mock_editor = mocker.MagicMock()
+        mock_editor.correct_with_feedback.return_value = ["revised"]
+
+        service = CorrectionService(mock_editor)
+        chapter = Chapter(["orig1", "orig2"], "ch.xhtml")
+        chapter.corrected = ["bad1", "bad2"]
+
+        service.correct_with_feedback(chapter, "Keep names.")
+
+        mock_editor.correct_with_feedback.assert_called_once_with("orig1\n\norig2", "Keep names.")
+        assert chapter.corrected == ["revised"]
 
 
 class TestReviewService:
@@ -102,17 +113,10 @@ class TestReviewService:
         mock_fidelity.check_fidelity.assert_called_once_with("orig1", "")
         assert result is expected
 
-    def test_re_correct(self, mocker):
-        mock_reviewer = mocker.MagicMock()
-        mock_reviewer.correct_with_feedback.return_value = ["revised"]
 
-        service = ReviewService(mock_reviewer)
-        chapter = Chapter(["orig1", "orig2"], "ch.xhtml")
-        chapter.corrected = ["bad1", "bad2"]
+def test_fidelity_preserves_detailed_issue(mocker):
+    llm = mocker.MagicMock()
+    issue = FidelityCheck(has_issues=True, issues="A name was changed. " * 8, recommendation="Restore the name.")
+    llm.check_fidelity.return_value = issue
 
-        service.re_correct(chapter, "Keep names.")
-
-        mock_reviewer.correct_with_feedback.assert_called_once_with(
-            "orig1\n\norig2", "Keep names."
-        )
-        assert chapter.corrected == ["revised"]
+    assert ReviewService(llm).check_fidelity(Chapter(["Original"])) is issue

@@ -1,20 +1,22 @@
-
 import pytest
 
-from domain import Book, Chapter
-from epub import ChapterExtractor, ChapterHtmlSerializer, EpubParser
+from stet.domain import Book, Chapter
+from stet.epub import ChapterExtractor, ChapterHtmlSerializer, EpubParser
 
 
 class TestChapterExtractor:
     def test_extracts_paragraphs(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
+        html_file.write_text(
+            """<!DOCTYPE html>
 <html>
 <body>
 <p>First paragraph.</p>
 <p>Second paragraph.</p>
 </body>
-</html>""", encoding="utf-8")
+</html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file), "test.html")
         assert chapter.paragraphs == ["First paragraph.", "Second paragraph."]
@@ -22,7 +24,8 @@ class TestChapterExtractor:
 
     def test_removes_scripts_and_styles(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
+        html_file.write_text(
+            """<!DOCTYPE html>
 <html>
 <body>
 <p>Valid paragraph.</p>
@@ -31,7 +34,9 @@ class TestChapterExtractor:
 <noscript>No script</noscript>
 <p>Another valid.</p>
 </body>
-</html>""", encoding="utf-8")
+</html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file))
         assert "alert" not in " ".join(chapter.paragraphs)
@@ -40,12 +45,15 @@ class TestChapterExtractor:
 
     def test_replaces_br_with_newline(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
+        html_file.write_text(
+            """<!DOCTYPE html>
 <html>
 <body>
 <p>Line one<br/>Line two</p>
 </body>
-</html>""", encoding="utf-8")
+</html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file))
         # <br/> is replaced with \n, then text is split on newlines
@@ -54,13 +62,16 @@ class TestChapterExtractor:
 
     def test_appends_newline_to_block_tags(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
+        html_file.write_text(
+            """<!DOCTYPE html>
 <html>
 <body>
 <div>Block one</div>
 <div>Block two</div>
 </body>
-</html>""", encoding="utf-8")
+</html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file))
         assert "Block one" in chapter.paragraphs
@@ -68,18 +79,24 @@ class TestChapterExtractor:
 
     def test_empty_html(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
-<html><body></body></html>""", encoding="utf-8")
+        html_file.write_text(
+            """<!DOCTYPE html>
+<html><body></body></html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file))
         assert chapter.paragraphs == []
 
     def test_no_body_tag(self, tmp_path):
         html_file = tmp_path / "test.html"
-        html_file.write_text("""<!DOCTYPE html>
+        html_file.write_text(
+            """<!DOCTYPE html>
 <html>
 <p>Standalone paragraph.</p>
-</html>""", encoding="utf-8")
+</html>""",
+            encoding="utf-8",
+        )
 
         chapter = ChapterExtractor.from_html(str(html_file))
         assert chapter.paragraphs == ["Standalone paragraph."]
@@ -180,3 +197,36 @@ class TestEpubParser:
         manifest, spine = parser._parse_opf(str(opf))
         assert manifest == {}
         assert spine == []
+
+
+def test_spine_resolves_escaped_paths_and_skips_duplicate_and_navigation_entries(tmp_path):
+    import zipfile
+
+    book = tmp_path / "escaped.epub"
+    with zipfile.ZipFile(book, "w") as archive:
+        archive.writestr("META-INF/container.xml", '<container><rootfile full-path="package/book.opf"/></container>')
+        archive.writestr(
+            "package/book.opf",
+            """<package>
+            <manifest>
+              <item id="nav" href="toc.xhtml" properties="nav"/>
+              <item id="one" href="../text/Part%20%231.xhtml#top"/>
+              <item id="external" href="https://example.test/other.xhtml"/>
+              <item id="two" href="../text/Part%202.xhtml"/>
+            </manifest>
+            <spine>
+              <itemref idref="two"/><itemref idref="nav"/><itemref idref="external"/>
+              <itemref idref="one"/><itemref idref="two"/>
+            </spine>
+            </package>""",
+        )
+        for name in ("package/toc.xhtml", "text/Part #1.xhtml", "text/Part 2.xhtml"):
+            archive.writestr(name, "<html><body><p>Text</p></body></html>")
+
+    chapters = EpubParser().parse(str(book)).chapters
+    assert [chapter.source_path for chapter in chapters] == ["text/Part 2.xhtml", "text/Part #1.xhtml"]
+
+
+def test_empty_legacy_html_is_an_empty_chapter():
+    chapter = ChapterExtractor.from_bytes(b"", "empty.html", "empty.html")
+    assert chapter.paragraphs == []

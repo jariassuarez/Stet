@@ -1,60 +1,93 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "Stet"
+name = "stet"
 version = "0.1.0"
-description = "EPUB book corrector using LLMs for translation cleanup"
+description = "Edit translated EPUBs with OpenAI-compatible language models"
 readme = "README.md"
 requires-python = ">=3.12"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Topic :: Text Processing",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-    "beautifulsoup4>=4.12",
-    "openai>=1.60",
+    "lxml>=6.0",
+    "openai>=2.0,<3",
     "pydantic>=2.0",
     "python-dotenv>=1.0",
 ]
 
-[project.optional-dependencies]
+[project.urls]
+Homepage = "https://github.com/jariassuarez/Stet"
+Documentation = "https://github.com/jariassuarez/Stet/tree/main/docs"
+Repository = "https://github.com/jariassuarez/Stet"
+Issues = "https://github.com/jariassuarez/Stet/issues"
+
+[project.scripts]
+stet = "stet.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["stet"]
+namespaces = false
+
+[tool.setuptools.package-data]
+stet = ["py.typed"]
+
+[dependency-groups]
 dev = [
-    "ruff>=0.6.0",
+    "httpx>=0.28.1",
+    "lxml-stubs>=0.5",
+    "pytest>=9.0.3",
+    "pytest-mock>=3.15.1",
+    "pytest-cov>=7.0",
+    "mypy==2.1.0",
+    "pre-commit>=4.0",
+    "ruff==0.15.16",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-ra --strict-config --strict-markers --cov --cov-report=term-missing -m 'not slow and not benchmark and not external'"
+markers = [
+    "unit: fast, deterministic unit test",
+    "integration: exercises multiple components with local fixtures or mocks",
+    "external: requires a live service or network",
+    "slow: takes substantially longer than a standard test",
+    "benchmark: performance or scale benchmark",
+]
+
+[tool.coverage.run]
+source = ["stet"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 75
+show_missing = true
+skip_covered = false
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/stet", "src/main.py"]
+strict = true
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+src = ["src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
+select = ["B", "C4", "E", "F", "I", "N", "SIM", "UP", "W"]
 ignore = ["E501"]
 
-[tool.pytest.ini_options]
-pythonpath = ["src"]
-testpaths = ["tests"]
-addopts = "--cov=src --cov-report=term-missing"
-
-[tool.ruff.lint.pydocstyle]
-convention = "google"
-
-[tool.mypy]
-python_version = "3.12"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-check_untyped_defs = true
-ignore_missing_imports = true
-
-[tool.coverage.run]
-source = ["src"]
-branch = true
-
-[tool.coverage.report]
-skip_covered = false
-show_missing = true
-fail_under = 0
-
-[dependency-groups]
-dev = [
-    "pytest>=9.0.3",
-    "pytest-mock>=3.15.1",
-    "pytest-cov>=6.0",
-    "mypy>=1.14",
-    "ruff>=0.6.0",
-]
+[tool.uv]
+required-version = ">=0.11.0"

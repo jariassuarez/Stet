@@ -1,4 +1,4 @@
-from utils import batch_paragraphs, estimate_tokens, natural_sort_key
+from stet.utils import batch_paragraphs, estimate_tokens, natural_sort_key
 
 
 def test_natural_sort_key_numeric():

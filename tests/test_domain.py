@@ -1,4 +1,4 @@
-from domain import Book, Chapter
+from stet.domain import Book, Chapter
 
 
 def test_chapter_init():

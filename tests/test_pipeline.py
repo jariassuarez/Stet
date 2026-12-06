@@ -1,22 +1,28 @@
-
 import pytest
 
-from domain import Book, Chapter
-from pipeline import BookCorrectionPipeline
+from stet.domain import Book, Chapter
+from stet.pipeline import BookCorrectionPipeline
 
 
 class TestBookCorrectionPipeline:
     @pytest.fixture
     def mock_correction(self, mocker):
-        return mocker.MagicMock(spec=["correct"])
+        service = mocker.MagicMock(spec=["correct", "correct_with_feedback"])
+
+        def correct(chapter, *args):
+            chapter.corrected = chapter.paragraphs.copy()
+
+        service.correct.side_effect = correct
+        service.correct_with_feedback.side_effect = correct
+        return service
 
     @pytest.fixture
     def mock_review(self, mocker):
-        return mocker.MagicMock(spec=["review", "re_correct", "check_fidelity"])
+        return mocker.MagicMock(spec=["review", "check_fidelity"])
 
     @pytest.fixture
     def mock_repo(self, mocker):
-        return mocker.MagicMock(spec=["save_copy", "replace_chapter_html"])
+        return mocker.MagicMock(spec=["save_copy", "replace_chapters"])
 
     @pytest.fixture
     def pipeline(self, mock_correction, mock_review, mock_repo):
@@ -41,7 +47,7 @@ class TestBookCorrectionPipeline:
         return book
 
     def test_run_basic(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         mock_review.review.return_value = ReviewVerdict(
             better="TEXT_B",
@@ -58,9 +64,12 @@ class TestBookCorrectionPipeline:
         assert mock_correction.correct.call_count == 2
         assert mock_review.review.call_count == 2
         assert mock_review.check_fidelity.call_count == 2
-        assert mock_repo.replace_chapter_html.call_count == 2
+        mock_repo.replace_chapters.assert_called_once_with(book, range(2), "/output", fresh_copy=False)
 
     def test_run_no_opinion(self, mock_correction, mock_review, mock_repo, book):
+        from stet.models import FidelityCheck
+
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
         pipeline = BookCorrectionPipeline(
             correction_service=mock_correction,
             review_service=mock_review,
@@ -75,10 +84,11 @@ class TestBookCorrectionPipeline:
 
         assert mock_correction.correct.call_count == 2
         mock_review.review.assert_not_called()
-        assert mock_repo.replace_chapter_html.call_count == 2
+        assert mock_review.check_fidelity.call_count == 2
+        mock_repo.replace_chapters.assert_called_once_with(book, range(2), "/output", fresh_copy=False)
 
     def test_run_with_range(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         mock_review.review.return_value = ReviewVerdict(
             better="TEXT_B",
@@ -93,10 +103,10 @@ class TestBookCorrectionPipeline:
         pipeline.run(book, initial=0, final=1)
 
         assert mock_correction.correct.call_count == 1
-        mock_repo.replace_chapter_html.assert_called_once()
+        mock_repo.replace_chapters.assert_called_once()
 
     def test_run_re_correct_on_original(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         # First review says TEXT_A, second says TEXT_B
         mock_review.review.side_effect = [
@@ -123,10 +133,10 @@ class TestBookCorrectionPipeline:
 
         # correct is called once by the thread pool; re_correct handles retries
         assert mock_correction.correct.call_count == 1
-        mock_review.re_correct.assert_called_once_with(book.chapters[0], "Preserve tone.")
+        mock_correction.correct_with_feedback.assert_called_once_with(book.chapters[0], "Preserve tone.")
 
-    def test_run_keeps_corrected_after_three_attempts(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import ReviewVerdict
+    def test_run_keeps_original_after_three_attempts(self, pipeline, mock_correction, mock_review, mock_repo, book):
+        from stet.models import ReviewVerdict
 
         # Always says TEXT_A
         mock_review.review.return_value = ReviewVerdict(
@@ -142,12 +152,13 @@ class TestBookCorrectionPipeline:
 
         # correct called once by thread pool; 2 re-corrections via re_correct
         assert mock_correction.correct.call_count == 1
-        assert mock_review.re_correct.call_count == 2
+        assert mock_correction.correct_with_feedback.call_count == 2
+        assert book.chapters[0].corrected == []
         assert mock_review.review.call_count == 3
-        mock_repo.replace_chapter_html.assert_called_once()
+        mock_repo.replace_chapters.assert_called_once()
 
     def test_run_fidelity_issues_trigger_re_correction(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         # Blind review likes corrected, but fidelity fails then passes
         mock_review.review.side_effect = [
@@ -178,11 +189,11 @@ class TestBookCorrectionPipeline:
         assert mock_correction.correct.call_count == 1
         assert mock_review.review.call_count == 2
         assert mock_review.check_fidelity.call_count == 2
-        mock_review.re_correct.assert_called_once_with(book.chapters[0], "Restore names.")
-        mock_repo.replace_chapter_html.assert_called_once()
+        mock_correction.correct_with_feedback.assert_called_once_with(book.chapters[0], "Restore names.")
+        mock_repo.replace_chapters.assert_called_once()
 
     def test_run_fidelity_issues_exhausted(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         # Blind review always likes corrected, but fidelity always fails
         mock_review.review.return_value = ReviewVerdict(
@@ -193,15 +204,18 @@ class TestBookCorrectionPipeline:
             comparison="Better.",
             recommendation="Improve flow.",
         )
-        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=True, issues="Omissions.", recommendation="Restore omitted content.")
+        mock_review.check_fidelity.return_value = FidelityCheck(
+            has_issues=True, issues="Omissions.", recommendation="Restore omitted content."
+        )
 
         pipeline.run(book, initial=0, final=1)
 
         assert mock_correction.correct.call_count == 1
         assert mock_review.review.call_count == 3
         assert mock_review.check_fidelity.call_count == 3
-        assert mock_review.re_correct.call_count == 2
-        mock_repo.replace_chapter_html.assert_called_once()
+        assert mock_correction.correct_with_feedback.call_count == 2
+        assert book.chapters[0].corrected == []
+        mock_repo.replace_chapters.assert_called_once()
 
     def test_run_invalid_initial_negative(self, pipeline, book):
         with pytest.raises(ValueError, match="Initial chapter out of range"):
@@ -224,7 +238,7 @@ class TestBookCorrectionPipeline:
             pipeline.run(book, initial=2, final=1)
 
     def test_run_no_fidelity(self, mock_correction, mock_review, mock_repo, book):
-        from models import ReviewVerdict
+        from stet.models import ReviewVerdict
 
         mock_review.review.return_value = ReviewVerdict(
             better="TEXT_B",
@@ -250,7 +264,7 @@ class TestBookCorrectionPipeline:
         assert mock_correction.correct.call_count == 1
         assert mock_review.review.call_count == 1
         mock_review.check_fidelity.assert_not_called()
-        mock_repo.replace_chapter_html.assert_called_once()
+        mock_repo.replace_chapters.assert_called_once()
 
     def test_run_empty_book(self, pipeline):
         empty_book = Book()

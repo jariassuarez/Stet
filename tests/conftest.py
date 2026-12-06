@@ -3,7 +3,7 @@ import zipfile
 
 import pytest
 
-from domain import Book, Chapter
+from stet.domain import Book, Chapter
 
 
 @pytest.fixture

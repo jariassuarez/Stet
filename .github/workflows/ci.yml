@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+      - run: uv sync --locked
+      - run: uv run --locked ruff check
+      - run: uv run --locked ruff format --check
+      - run: uv run --locked mypy
+      - run: uv run --locked pytest
+      - run: uv build
+      - run: |
+          uv venv --python "${UV_PYTHON}" "${RUNNER_TEMP}/stet-wheel"
+          uv pip install --python "${RUNNER_TEMP}/stet-wheel/bin/python" dist/*.whl
+          "${RUNNER_TEMP}/stet-wheel/bin/stet" --version
+          "${RUNNER_TEMP}/stet-wheel/bin/python" -m stet --help

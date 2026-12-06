@@ -5,7 +5,7 @@ import re
 
 def natural_sort_key(s: str) -> list[int | str]:
     """Generate a sort key for natural (human-friendly) string sorting."""
-    return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", s)]
+    return [int(text) if text.isdecimal() else text.lower() for text in re.split(r"(\d+)", s)]
 
 
 def estimate_tokens(text: str) -> int:

@@ -2,9 +2,9 @@
 
 import logging
 
-from domain import Chapter
-from llm import LLMClient
-from models import FidelityCheck, ReviewVerdict
+from stet.domain import Chapter
+from stet.llm import LLMClient
+from stet.models import FidelityCheck, ReviewVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,11 @@ class CorrectionService:
         chapter.corrected = self._llm.correct("\n\n".join(chapter.paragraphs))
         logger.debug("Correction produced %d paragraph(s)", len(chapter.corrected))
 
+    def correct_with_feedback(self, chapter: Chapter, feedback: str) -> None:
+        """Apply reviewer feedback using the editor model."""
+        original = "\n\n".join(chapter.paragraphs)
+        chapter.corrected = self._llm.correct_with_feedback(original, feedback)
+
 
 class ReviewService:
     """Reviews a corrected chapter against the original."""
@@ -34,28 +39,13 @@ class ReviewService:
     def review(self, chapter: Chapter) -> ReviewVerdict:
         """Review a chapter and return a verdict."""
         text_a = "\n\n".join(chapter.paragraphs)
-        text_b = "\n\n".join(chapter.corrected) if chapter.corrected else ""
+        text_b = "\n\n".join(chapter.corrected)
         logger.debug("Reviewing chapter %s", chapter.source_path)
         return self._reviewer_llm.review(text_a, text_b)
 
     def check_fidelity(self, chapter: Chapter) -> FidelityCheck:
         """Check a corrected chapter for factual fidelity against the original."""
         original = "\n\n".join(chapter.paragraphs)
-        corrected = "\n\n".join(chapter.corrected) if chapter.corrected else ""
+        corrected = "\n\n".join(chapter.corrected)
         logger.debug("Checking fidelity for chapter %s", chapter.source_path)
-        result = self._fidelity_llm.check_fidelity(original, corrected)
-        # Guard against yapping local models that ignore instructions
-        if result.has_issues and len(result.issues.split()) > 20:
-            logger.warning(
-                "Fidelity check yapped (%d words) for %s, treating as clean",
-                len(result.issues.split()),
-                chapter.source_path,
-            )
-            return FidelityCheck(has_issues=False, issues="", recommendation="")
-        return result
-
-    def re_correct(self, chapter: Chapter, feedback: str) -> None:
-        """Re-correct a chapter based on reviewer or fidelity feedback."""
-        original = "\n\n".join(chapter.paragraphs)
-        logger.debug("Re-correcting chapter %s based on feedback: %s", chapter.source_path, feedback)
-        chapter.corrected = self._reviewer_llm.correct_with_feedback(original, feedback)
+        return self._fidelity_llm.check_fidelity(original, corrected)
