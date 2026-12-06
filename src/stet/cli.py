@@ -1,0 +1,146 @@
+"""Command-line interface for Stet."""
+
+import argparse
+import logging
+import sys
+import zipfile
+from collections.abc import Sequence
+from contextlib import ExitStack
+from importlib.metadata import version
+from pathlib import Path
+
+from lxml.etree import LxmlError
+from openai import OpenAIError
+
+from stet.config import load_config
+from stet.epub import EpubParser
+from stet.llm import OpenAILLMClient
+from stet.pipeline import BookCorrectionPipeline
+from stet.repository import EpubRepository
+from stet.services import CorrectionService, ReviewService
+from stet.utils import natural_sort_key
+
+logger = logging.getLogger(__name__)
+
+
+def _select_book(directory: Path) -> Path:
+    books = sorted(
+        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
+        key=lambda path: (natural_sort_key(path.name), path.name),
+    )
+    if not books:
+        raise ValueError(f"No EPUB files in {directory}")
+    if len(books) == 1:
+        return books[0]
+
+    print("Multiple EPUB files found:")
+    for index, book in enumerate(books, start=1):
+        print(f"  {index}. {book.name}")
+    while True:
+        try:
+            choice = int(input("Select a book (number): "))
+        except EOFError as exc:
+            raise ValueError("No EPUB selected. Use --input with the desired EPUB file.") from exc
+        except ValueError:
+            print("Please enter a valid number.")
+            continue
+        if 1 <= choice <= len(books):
+            return books[choice - 1]
+        print("Invalid selection. Please try again.")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Edit translated EPUBs with language models")
+    parser.add_argument("--version", action="version", version=f"stet {version('stet')}")
+    parser.add_argument("--input", type=Path, help="EPUB file or directory containing EPUBs")
+    parser.add_argument("--output", type=Path, help="Output directory")
+    for role, prefix in [("editor", ""), ("reviewer", "reviewer-"), ("fidelity", "fidelity-")]:
+        parser.add_argument(f"--{prefix}base-url", help=f"{role.capitalize()} API base URL")
+        parser.add_argument(f"--{prefix}api-key", help=f"{role.capitalize()} API key")
+        parser.add_argument(f"--{prefix}model", help=f"{role.capitalize()} model name")
+    parser.add_argument("--initial", type=int, default=0, help="First chapter index, inclusive (default: 0)")
+    parser.add_argument("--final", type=int, default=0, help="Stop before this chapter index (0 = through the end)")
+    parser.add_argument("--max-workers", type=int, help="Maximum parallel chapters")
+    parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=True, help="Style review")
+    parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=True, help="Fidelity check")
+    parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
+    parser.add_argument("--debug", action="store_true", help="Enable Stet debug logging")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse command-line options and return an exit status."""
+    parser = _parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if args.debug:
+        logging.getLogger("stet").setLevel(logging.DEBUG)
+    for dependency in ("httpx", "openai"):
+        logging.getLogger(dependency).setLevel(logging.WARNING)
+
+    try:
+        config = load_config(
+            editor=(args.base_url, args.api_key, args.model),
+            reviewer=(args.reviewer_base_url, args.reviewer_api_key, args.reviewer_model),
+            fidelity=(args.fidelity_base_url, args.fidelity_api_key, args.fidelity_model),
+            max_workers=args.max_workers,
+        )
+        source = args.input if args.input is not None else Path(config.input_path)
+        output = str(args.output) if args.output is not None else config.output_path
+        if source.is_dir():
+            source = _select_book(source)
+        if not source.is_file() or source.suffix.lower() != ".epub":
+            raise ValueError(f"Input is not an EPUB file or directory: {source}")
+        book = EpubParser().parse(str(source))
+        if not book.chapters:
+            raise ValueError(f"No editable HTML chapters in {source}")
+        BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
+
+        repository = EpubRepository()
+        destination = repository.output_path(book, output)
+        if args.no_copy and not destination.is_file():
+            raise FileNotFoundError(f"Output EPUB not found: {destination}")
+
+        with ExitStack() as stack:
+            editor = stack.enter_context(
+                OpenAILLMClient(config.editor_base_url, config.editor_api_key, config.editor_model)
+            )
+            reviewer = editor
+            fidelity = editor
+            if args.opinion:
+                reviewer = stack.enter_context(
+                    OpenAILLMClient(config.reviewer_base_url, config.reviewer_api_key, config.reviewer_model)
+                )
+            if args.fidelity:
+                fidelity = stack.enter_context(
+                    OpenAILLMClient(config.fidelity_base_url, config.fidelity_api_key, config.fidelity_model)
+                )
+            pipeline = BookCorrectionPipeline(
+                CorrectionService(editor),
+                ReviewService(reviewer, fidelity),
+                repository,
+                max_workers=config.default_max_workers,
+                opinion=args.opinion,
+                fidelity=args.fidelity,
+                output_dir=output,
+                fresh_copy=not args.no_copy,
+            )
+            pipeline.run(book, args.initial, args.final)
+
+        logger.info("Saved %s", destination)
+        return 0
+    except OpenAIError as exc:
+        # Remote error bodies can contain request data or credentials.
+        logger.error(
+            "Model request failed (%s, HTTP status %s)", type(exc).__name__, getattr(exc, "status_code", "n/a")
+        )
+    except (OSError, ValueError, RuntimeError, LxmlError, zipfile.BadZipFile) as exc:
+        logger.error("%s", exc)
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

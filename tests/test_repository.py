@@ -3,8 +3,8 @@ import zipfile
 
 import pytest
 
-from domain import Book, Chapter
-from repository import EpubRepository
+from stet.domain import Book, Chapter
+from stet.repository import EpubRepository
 
 
 class TestEpubRepository:
@@ -82,3 +82,44 @@ class TestEpubRepository:
         output_epub = os.path.join(output_dir, "source.epub")
         with zipfile.ZipFile(output_epub, "r") as zf:
             assert zf.read("other.txt").decode("utf-8") == "preserve me"
+
+
+def test_failed_archive_write_leaves_previous_output_untouched(tmp_path, minimal_epub_path):
+    from stet.epub import EpubParser
+
+    repository = EpubRepository()
+    book = EpubParser().parse(minimal_epub_path)
+    output_dir = tmp_path / "out"
+    output = output_dir / "minimal.epub"
+    repository.save_copy(book, str(output_dir))
+    previous = output.read_bytes()
+    book.chapters[0].corrected = ["Corrected title.", *book.chapters[0].paragraphs[1:]]
+    book.chapters[1].corrected = ["Incorrect paragraph count."]
+
+    with pytest.raises(ValueError, match="different paragraph count"):
+        repository.replace_chapters(book, [0, 1], str(output_dir), fresh_copy=True)
+
+    assert output.read_bytes() == previous
+    assert list(output_dir.iterdir()) == [output]
+
+
+def test_update_restores_rejected_chapter_and_retains_unselected_edit(tmp_path, minimal_epub_path):
+    from stet.epub import EpubParser
+
+    repository = EpubRepository()
+    book = EpubParser().parse(minimal_epub_path)
+    output_dir = str(tmp_path / "out")
+    output = repository.save_copy(book, output_dir)
+    for chapter in book.chapters:
+        chapter.corrected = ["An edited heading.", *chapter.paragraphs[1:]]
+    repository.replace_chapters(book, range(2), output_dir)
+    with zipfile.ZipFile(output) as archive:
+        previous_second = archive.read(book.chapters[1].source_path)
+        assert b"An edited heading." in previous_second
+
+    book.chapters[0].corrected = []
+    repository.replace_chapters(book, [0], output_dir)
+    with zipfile.ZipFile(output) as archive, zipfile.ZipFile(minimal_epub_path) as source:
+        first, second = [chapter.source_path for chapter in book.chapters]
+        assert archive.read(first) == source.read(first)
+        assert archive.read(second) == previous_second

@@ -2,16 +2,19 @@ import os
 import zipfile
 from unittest.mock import MagicMock
 
-from epub import EpubParser
-from pipeline import BookCorrectionPipeline
-from repository import EpubRepository
-from services import CorrectionService, ReviewService
+import pytest
+
+from stet.epub import EpubParser
+from stet.pipeline import BookCorrectionPipeline
+from stet.repository import EpubRepository
+from stet.services import CorrectionService, ReviewService
 
 
+@pytest.mark.integration
 class TestFullPipeline:
     def test_end_to_end_with_mock_llm(self, minimal_epub_path, tmp_path):
         """Test the full pipeline with a real EPUB and mocked LLM."""
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         # Parse the real EPUB
         parser = EpubParser()
@@ -21,8 +24,12 @@ class TestFullPipeline:
         # Mock LLM
         mock_llm = MagicMock()
         mock_llm.correct.side_effect = [
-            ["It was a bright and sunny morning."],
-            ["The evening stars revealed the secret."],
+            [book.chapters[0].paragraphs[0], "It was a bright and sunny morning.", *book.chapters[0].paragraphs[2:]],
+            [
+                book.chapters[1].paragraphs[0],
+                "The evening stars revealed the secret.",
+                *book.chapters[1].paragraphs[2:],
+            ],
         ]
         mock_llm.review.return_value = ReviewVerdict(
             better="TEXT_B",
@@ -73,8 +80,8 @@ class TestFullPipeline:
 
         mock_llm = MagicMock()
         mock_llm.correct.side_effect = [
-            ["Fixed chapter 1."],
-            ["Fixed chapter 2."],
+            ["Fixed chapter 1.", *book.chapters[0].paragraphs[1:]],
+            ["Fixed chapter 2.", *book.chapters[1].paragraphs[1:]],
         ]
 
         correction = CorrectionService(mock_llm)
@@ -90,7 +97,7 @@ class TestFullPipeline:
             repository=repo,
             max_workers=1,
             opinion=False,
-            fidelity=True,
+            fidelity=False,
             output_dir=output_dir,
         )
 
@@ -105,14 +112,14 @@ class TestFullPipeline:
 
     def test_end_to_end_with_re_correction(self, minimal_epub_path, tmp_path):
         """Test that re-correction happens when review says TEXT_A."""
-        from models import ReviewVerdict
+        from stet.models import ReviewVerdict
 
         parser = EpubParser()
         book = parser.parse(minimal_epub_path)
 
         mock_llm = MagicMock()
-        mock_llm.correct.return_value = ["First attempt."]
-        mock_llm.correct_with_feedback.return_value = ["Second attempt."]
+        mock_llm.correct.return_value = ["First attempt.", *book.chapters[0].paragraphs[1:]]
+        mock_llm.correct_with_feedback.return_value = ["Second attempt.", *book.chapters[0].paragraphs[1:]]
         mock_llm.review.return_value = ReviewVerdict(
             better="TEXT_A",
             reasoning="Names were changed.",
@@ -147,15 +154,15 @@ class TestFullPipeline:
 
     def test_epub_roundtrip_structure_preserved(self, minimal_epub_path, tmp_path):
         """Ensure the output EPUB preserves non-chapter files."""
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         parser = EpubParser()
         book = parser.parse(minimal_epub_path)
 
         mock_llm = MagicMock()
         mock_llm.correct.side_effect = [
-            ["Updated."],
-            ["Updated too."],
+            ["Updated.", *book.chapters[0].paragraphs[1:]],
+            ["Updated too.", *book.chapters[1].paragraphs[1:]],
         ]
         mock_llm.review.return_value = ReviewVerdict(
             better="TEXT_B",
@@ -194,7 +201,7 @@ class TestFullPipeline:
 
     def test_fixture_epub_from_file(self, fixtures_dir, tmp_path):
         """Test using the pre-built fixture EPUB file."""
-        from models import FidelityCheck, ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
         epub_path = os.path.join(fixtures_dir, "minimal.epub")
         assert os.path.exists(epub_path), "Fixture EPUB should exist"
@@ -205,8 +212,8 @@ class TestFullPipeline:
 
         mock_llm = MagicMock()
         mock_llm.correct.side_effect = [
-            ["Fixture chapter 1 corrected."],
-            ["Fixture chapter 2 corrected."],
+            ["Fixture chapter 1 corrected.", *book.chapters[0].paragraphs[1:]],
+            ["Fixture chapter 2 corrected.", *book.chapters[1].paragraphs[1:]],
         ]
         mock_llm.review.return_value = ReviewVerdict(
             better="TEXT_B",

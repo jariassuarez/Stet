@@ -1,18 +1,28 @@
-
 import pytest
 
-from config import Config, load_config
+from stet.config import Config, load_config
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch):
+def clean_env(monkeypatch, tmp_path):
     """Remove relevant env vars before each test."""
+    monkeypatch.chdir(tmp_path)
     for key in [
-        "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
-        "EDITOR_BASE_URL", "EDITOR_API_KEY", "EDITOR_MODEL",
-        "REVIEWER_BASE_URL", "REVIEWER_API_KEY", "REVIEWER_MODEL",
-        "FIDELITY_BASE_URL", "FIDELITY_API_KEY", "FIDELITY_MODEL",
-        "MAX_WORKERS", "INPUT_PATH", "OUTPUT_PATH",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "LLM_MODEL",
+        "EDITOR_BASE_URL",
+        "EDITOR_API_KEY",
+        "EDITOR_MODEL",
+        "REVIEWER_BASE_URL",
+        "REVIEWER_API_KEY",
+        "REVIEWER_MODEL",
+        "FIDELITY_BASE_URL",
+        "FIDELITY_API_KEY",
+        "FIDELITY_MODEL",
+        "MAX_WORKERS",
+        "INPUT_PATH",
+        "OUTPUT_PATH",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -93,3 +103,23 @@ def test_config_immutable():
     )
     with pytest.raises(AttributeError):
         cfg.editor_model = "other"
+
+
+def test_cli_values_flow_to_unspecified_roles_and_override_invalid_worker_env(monkeypatch, tmp_path):
+    (tmp_path / ".env").write_text("EDITOR_MODEL=dotenv\nMAX_WORKERS=invalid\n", encoding="utf-8")
+    monkeypatch.setenv("REVIEWER_API_KEY", "reviewer-key")
+
+    cfg = load_config(editor=("https://editor.example/v1", None, "cli-model"), max_workers=1)
+
+    assert cfg.editor_model == cfg.fidelity_model == "cli-model"
+    assert cfg.editor_base_url == cfg.fidelity_base_url == "https://editor.example/v1"
+    assert cfg.reviewer_api_key == cfg.fidelity_api_key == "reviewer-key"
+    assert cfg.default_max_workers == 1
+
+
+def test_rejects_nonpositive_or_malformed_worker_settings(monkeypatch):
+    monkeypatch.setenv("MAX_WORKERS", "invalid")
+    with pytest.raises(ValueError, match="positive integer"):
+        load_config()
+    with pytest.raises(ValueError, match="at least 1"):
+        load_config(max_workers=0)

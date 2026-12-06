@@ -1,0 +1,321 @@
+"""EPUB parsing and serialization utilities."""
+
+from __future__ import annotations
+
+import html
+import logging
+import posixpath
+import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from io import BytesIO
+from pathlib import Path
+from typing import IO, cast
+from urllib.parse import unquote, urlsplit
+from xml.etree import ElementTree as ET
+
+from lxml import etree
+
+from stet.domain import Book, Chapter
+from stet.utils import natural_sort_key
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TextSlot:
+    element: etree._Element
+    attribute: str
+    text: str
+
+
+@dataclass
+class ChapterDocument:
+    tree: etree._ElementTree
+    xml: bool
+
+    @classmethod
+    def parse(cls, content: bytes, source_path: str) -> ChapterDocument:
+        try:
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            return cls(etree.parse(BytesIO(content), parser), xml=True)
+        except etree.XMLSyntaxError:
+            if source_path.lower().endswith(".xhtml"):
+                raise
+            html_parser = etree.HTMLParser(no_network=True)
+            return cls(etree.parse(BytesIO(content), html_parser), xml=False)
+
+    def paragraphs(self) -> Iterator[tuple[str, list[TextSlot]]]:
+        root = self.tree.getroot()
+        if root is None:
+            return
+        body = next(root.iter("{*}body"), root)
+        slots: list[TextSlot] = []
+        for slot in ChapterExtractor.text_slots(body):
+            if slot is not None:
+                slots.append(slot)
+                continue
+            text = "".join(part.text for part in slots).strip()
+            if text:
+                yield text, slots
+            slots = []
+        text = "".join(part.text for part in slots).strip()
+        if text:
+            yield text, slots
+
+    def render(self) -> bytes:
+        encoding = self.tree.docinfo.encoding or "UTF-8"
+        # lxml returns bytes for named encodings. "unicode" is only used
+        # when explicitly requested by the caller.
+        return cast(
+            bytes,
+            etree.tostring(
+                self.tree,
+                encoding=encoding,
+                method="xml" if self.xml else "html",
+                xml_declaration=self.xml,
+            ),
+        )
+
+
+class ChapterExtractor:
+    """Extract editable paragraphs while recording their markup boundaries."""
+
+    BLOCK_TAGS = {
+        "p",
+        "div",
+        "center",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "blockquote",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "aside",
+        "figure",
+        "figcaption",
+        "td",
+        "th",
+        "pre",
+        "address",
+        "fieldset",
+        "form",
+        "dt",
+        "dd",
+    }
+
+    @classmethod
+    def text_slots(cls, element: etree._Element) -> Iterator[TextSlot | None]:
+        if not isinstance(element.tag, str):
+            return
+        tag = etree.QName(element).localname.lower()
+        if tag in {"head", "script", "style", "noscript", "svg", "math"}:
+            return
+        if tag in cls.BLOCK_TAGS or tag in {"br", "hr"}:
+            yield None
+        if element.text:
+            yield TextSlot(element, "text", element.text)
+        for child in element:
+            if isinstance(child, etree._Entity):
+                yield None
+            else:
+                yield from cls.text_slots(child)
+            if child.tail:
+                yield TextSlot(child, "tail", child.tail)
+        if tag in cls.BLOCK_TAGS:
+            yield None
+
+    @classmethod
+    def from_html(cls, html_file: str, source_path: str = "") -> Chapter:
+        return cls.from_bytes(Path(html_file).read_bytes(), source_path or html_file, source_path)
+
+    @staticmethod
+    def from_bytes(content: bytes, filename: str, source_path: str) -> Chapter:
+        document = ChapterDocument.parse(content, filename)
+        return Chapter([text for text, _ in document.paragraphs()], source_path)
+
+
+class ChapterHtmlSerializer:
+    """Serializes a Chapter back to XHTML."""
+
+    @staticmethod
+    def serialize(chapter: Chapter) -> str:
+        """Serialize a chapter to a minimal XHTML document."""
+        lines = chapter.corrected if chapter.corrected else chapter.paragraphs
+        body = "\n".join(f"    <p>{html.escape(p)}</p>" for p in lines)
+        return (
+            "<!DOCTYPE html>\n"
+            '<html xmlns="http://www.w3.org/1999/xhtml">\n'
+            "<head>\n"
+            '    <meta charset="utf-8"/>\n'
+            "</head>\n"
+            "<body>\n"
+            f"{body}\n"
+            "</body>\n"
+            "</html>"
+        )
+
+    @staticmethod
+    def update(content: bytes, chapter: Chapter) -> bytes:
+        """Replace editable text in an existing document, preserving its elements."""
+        if not chapter.corrected or chapter.corrected == chapter.paragraphs:
+            return content
+
+        document = ChapterDocument.parse(content, chapter.source_path)
+        paragraphs = list(document.paragraphs())
+        if len(paragraphs) != len(chapter.corrected):
+            raise ValueError(f"Correction has a different paragraph count for {chapter.source_path}")
+
+        for (original, slots), replacement in zip(paragraphs, chapter.corrected, strict=True):
+            if original == replacement:
+                continue
+            raw = "".join(slot.text for slot in slots)
+            leading = raw[: len(raw) - len(raw.lstrip())]
+            trailing = raw[len(raw.rstrip()) :]
+            ChapterHtmlSerializer._replace_slots(slots, raw, leading + replacement + trailing)
+        return document.render()
+
+    @staticmethod
+    def _replace_slots(slots: list[TextSlot], text: str, replacement: str) -> None:
+        # Keep equal runs in their original elements and distribute rewritten
+        # spans among the elements they intersect.
+        matcher = SequenceMatcher(None, text, replacement, autojunk=False)
+        pieces: list[list[str]] = [[] for _ in slots]
+        slot_index = 0
+        slot_end = len(slots[0].text)
+        for _, start, end, new_start, new_end in matcher.get_opcodes():
+            while slot_end <= start and slot_index < len(slots) - 1:
+                slot_index += 1
+                slot_end += len(slots[slot_index].text)
+            if start == end:
+                pieces[slot_index].append(replacement[new_start:new_end])
+                continue
+            cursor = start
+            while cursor < end:
+                overlap_end = min(slot_end, end)
+                mapped_start = new_start + (cursor - start) * (new_end - new_start) // (end - start)
+                mapped_end = new_start + (overlap_end - start) * (new_end - new_start) // (end - start)
+                pieces[slot_index].append(replacement[mapped_start:mapped_end])
+                cursor = overlap_end
+                if cursor < end:
+                    slot_index += 1
+                    slot_end += len(slots[slot_index].text)
+        for slot, parts in zip(slots, pieces, strict=True):
+            setattr(slot.element, slot.attribute, "".join(parts))
+
+
+class EpubParser:
+    """Parses an EPUB archive into a Book domain object."""
+
+    @staticmethod
+    def _find_opf_path(container_xml: str | IO[bytes]) -> str | None:
+        """Locate the OPF package path inside container.xml."""
+        try:
+            tree = ET.parse(container_xml)
+        except ET.ParseError:
+            logger.debug("Failed to parse container.xml: %s", container_xml)
+            return None
+        root = tree.getroot()
+        ns = {"container": "urn:oasis:names:tc:opendocument:xmlns:container"}
+        rootfile = root.find(".//container:rootfile", ns)
+        if rootfile is not None:
+            return rootfile.get("full-path")
+        rootfile = root.find(".//rootfile")
+        if rootfile is not None:
+            return rootfile.get("full-path")
+        logger.debug("No rootfile found in container.xml")
+        return None
+
+    @staticmethod
+    def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str]]:
+        """Parse the OPF manifest and spine."""
+        try:
+            tree = ET.parse(opf_path)
+        except ET.ParseError:
+            logger.debug("Failed to parse OPF: %s", opf_path)
+            return {}, []
+        root = tree.getroot()
+        ns = {"opf": "http://www.idpf.org/2007/opf"}
+
+        manifest = root.find("opf:manifest", ns)
+        if manifest is None:
+            manifest = root.find("manifest")
+
+        manifest_map: dict[str, str] = {}
+        if manifest is not None:
+            items = manifest.findall("opf:item", ns)
+            if not items:
+                items = manifest.findall("item")
+            for item in items:
+                item_id = item.get("id")
+                href = item.get("href")
+                if item_id and href and "nav" not in item.get("properties", "").split():
+                    manifest_map[item_id] = href
+
+        spine = root.find("opf:spine", ns)
+        if spine is None:
+            spine = root.find("spine")
+
+        spine_refs: list[str] = []
+        if spine is not None:
+            itemrefs = spine.findall("opf:itemref", ns)
+            if not itemrefs:
+                itemrefs = spine.findall("itemref")
+            for itemref in itemrefs:
+                idref = itemref.get("idref")
+                if idref:
+                    spine_refs.append(idref)
+
+        logger.debug("OPF parsed: %d manifest item(s), %d spine ref(s)", len(manifest_map), len(spine_refs))
+        return manifest_map, spine_refs
+
+    @staticmethod
+    def _archive_path(href: str, directory: str = "") -> str | None:
+        try:
+            url = urlsplit(href)
+        except ValueError:
+            return None
+        if url.scheme or url.netloc or not url.path:
+            return None
+        path = posixpath.normpath(posixpath.join(directory, unquote(url.path)))
+        if path.startswith(("/", "../")) or path in {".", ".."} or "\\" in path:
+            return None
+        return path
+
+    def _chapter_paths(self, archive: zipfile.ZipFile) -> list[str]:
+        names = [item.filename for item in archive.infolist() if not item.is_dir()]
+        entries = set(names)
+        if len(entries) != len(names):
+            raise ValueError("EPUB contains duplicate archive entries")
+        candidates = {name for name in entries if name.lower().endswith((".html", ".htm", ".xhtml"))}
+        if "META-INF/container.xml" in entries:
+            with archive.open("META-INF/container.xml") as container:
+                rootfile = self._find_opf_path(container)
+            opf_path = rootfile if rootfile is not None and rootfile in entries else self._archive_path(rootfile or "")
+            if opf_path is not None and opf_path in entries:
+                with archive.open(opf_path) as opf:
+                    manifest, spine = self._parse_opf(opf)
+                if spine:
+                    directory = posixpath.dirname(opf_path)
+                    ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
+                    return list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
+
+        logger.debug("No usable spine found, sorting HTML documents by filename")
+        return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path))
+
+    def parse(self, epub_file: str) -> Book:
+        """Read chapter documents from an EPUB archive in reading order."""
+        book = Book()
+        book.source_epub = epub_file
+        with zipfile.ZipFile(epub_file) as archive:
+            for path in self._chapter_paths(archive):
+                book.chapters.append(ChapterExtractor.from_bytes(archive.read(path), path, path))
+        logger.debug("Parsed %s with %d chapter(s)", epub_file, len(book.chapters))
+        return book

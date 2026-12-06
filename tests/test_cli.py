@@ -1,0 +1,140 @@
+import json
+import logging
+import zipfile
+from importlib.metadata import version
+from pathlib import Path
+
+import httpx
+import pytest
+from lxml import etree
+from openai import OpenAI
+
+from stet.cli import main
+
+FIXTURE = Path(__file__).parent / "fixtures" / "minimal.epub"
+
+
+def test_help_and_version(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--help"])
+    assert exc_info.value.code == 0
+    assert "--no-fidelity" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out == f"stet {version('stet')}\n"
+
+
+@pytest.mark.integration
+def test_cli_edits_a_range_with_the_real_sdk(monkeypatch, tmp_path, minimal_epub_path, caplog):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("MAX_WORKERS=1\n", encoding="utf-8")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        payload = json.loads(request.content)
+        assert payload["model"] == "editor"
+        assert payload["response_format"]["type"] == "json_schema"
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "model": "editor",
+                "created": 0,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "paragraphs": [
+                                        "Chapter 2: The Discovery",
+                                        "The rising sun revealed the truth.",
+                                        "",
+                                        "Hidden treasure was uncovered.",
+                                    ]
+                                }
+                            ),
+                        },
+                    }
+                ],
+            },
+        )
+
+    def client(**kwargs):
+        return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+    monkeypatch.setattr("stet.llm.OpenAI", client)
+    caplog.set_level(logging.DEBUG)
+    assert (
+        main(
+            [
+                "--input",
+                minimal_epub_path,
+                "--output",
+                "out",
+                "--initial",
+                "1",
+                "--base-url",
+                "https://editor.example/v1",
+                "--api-key",
+                "private-test-token",
+                "--model",
+                "editor",
+                "--no-opinion",
+                "--no-fidelity",
+                "--debug",
+            ]
+        )
+        == 0
+    )
+    assert len(requests) == 1
+    assert requests[0].url == "https://editor.example/v1/chat/completions"
+    assert requests[0].headers["authorization"] == "Bearer private-test-token"
+    assert "private-test-token" not in caplog.text
+
+    with (
+        zipfile.ZipFile(minimal_epub_path) as source,
+        zipfile.ZipFile("out/minimal.epub") as output,
+    ):
+        assert output.read("OEBPS/chapter1.xhtml") == source.read("OEBPS/chapter1.xhtml")
+        assert output.infolist()[0].filename == "mimetype"
+        assert output.infolist()[0].compress_type == zipfile.ZIP_STORED
+        chapter = etree.fromstring(output.read("OEBPS/chapter2.xhtml"))
+        assert chapter.find(".//{*}head/{*}title").text == "Chapter 2"
+        assert chapter.find(".//{*}span").text == "treasure"
+        assert "Hidden treasure was uncovered." in "".join(chapter.itertext())
+        assert "Nothing would ever be the same again." not in "".join(chapter.itertext())
+
+
+def test_cli_rejects_missing_input(tmp_path, caplog):
+    assert main(["--input", str(tmp_path / "missing.epub")]) == 1
+    assert "Input is not an EPUB file or directory" in caplog.text
+
+
+def test_cli_rejects_a_source_output_alias(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "original.epub"
+    source.write_bytes(FIXTURE.read_bytes())
+    original = source.read_bytes()
+
+    assert main(["--input", str(source), "--output", str(tmp_path)]) == 1
+    assert "Output EPUB must be separate" in caplog.text
+    assert source.read_bytes() == original
+
+
+def test_invalid_range_does_not_replace_output(tmp_path, minimal_epub_path):
+    destination = tmp_path / "minimal.epub"
+    destination.write_bytes(b"existing output")
+    assert main(["--input", minimal_epub_path, "--output", str(tmp_path), "--initial", "99"]) == 1
+    assert destination.read_bytes() == b"existing output"
+
+
+def test_no_copy_requires_existing_output(tmp_path, minimal_epub_path, caplog):
+    assert main(["--input", minimal_epub_path, "--output", str(tmp_path / "out"), "--no-copy"]) == 1
+    assert "Output EPUB not found" in caplog.text

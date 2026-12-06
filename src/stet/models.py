@@ -1,5 +1,7 @@
 """Pydantic models for structured LLM responses."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -12,9 +14,13 @@ class CorrectedChapter(BaseModel):
 class FidelityCheck(BaseModel):
     """Structured response format for fidelity check results."""
 
-    has_issues: bool = Field(description="Whether the corrected text has factual changes, omissions, or name alterations compared to the original")
+    has_issues: bool = Field(
+        description="Whether the corrected text has factual changes, omissions, or name alterations compared to the original"
+    )
     issues: str = Field(description="Terse description, max 15 words. No bullet points. Empty if has_issues is false.")
-    recommendation: str = Field(description="Actionable advice for the editor on how to fix the problems. Max 20 words.")
+    recommendation: str = Field(
+        description="Actionable advice for the editor on how to fix the problems. Max 20 words."
+    )
 
 
 class ReviewVerdict(BaseModel):
@@ -23,6 +29,8 @@ class ReviewVerdict(BaseModel):
     text_a_quality: str = Field(description="Brief assessment of TEXT A's fluency, grammar, and style")
     text_b_quality: str = Field(description="Brief assessment of TEXT B's fluency, grammar, and style")
     comparison: str = Field(description="Direct comparison of the two versions")
-    better: str = Field(pattern=r"^(TEXT_A|TEXT_B)$")
+    better: Literal["TEXT_A", "TEXT_B"]
     reasoning: str = Field(description="Concise final justification. MUST be consistent with the 'better' field.")
-    recommendation: str = Field(description="Actionable advice for the editor on how to improve the losing version. Max 20 words.")
+    recommendation: str = Field(
+        description="Actionable advice for the editor on how to improve the losing version. Max 20 words."
+    )

@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from models import CorrectedChapter, FidelityCheck, ReviewVerdict
+from stet.models import CorrectedChapter, FidelityCheck, ReviewVerdict
 
 
 def test_corrected_chapter_valid():
