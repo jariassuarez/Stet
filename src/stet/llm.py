@@ -103,6 +103,7 @@ class OpenAILLMClient:
         temperature: float | None = None,
         language: str = "English",
         intensity: EditIntensity = "balanced",
+        glossary: dict[str, str] | None = None,
     ) -> None:
         """Initialize the OpenAI client."""
         if temperature is not None and (not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0)):
@@ -110,9 +111,9 @@ class OpenAILLMClient:
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._model = model
         self._temperature = temperature
-        self._editor_prompt = build_editor_prompt(language=language, intensity=intensity)
+        self._editor_prompt = build_editor_prompt(language=language, intensity=intensity, glossary=glossary)
         self._review_prompt = build_review_prompt(language=language)
-        self._fidelity_prompt = build_fidelity_prompt(language=language)
+        self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary)
 
     def __enter__(self) -> Self:
         return self

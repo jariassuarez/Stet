@@ -19,6 +19,7 @@ from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Stat
 
 from stet.config import config_path
 from stet.epub import EpubParser
+from stet.glossary import extract_glossary_candidates
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
@@ -38,6 +39,7 @@ SLASH_COMMANDS = [
     "/range",
     "/opinion",
     "/fidelity",
+    "/glossary",
     "/test",
     "/run",
     "/cancel",
@@ -319,6 +321,7 @@ class StetApp(App[int]):
                         temperature=self.state.editor_temperature,
                         language=self.state.target_language,
                         intensity=self.state.edit_intensity,
+                        glossary=self.state.glossary or None,
                     )
                 )
                 reviewer = editor
@@ -332,6 +335,7 @@ class StetApp(App[int]):
                             temperature=rev_temp,
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
                         )
                     )
                 if self.state.fidelity:
@@ -343,6 +347,7 @@ class StetApp(App[int]):
                             temperature=fid_temp,
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
                         )
                     )
                 pipeline = BookCorrectionPipeline(
@@ -356,6 +361,7 @@ class StetApp(App[int]):
                     fresh_copy=not self.state.no_copy,
                     intensity=self.state.edit_intensity,
                     enable_guards=True,
+                    glossary=self.state.glossary or None,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
                     cancel_event=self._cancel_event,
                 )
@@ -442,6 +448,7 @@ class StetApp(App[int]):
                     "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
                     "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
+                    "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
                     "  [cyan]/run[/]                   Start processing the selected book\n"
@@ -529,6 +536,8 @@ class StetApp(App[int]):
                     self.state.fidelity = args[0].lower() in ("on", "true", "1", "yes")
                     self._refresh_ui()
                     self._write_log(f"[green]Fidelity check:[/] {'on' if self.state.fidelity else 'off'}")
+            elif cmd == "/glossary":
+                self._handle_glossary_command(args)
             elif cmd == "/save":
                 saved = self.state.save()
                 self._write_log(f"[green]Saved configuration to[/] {saved}")
@@ -542,3 +551,52 @@ class StetApp(App[int]):
                 self._write_log(f"[yellow]Unknown command:[/] {cmd}. Type [bold]/help[/] for available commands.")
         except Exception as exc:
             self._write_log(f"[red]{exc}[/]")
+
+    def _handle_glossary_command(self, args: list[str]) -> None:
+        if not args:
+            if not self.state.glossary:
+                self._write_log("[dim]Glossary is empty. Use /glossary add Source=Target or /glossary scan.[/]")
+                return
+            lines = [f"  {src} -> {dst}" for src, dst in sorted(self.state.glossary.items())]
+            self._write_log("[bold]Glossary:[/]\n" + "\n".join(lines))
+            return
+
+        action = args[0].lower()
+        rest = args[1:]
+        if action == "add" and rest:
+            spec = " ".join(rest)
+            if "=" in spec:
+                src, dst = spec.split("=", 1)
+            else:
+                src = dst = spec
+            src, dst = src.strip(), dst.strip()
+            if not src or not dst:
+                raise ValueError("Usage: /glossary add Source=Target")
+            self.state.glossary[src] = dst
+            self.state.save_book_glossary()
+            self._write_log(f"[green]Glossary added:[/] {src} -> {dst}")
+        elif action in ("rm", "remove", "del") and rest:
+            key = " ".join(rest).strip()
+            if key not in self.state.glossary:
+                self._write_log(f"[yellow]Term not in glossary:[/] {key}")
+                return
+            del self.state.glossary[key]
+            self.state.save_book_glossary()
+            self._write_log(f"[green]Removed from glossary:[/] {key}")
+        elif action == "clear":
+            self.state.glossary.clear()
+            self.state.save_book_glossary()
+            self._write_log("[green]Glossary cleared.[/]")
+        elif action == "scan":
+            if self.state.book_path is None:
+                self._write_log("[red]Select a book first (/book).[/]")
+                return
+            book = EpubParser().parse(str(self.state.book_path))
+            all_paragraphs = [p for ch in book.chapters for p in ch.paragraphs]
+            candidates = extract_glossary_candidates(all_paragraphs, min_count=2, limit=25)
+            if not candidates:
+                self._write_log("[dim]No recurring proper-noun candidates found.[/]")
+            else:
+                self._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
+        else:
+            self._write_log("Usage: /glossary [add Source=Target | rm Source | scan | clear]")

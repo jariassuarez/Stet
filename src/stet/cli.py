@@ -14,6 +14,7 @@ from openai import OpenAIError
 
 from stet.config import Config, load_config
 from stet.epub import EpubParser
+from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES
@@ -79,6 +80,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
     parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
+    parser.add_argument("--glossary", type=Path, help="JSON glossary file ({source: target}) for consistent terms")
     parser.add_argument(
         "--tui",
         action=argparse.BooleanOptionalAction,
@@ -161,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
+        glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path
@@ -187,6 +190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     temperature=config.editor_temperature,
                     language=config.target_language,
                     intensity=config.edit_intensity,
+                    glossary=glossary_entries,
                 )
             )
             reviewer = editor
@@ -200,6 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         temperature=config.reviewer_temperature,
                         language=config.target_language,
                         intensity=config.edit_intensity,
+                        glossary=glossary_entries,
                     )
                 )
             if use_fidelity:
@@ -211,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         temperature=config.fidelity_temperature,
                         language=config.target_language,
                         intensity=config.edit_intensity,
+                        glossary=glossary_entries,
                     )
                 )
             pipeline = BookCorrectionPipeline(
@@ -224,6 +230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fresh_copy=not args.no_copy,
                 intensity=config.edit_intensity,
                 enable_guards=True,
+                glossary=glossary_entries,
             )
             pipeline.run(book, args.initial, args.final)
 

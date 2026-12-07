@@ -7,6 +7,7 @@ from typing import Any
 
 from stet.config import Config, save_config
 from stet.epub import EpubParser
+from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
 from stet.utils import natural_sort_key
 
@@ -73,6 +74,7 @@ class SessionState:
     initial: int = 0
     final: int = 0
     no_copy: bool = False
+    glossary: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_config(
@@ -149,6 +151,14 @@ class SessionState:
             self.initial = 0
         if self.final > count:
             self.final = 0
+        with suppress(Exception):
+            self.glossary = load_glossary(glossary_path(path)).entries
+
+    def save_book_glossary(self) -> Path | None:
+        """Persist the current glossary for the selected book."""
+        if self.book_path is None:
+            return None
+        return save_glossary(Glossary(entries=dict(self.glossary)), glossary_path(self.book_path))
 
     def effective_reviewer(self) -> tuple[str, str, str, float | None]:
         """Return resolved (base_url, api_key, model, temperature) for the reviewer."""
