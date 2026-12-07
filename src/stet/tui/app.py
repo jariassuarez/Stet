@@ -20,12 +20,13 @@ from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Stat
 from stet.config import config_path
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
+from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.tui.modals import BookSelectModal, ModelConfigModal, ModelFetcher, OptionsModal
+from stet.tui.modals import BookSelectModal, DiffPreviewModal, ModelConfigModal, ModelFetcher, OptionsModal
 from stet.tui.state import SessionState, mask_secret
 
 SLASH_COMMANDS = [
@@ -40,6 +41,7 @@ SLASH_COMMANDS = [
     "/opinion",
     "/fidelity",
     "/glossary",
+    "/diff",
     "/test",
     "/run",
     "/cancel",
@@ -450,6 +452,7 @@ class StetApp(App[int]):
                     "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
+                    "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
                     "  [cyan]/run[/]                   Start processing the selected book\n"
@@ -539,6 +542,8 @@ class StetApp(App[int]):
                     self._write_log(f"[green]Fidelity check:[/] {'on' if self.state.fidelity else 'off'}")
             elif cmd == "/glossary":
                 self._handle_glossary_command(args)
+            elif cmd == "/diff":
+                self._start_diff_preview(args)
             elif cmd == "/save":
                 saved = self.state.save()
                 self._write_log(f"[green]Saved configuration to[/] {saved}")
@@ -601,3 +606,74 @@ class StetApp(App[int]):
                 self._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
         else:
             self._write_log("Usage: /glossary [add Source=Target | rm Source | scan | clear]")
+
+    def _start_diff_preview(self, args: list[str]) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot preview diff while a run is in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        index = int(args[0]) if args else self.state.initial
+        if not (0 <= index < self.state.chapter_count):
+            raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
+        self._write_log(f"[cyan]Generating diff preview for chapter {index:02d}...[/]")
+        self._diff_preview_worker(index)
+
+    @work(thread=True)
+    def _diff_preview_worker(self, index: int) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            chapter = book.chapters[index]
+            with self._client_factory(
+                self.state.editor_base_url,
+                self.state.editor_api_key,
+                self.state.editor_model,
+                temperature=self.state.editor_temperature,
+                language=self.state.target_language,
+                intensity=self.state.edit_intensity,
+                glossary=self.state.glossary or None,
+            ) as editor:
+                service = CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None)
+                service.correct(chapter)
+            guard_note = check_paragraph_guards(
+                chapter.paragraphs,
+                chapter.corrected,
+                intensity=self.state.edit_intensity,
+                glossary=self.state.glossary or None,
+            )
+            self.call_from_thread(
+                self._open_diff_modal,
+                index,
+                Path(chapter.source_path).name,
+                list(chapter.paragraphs),
+                list(chapter.corrected),
+                guard_note,
+            )
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]Diff preview failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]Diff preview error: {exc}[/]")
+
+    def _open_diff_modal(
+        self,
+        chapter_index: int,
+        chapter_name: str,
+        originals: list[str],
+        edited: list[str],
+        guard_note: str | None,
+    ) -> None:
+        self.push_screen(
+            DiffPreviewModal(
+                chapter_index=chapter_index,
+                chapter_name=chapter_name,
+                originals=originals,
+                edited=edited,
+                guard_note=guard_note,
+            )
+        )
