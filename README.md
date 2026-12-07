@@ -12,7 +12,7 @@ cd Stet
 uv sync --locked
 ```
 
-To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.2.0-py3-none-any.whl`.
+To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.3.0-py3-none-any.whl`.
 
 ## Interactive console
 
@@ -29,7 +29,7 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 - `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
 - `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
-- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/test`, `/save`, `/help`, `/quit`.
+- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/diff [chapter]`, `/test`, `/save`, `/help`, `/quit`.
 
 See the [interactive console guide](docs/console.md) for the full command reference, provider setup walkthrough, and `config.json` schema.
 
@@ -58,6 +58,9 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--temperature` | Editor sampling temperature (`0.0`–`2.0`; also `--reviewer-temperature`, `--fidelity-temperature`) |
 | `--initial`, `--final` | Select a chapter range using the EPUB reading order |
 | `--max-workers N` | Set the number of chapters processed concurrently |
+| `--max-chunk-tokens N` | Split long chapters into paragraph chunks of at most `N` estimated tokens (`0` disables chunking; default: `3000`) |
+| `--glossary PATH` | JSON file (`{source: target}`) of locked character names and terms |
+| `--resume`, `--no-resume` | Automatically checkpoint completed chapters and resume interrupted runs (enabled by default) |
 | `--no-opinion` | Skip style review |
 | `--no-fidelity` | Skip the separate fidelity check |
 | `--no-copy` | Update the existing output EPUB |

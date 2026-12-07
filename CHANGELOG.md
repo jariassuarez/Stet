@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0
+
+- Add deterministic per-paragraph quality guardrails (`stet.guards`) checking length ratios, intensity-based similarity floors, number preservation, and glossary terms before reviewer/fidelity LLM calls.
+- Randomize `TEXT_A`/`TEXT_B` order in `ReviewService` to eliminate LLM position bias, and extend `FidelityCheck` with `issue_type` and `flagged_paragraphs` for targeted re-edit feedback.
+- Add automatic paragraph-boundary chapter chunking (`--max-chunk-tokens`, `MAX_CHUNK_TOKENS`, default `3000`) for unusually long EPUB chapters.
+- Add cross-chapter glossary persistence (`~/.config/stet/glossaries/<book>.json`, `--glossary`, and `/glossary [add|rm|scan|clear]` in the console) with prompt injection and deterministic enforcement.
+- Add incremental chapter-level checkpointing (`<output>.stet-checkpoint.json`) and automatic resume after cancellation or interruption (`--resume` / `--no-resume`).
+- Add in-console `/diff [chapter]` preview modal to inspect before/after paragraph changes, similarity ratios, and guard diagnostics without modifying any EPUB file.
+
 ## v0.2.0
 
 - Launch an interactive Textual terminal console when running `stet` with no arguments on a TTY (with `--tui` / `--no-tui` overrides and full backward compatibility for headless CLI invocations).

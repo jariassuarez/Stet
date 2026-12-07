@@ -1,4 +1,4 @@
-# Stet v0.2.0 specification
+# Stet v0.3.0 specification
 
 ## Command and configuration
 
@@ -14,13 +14,13 @@ The document parser reads XHTML as XML with external entity resolution disabled.
 
 ## Model calls and decisions
 
-Each selected chapter starts with the editor. An edit with an empty result or a different paragraph count receives corrective feedback. An empty string at one paragraph position can remove a watermark while preserving the document's element structure. Style review compares the original and the current edit. When enabled, fidelity checks an edit that passes the preceding checks. Each failed content attempt sends feedback to the editor along with the source chapter. After three rejected attempts, the source chapter is used in the output.
+Each selected chapter starts with the editor (automatically split into paragraph-boundary chunks when exceeding `max_chunk_tokens`). An edit with an empty result, a different paragraph count, or a deterministic guardrail violation (length-ratio bounds, intensity-based similarity floor, dropped numbers, or missing glossary terms) receives corrective feedback naming the offending paragraph. An empty string at one paragraph position can remove a watermark while preserving the document's element structure. Style review compares the original and the current edit with randomized A/B ordering to eliminate position bias. When enabled, fidelity checks an edit that passes the preceding checks and reports `issue_type` and `flagged_paragraphs`. Each failed content attempt sends feedback to the editor along with the source chapter. After three rejected attempts, the source chapter is used in the output.
 
 All roles use structured Chat Completions. Each request uses a 300-second timeout setting and at most three API attempts, including the first, for transport failures, timeouts, rate limits, and HTTP 502, 503, or 504. Retries wait one or two seconds. Invalid response schemas, model refusals, and fatal API errors end the run. Application diagnostics omit provider error bodies and request text. When a sampling temperature (`0.0`–`2.0`) is configured for a role, it is passed to Chat Completions; otherwise the provider default is used. Endpoint model discovery (`list_models`) and the console's `/test` command query `<base_url>/models` with a 10-second timeout and no retries.
 
 ## Concurrency and persistence
 
-A worker handles one chapter's editor and enabled checks. The main thread waits for all selected chapters and applies their decisions in one archive update. The output starts from the source by default or from the previous result with `--no-copy`. In either case, selected chapters are rendered from the source to avoid accumulating changes across runs. Rejected edits restore those chapters to source bytes. Remaining entries are copied from the baseline archive. In update mode, Stet checks the ordered archive member list and the checksums of resources outside the editable chapters against the source.
+A worker handles one chapter's editor and enabled checks. When resume is enabled, completed chapter results are recorded atomically to a sidecar checkpoint file (`<output>.stet-checkpoint.json`) keyed by source SHA-256 and cleared once the output EPUB is published. The main thread waits for all selected chapters and applies their decisions in one archive update. The output starts from the source by default or from the previous result with `--no-copy`. In either case, selected chapters are rendered from the source to avoid accumulating changes across runs. Rejected edits restore those chapters to source bytes. Remaining entries are copied from the baseline archive. In update mode, Stet checks the ordered archive member list and the checksums of resources outside the editable chapters against the source.
 
 The repository writes a temporary file beside the output and replaces the destination after the ZIP closes successfully. A failed operation removes its temporary file and preserves any existing destination. Source/output aliases are rejected. Use a single writer per output path.
 
@@ -32,5 +32,5 @@ The repository writes a temporary file beside the output and replaces the destin
 | `stet.tui` | Interactive Textual console, modals, slash commands, and live progress display |
 | `stet.domain`, `stet.epub` | Book and chapter data, reading order, and document text mapping |
 | `stet.models`, `stet.prompts`, `stet.llm` | Structured responses, prompts, and API requests |
-| `stet.services`, `stet.pipeline` | Editing, review, fidelity, and chapter orchestration |
+| `stet.services`, `stet.pipeline`, `stet.guards`, `stet.chunking`, `stet.glossary`, `stet.checkpoint` | Editing, bias-free review, fidelity, deterministic guards, chunking, glossary, checkpoint/resume, and chapter orchestration |
 | `stet.repository` | Destination validation and atomic archive writes |

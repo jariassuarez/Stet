@@ -9,8 +9,21 @@ from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, ListItem, ListView, Select, Static, Switch, TabbedContent, TabPane
+from textual.widgets import (
+    Button,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    RichLog,
+    Select,
+    Static,
+    Switch,
+    TabbedContent,
+    TabPane,
+)
 
+from stet.guards import paragraph_similarity
 from stet.llm import list_models
 from stet.prompts import validate_intensity, validate_language
 from stet.tui.state import SessionState, discover_epubs
@@ -476,3 +489,69 @@ class OptionsModal(ModalScreen[bool]):
             error.update(str(exc))
             return
         self.dismiss(True)
+
+
+class DiffPreviewModal(ModalScreen[None]):
+    """Scrollable before/after diff preview for a single chapter."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(
+        self,
+        *,
+        chapter_index: int,
+        chapter_name: str,
+        originals: list[str],
+        edited: list[str],
+        guard_note: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._chapter_index = chapter_index
+        self._chapter_name = chapter_name
+        self._originals = originals
+        self._edited = edited
+        self._guard_note = guard_note
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card diff-card"):
+            yield Static(
+                f"Diff Preview — Chapter {self._chapter_index:02d} ({self._chapter_name})",
+                classes="modal-title",
+            )
+            yield Static(self._summary_line(), id="diff-summary")
+            yield RichLog(id="diff-log", highlight=False, markup=True, wrap=True)
+            with Horizontal(classes="modal-actions"):
+                yield Button("Close", variant="primary", id="close-btn")
+
+    def _summary_line(self) -> str:
+        total = len(self._originals)
+        if len(self._edited) != total:
+            return f"[yellow]Paragraph count mismatch: {total} original vs {len(self._edited)} edited[/]"
+        changed = sum(1 for o, n in zip(self._originals, self._edited, strict=True) if o != n)
+        sims = [paragraph_similarity(o, n) for o, n in zip(self._originals, self._edited, strict=True) if n.strip()]
+        avg_sim = (sum(sims) / len(sims)) if sims else 1.0
+        note = f" · [yellow]Guard: {self._guard_note}[/]" if self._guard_note else " · [green]Guards OK[/]"
+        return f"{changed}/{total} paragraphs changed · avg similarity {avg_sim:.0%}{note}"
+
+    def on_mount(self) -> None:
+        log = self.query_one("#diff-log", RichLog)
+        if len(self._originals) != len(self._edited):
+            log.write(
+                f"[yellow]Cannot align diff: {len(self._originals)} original vs {len(self._edited)} edited paragraphs.[/]"
+            )
+            return
+        for idx, (orig, new) in enumerate(zip(self._originals, self._edited, strict=True)):
+            if orig == new:
+                log.write(f"[dim][{idx}] (unchanged) {orig}[/]")
+            elif not new.strip():
+                log.write(f"[red]- [{idx}] {orig}[/]\n[yellow]+ [{idx}] (removed watermark)[/]")
+            else:
+                sim = paragraph_similarity(orig, new)
+                log.write(f"[red]- [{idx}] {orig}[/]\n[green]+ [{idx}] {new}[/]\n[dim]  similarity {sim:.0%}[/]")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "close-btn":
+            self.dismiss(None)

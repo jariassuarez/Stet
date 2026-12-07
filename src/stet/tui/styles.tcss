@@ -169,3 +169,21 @@ ModalScreen {
     background: #0f1117;
     margin-top: 0;
 }
+
+.diff-card {
+    width: 92%;
+    height: 85%;
+}
+
+#diff-summary {
+    height: auto;
+    color: #94a3b8;
+    margin-bottom: 1;
+}
+
+#diff-log {
+    height: 1fr;
+    border: round #30363d;
+    background: #0f1117;
+    padding: 0 1;
+}

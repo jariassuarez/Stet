@@ -455,3 +455,58 @@ def test_tui_slash_test_reports_failure_without_leaking_key(tmp_path):
             assert "sk-secret-value" not in log_text
 
     asyncio.run(scenario())
+
+
+def test_tui_glossary_commands_persist_per_book(tmp_path, minimal_epub_path):
+    from stet.glossary import glossary_path, load_glossary
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            for command in ("/glossary add Kurogane=Kurogane", "/glossary add Aether=Ether", "/glossary"):
+                cmd.value = command
+                await pilot.press("enter")
+                await pilot.pause()
+
+            assert app.state.glossary == {"Kurogane": "Kurogane", "Aether": "Ether"}
+            saved = load_glossary(glossary_path(Path(minimal_epub_path)))
+            assert saved.entries == {"Kurogane": "Kurogane", "Aether": "Ether"}
+
+            cmd.value = "/glossary rm Aether"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.glossary == {"Kurogane": "Kurogane"}
+
+    asyncio.run(scenario())
+
+
+def test_tui_diff_preview_opens_modal_without_writing_epub(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.modals import DiffPreviewModal
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/diff 0"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert isinstance(app.screen, DiffPreviewModal)
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not (out_dir / "minimal.epub").exists()
+
+    asyncio.run(scenario())

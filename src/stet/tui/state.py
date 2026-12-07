@@ -7,6 +7,7 @@ from typing import Any
 
 from stet.config import Config, save_config
 from stet.epub import EpubParser
+from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
 from stet.utils import natural_sort_key
 
@@ -66,12 +67,14 @@ class SessionState:
     fidelity: bool
     books_dir: str
     output_dir: str
+    max_chunk_tokens: int = 3000
     book_path: Path | None = None
     chapter_count: int = 0
     chapter_paths: list[str] = field(default_factory=list)
     initial: int = 0
     final: int = 0
     no_copy: bool = False
+    glossary: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_config(
@@ -121,6 +124,7 @@ class SessionState:
             fidelity=config.fidelity if fidelity is None else fidelity,
             books_dir=str(input_path) if input_path and input_path.is_dir() else config.input_path,
             output_dir=str(output_dir) if output_dir is not None else config.output_path,
+            max_chunk_tokens=config.max_chunk_tokens,
             initial=initial,
             final=final,
             no_copy=no_copy,
@@ -147,6 +151,14 @@ class SessionState:
             self.initial = 0
         if self.final > count:
             self.final = 0
+        with suppress(Exception):
+            self.glossary = load_glossary(glossary_path(path)).entries
+
+    def save_book_glossary(self) -> Path | None:
+        """Persist the current glossary for the selected book."""
+        if self.book_path is None:
+            return None
+        return save_glossary(Glossary(entries=dict(self.glossary)), glossary_path(self.book_path))
 
     def effective_reviewer(self) -> tuple[str, str, str, float | None]:
         """Return resolved (base_url, api_key, model, temperature) for the reviewer."""
@@ -189,6 +201,7 @@ class SessionState:
             "fidelity": self.fidelity,
             "input_path": self.books_dir,
             "output_path": self.output_dir,
+            "max_chunk_tokens": self.max_chunk_tokens,
         }
         if not self.reviewer_inherit:
             data["reviewer_base_url"] = self.reviewer_base_url

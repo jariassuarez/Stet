@@ -50,7 +50,23 @@ def validate_intensity(intensity: str) -> EditIntensity:
     return normalized
 
 
-def build_editor_prompt(language: str = "English", intensity: EditIntensity = "balanced") -> str:
+def _glossary_suffix(glossary: dict[str, str] | None) -> str:
+    if not glossary:
+        return ""
+    lines = [
+        f"- {src.strip()} -> {dst.strip()}" for src, dst in sorted(glossary.items()) if src.strip() and dst.strip()
+    ]
+    if not lines:
+        return ""
+    return "\n\nGlossary (use these exact spellings/translations consistently):\n" + "\n".join(lines)
+
+
+def build_editor_prompt(
+    language: str = "English",
+    intensity: EditIntensity = "balanced",
+    *,
+    glossary: dict[str, str] | None = None,
+) -> str:
     """Build the editor system prompt for the requested target language and intensity."""
     target = validate_language(language)
     level = validate_intensity(intensity)
@@ -73,18 +89,22 @@ def build_editor_prompt(language: str = "English", intensity: EditIntensity = "b
         "- Remove intrusive watermarks that do not belong to the story. Return one entry per input paragraph and use an empty string when removal leaves a paragraph blank.\n"
         "- Output clean prose only — no bolding, no annotations\n"
         "- Do not remove quotation marks from short standalone lines — these may represent internal thought or narration conventions from the source text."
+        f"{_glossary_suffix(glossary)}"
     )
 
 
-def build_fidelity_prompt(language: str = "English") -> str:
+def build_fidelity_prompt(language: str = "English", *, glossary: dict[str, str] | None = None) -> str:
     """Build the fidelity-check system prompt for the requested target language."""
     target = validate_language(language)
     return (
-        f"Check if the edited {target} text deleted any relevant sentences or changed any names/numbers/facts from the original. "
+        f"Check if the edited {target} text deleted relevant sentences, invented new details, "
+        "changed names/numbers/facts, or drifted in core concepts or tone from the original. "
         "Editor notes and watermarks are not relevant to the story. "
-        "Return has_issues=false unless you find a concrete deletion or rename. "
+        "Return has_issues=false and issue_type='none' unless you find a concrete omission, addition, rename, or concept drift. "
+        "When has_issues=true, set issue_type and list the affected 0-based paragraph indices in flagged_paragraphs. "
         "The issues field must be empty or a single sentence under 12 words. No lists. "
         "The recommendation field must give actionable advice to the editor on how to fix the problem. Max 20 words."
+        f"{_glossary_suffix(glossary)}"
     )
 
 

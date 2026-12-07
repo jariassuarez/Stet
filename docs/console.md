@@ -43,6 +43,8 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
 | `/opinion <on\|off>` | Enable or disable the style-review pass |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
+| `/glossary [add\|rm\|scan\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`) or scan the book for recurring proper nouns |
+| `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |
 | `/test` | Verify that each configured endpoint and API key works and check whether the configured model is listed |
 | `/save` | Persist current settings to `~/.config/stet/config.json` |
 | `/run` | Start processing the selected book |
@@ -59,13 +61,15 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 5. Click **Apply (session)** to use the settings for the current session only, or **Save to config** to persist them.
 6. Run `/test` in the console to verify endpoint reachability, authentication, and model availability before starting a book run.
 
-## Edit intensity levels
+## Edit intensity levels & guardrails
 
 | Intensity | Behavior |
 | --- | --- |
-| `light` | Proofread only: fixes grammar, spelling, punctuation, capitalization, obvious typos, and intrusive watermarks while keeping original phrasing intact. |
+| `light` | Proofread only: fixes grammar, spelling, punctuation, capitalization, obvious typos, and intrusive watermarks while keeping original phrasing intact. Enforces strict length-ratio and similarity guardrails. |
 | `balanced` *(default)* | Produces natural, idiomatic prose in the target language, restructuring awkward sentences while preserving meaning, tone, and facts. |
 | `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
+
+All runs automatically preserve numbers, enforce locked glossary terms, randomize style-review A/B presentation order to avoid position bias, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
 
 ## Persistent configuration (`~/.config/stet/config.json`)
 

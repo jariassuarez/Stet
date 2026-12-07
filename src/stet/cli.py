@@ -14,6 +14,7 @@ from openai import OpenAIError
 
 from stet.config import Config, load_config
 from stet.epub import EpubParser
+from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES
@@ -71,9 +72,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--initial", type=int, default=0, help="First chapter index, inclusive (default: 0)")
     parser.add_argument("--final", type=int, default=0, help="Stop before this chapter index (0 = through the end)")
     parser.add_argument("--max-workers", type=int, help="Maximum parallel chapters")
+    parser.add_argument(
+        "--max-chunk-tokens",
+        type=int,
+        help="Maximum estimated input tokens per chapter chunk (0 disables chunking)",
+    )
     parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
     parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically checkpoint completed chapters and resume interrupted runs",
+    )
+    parser.add_argument("--glossary", type=Path, help="JSON glossary file ({source: target}) for consistent terms")
     parser.add_argument(
         "--tui",
         action=argparse.BooleanOptionalAction,
@@ -139,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fidelity_temperature=args.fidelity_temperature,
             target_language=args.language,
             edit_intensity=args.intensity,
+            max_chunk_tokens=args.max_chunk_tokens,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -155,6 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
+        glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path
@@ -181,6 +196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     temperature=config.editor_temperature,
                     language=config.target_language,
                     intensity=config.edit_intensity,
+                    glossary=glossary_entries,
                 )
             )
             reviewer = editor
@@ -194,6 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         temperature=config.reviewer_temperature,
                         language=config.target_language,
                         intensity=config.edit_intensity,
+                        glossary=glossary_entries,
                     )
                 )
             if use_fidelity:
@@ -205,17 +222,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                         temperature=config.fidelity_temperature,
                         language=config.target_language,
                         intensity=config.edit_intensity,
+                        glossary=glossary_entries,
                     )
                 )
             pipeline = BookCorrectionPipeline(
-                CorrectionService(editor),
-                ReviewService(reviewer, fidelity),
+                CorrectionService(editor, max_chunk_tokens=config.max_chunk_tokens or None),
+                ReviewService(reviewer, fidelity, randomize_order=True),
                 repository,
                 max_workers=config.default_max_workers,
                 opinion=use_opinion,
                 fidelity=use_fidelity,
                 output_dir=output,
                 fresh_copy=not args.no_copy,
+                intensity=config.edit_intensity,
+                enable_guards=True,
+                glossary=glossary_entries,
+                resume=args.resume,
             )
             pipeline.run(book, args.initial, args.final)
 

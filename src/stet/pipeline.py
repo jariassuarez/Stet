@@ -6,9 +6,13 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
+from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
+from stet.guards import check_paragraph_guards
+from stet.prompts import EditIntensity
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import estimate_tokens
@@ -62,6 +66,10 @@ class BookCorrectionPipeline:
         output_dir: str = "",
         *,
         fresh_copy: bool = False,
+        intensity: EditIntensity = "balanced",
+        enable_guards: bool = False,
+        glossary: dict[str, str] | None = None,
+        resume: bool = False,
         on_event: Callable[[PipelineEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -75,6 +83,10 @@ class BookCorrectionPipeline:
         self._fidelity = fidelity
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
+        self._intensity = intensity
+        self._enable_guards = enable_guards
+        self._glossary = glossary
+        self._resume = resume
         self._on_event = on_event
         self._cancel_event = cancel_event
 
@@ -105,6 +117,15 @@ class BookCorrectionPipeline:
             return "Return the chapter text with its original paragraphs."
         if len(chapter.corrected) != len(chapter.paragraphs):
             return "Return one result per input paragraph, using an empty string for a removed watermark."
+        if self._enable_guards:
+            guard_feedback = check_paragraph_guards(
+                chapter.paragraphs,
+                chapter.corrected,
+                intensity=self._intensity,
+                glossary=self._glossary,
+            )
+            if guard_feedback is not None:
+                return guard_feedback
         if self._opinion:
             self._emit(
                 PipelineEvent(
@@ -135,7 +156,11 @@ class BookCorrectionPipeline:
             )
             fidelity = self._review.check_fidelity(chapter)
             if fidelity.has_issues:
-                return fidelity.recommendation or fidelity.issues
+                base = fidelity.recommendation or fidelity.issues
+                if fidelity.flagged_paragraphs:
+                    indices_str = ", ".join(str(i) for i in fidelity.flagged_paragraphs)
+                    return f"Focus on paragraph(s) {indices_str}: {base}"
+                return base
         return None
 
     def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[PipelineStage, int]:
@@ -188,13 +213,48 @@ class BookCorrectionPipeline:
 
         start = time.perf_counter()
         completed_tokens = 0
+        completed = 0
+        store: CheckpointStore | None = None
+        pending_indices = list(indices)
+
+        if self._resume:
+            dest = self._repo.output_path(book, self._output_dir)
+            source_hash = file_sha256(Path(book.source_epub)) if book.source_epub else ""
+            store = CheckpointStore.load(checkpoint_path(dest), source_hash)
+            remaining: list[int] = []
+            for idx in indices:
+                if idx in store.chapters:
+                    restored = store.chapters[idx]
+                    book.chapters[idx].corrected = list(restored)
+                    completed += 1
+                    outcome: PipelineStage = "accepted" if restored else "kept_original"
+                    self._emit(
+                        PipelineEvent(
+                            stage=outcome,
+                            chapter_index=idx,
+                            source_path=book.chapters[idx].source_path,
+                            attempt=0,
+                            completed=completed,
+                            total=total,
+                            elapsed=0.0,
+                            tokens_per_sec=0.0,
+                            message="resumed from checkpoint",
+                        )
+                    )
+                else:
+                    remaining.append(idx)
+            pending_indices = remaining
+
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-            futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in indices}
+            futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in pending_indices}
             try:
-                for completed, future in enumerate(as_completed(futures), start=1):
+                for future in as_completed(futures):
                     outcome, attempts = future.result()
-                    self._check_cancelled()
                     index = futures[future]
+                    if store is not None:
+                        store.record(index, book.chapters[index].corrected)
+                    self._check_cancelled()
+                    completed += 1
                     completed_tokens += estimate_tokens("\n\n".join(book.chapters[index].paragraphs))
                     elapsed = time.perf_counter() - start
                     tok_per_sec = completed_tokens / elapsed if elapsed else 0.0
@@ -232,4 +292,6 @@ class BookCorrectionPipeline:
         elapsed = time.perf_counter() - start
         self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
         self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
+        if store is not None:
+            store.clear()
         self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=time.perf_counter() - start))
