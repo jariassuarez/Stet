@@ -1,13 +1,16 @@
 """Modal dialogs for book selection, model/API configuration, and editing options."""
 
+import difflib
 import math
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+from rich.markup import escape as escape_markup
 from textual import work
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -25,6 +28,7 @@ from textual.widgets import (
 
 from stet.guards import paragraph_similarity
 from stet.llm import list_models
+from stet.pipeline import ChapterReviewContext
 from stet.prompts import validate_intensity, validate_language
 from stet.tui.state import SessionState, discover_epubs
 
@@ -448,6 +452,9 @@ class OptionsModal(ModalScreen[bool]):
             with Horizontal(classes="switch-row"):
                 yield Switch(value=self._state.fidelity, id="fidelity-switch")
                 yield Label("Fidelity check (detect omissions & name changes)", classes="switch-label")
+            with Horizontal(classes="switch-row"):
+                yield Switch(value=self._state.manual_review, id="manual-review-switch")
+                yield Label("Manual review (side-by-side paragraph diff before commit)", classes="switch-label")
             yield Static("", id="options-error", classes="error-text")
             with Horizontal(classes="modal-actions"):
                 yield Button("Cancel", id="cancel-btn")
@@ -482,6 +489,7 @@ class OptionsModal(ModalScreen[bool]):
             self._state.max_workers = workers
             self._state.opinion = self.query_one("#opinion-switch", Switch).value
             self._state.fidelity = self.query_one("#fidelity-switch", Switch).value
+            self._state.manual_review = self.query_one("#manual-review-switch", Switch).value
 
             if persist:
                 self._state.save()
@@ -555,3 +563,181 @@ class DiffPreviewModal(ModalScreen[None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close-btn":
             self.dismiss(None)
+
+
+_WORD_TOKEN_RE = re.compile(r"\S+|\s+")
+
+
+def highlight_side_by_side_diff(original: str, edited: str) -> tuple[str, str]:
+    """Build Rich-markup side-by-side word diff strings for original (left) and edited (right)."""
+    if not edited.strip():
+        return (f"[bold red]{escape_markup(original)}[/]", "[yellow italic](removed watermark)[/]")
+    if original == edited:
+        escaped = escape_markup(original)
+        return (escaped, escaped)
+
+    orig_tokens = _WORD_TOKEN_RE.findall(original)
+    edit_tokens = _WORD_TOKEN_RE.findall(edited)
+    matcher = difflib.SequenceMatcher(None, orig_tokens, edit_tokens, autojunk=False)
+    left_parts: list[str] = []
+    right_parts: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        orig_seg = escape_markup("".join(orig_tokens[i1:i2]))
+        edit_seg = escape_markup("".join(edit_tokens[j1:j2]))
+        if tag == "equal":
+            left_parts.append(orig_seg)
+            right_parts.append(edit_seg)
+        elif tag == "delete":
+            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
+        elif tag == "insert":
+            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
+        elif tag == "replace":
+            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
+            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
+    return ("".join(left_parts), "".join(right_parts))
+
+
+class ParagraphReviewModal(ModalScreen[list[str] | None]):
+    """Scrollable side-by-side paragraph diff viewer/reviewer with reviewer & fidelity verdicts."""
+
+    BINDINGS = [
+        ("escape", "cancel", "Back"),
+        ("A", "accept_all", "Accept all"),
+        ("K", "keep_all", "Keep all"),
+    ]
+
+    def __init__(self, ctx: ChapterReviewContext) -> None:
+        super().__init__()
+        self._ctx = ctx
+        default_accept = ctx.auto_outcome == "accepted"
+        self._accepted: list[bool] = [default_accept for _ in ctx.originals]
+
+    def compose(self) -> ComposeResult:
+        total = len(self._ctx.originals)
+        name = Path(self._ctx.source_path).name or self._ctx.source_path
+        flagged_set = (
+            set(self._ctx.fidelity_check.flagged_paragraphs)
+            if self._ctx.fidelity_check is not None and self._ctx.fidelity_check.has_issues
+            else set()
+        )
+        with Vertical(classes="modal-card review-card"):
+            yield Static(
+                f"Chapter {self._ctx.chapter_index:02d} ({name}) — {total} paragraph(s)  [dim](Esc to return)[/]",
+                id="review-title",
+                classes="modal-title",
+            )
+            yield Static(self._verdicts_markup(), id="review-verdicts")
+            with Horizontal(id="review-columns-header"):
+                yield Static("Original (Left)", id="review-col-left", classes="review-col-title")
+                yield Static("Edited (Right)", id="review-col-right", classes="review-col-title")
+            with VerticalScroll(id="review-scroll"):
+                if total == 0:
+                    yield Static("[dim]Empty chapter[/]")
+                for idx, (orig, edited) in enumerate(zip(self._ctx.originals, self._ctx.edited, strict=True)):
+                    left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
+                    sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
+                    flag_badge = " · [bold red]FLAGGED BY FIDELITY[/]" if idx in flagged_set else ""
+                    with Vertical(classes="para-block"):
+                        with Horizontal(classes="para-header"):
+                            yield Static(
+                                f"[bold]#{idx}[/] · similarity {sim:.0%}{flag_badge}",
+                                classes="para-label",
+                            )
+                            yield Button(
+                                self._toggle_label(idx),
+                                variant="success" if self._accepted[idx] else "warning",
+                                id=f"toggle-{idx}",
+                                classes="para-toggle",
+                            )
+                        with Horizontal(classes="para-split"):
+                            yield Static(left_markup, classes="para-left")
+                            yield Static(right_markup, classes="para-right")
+            yield Static(self._status_markup(), id="review-status")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Accept all (A)", id="accept-all-btn")
+                yield Button("Keep all (K)", id="keep-all-btn")
+                yield Button("Back (Esc)", id="cancel-btn")
+                yield Button("Commit chapter", variant="primary", id="commit-btn")
+
+    def on_mount(self) -> None:
+        self.query_one("#review-scroll", VerticalScroll).focus()
+
+    def _toggle_label(self, idx: int) -> str:
+        return "Accepted ✓" if self._accepted[idx] else "Original ↺"
+
+    def _status_markup(self) -> str:
+        total = len(self._ctx.originals)
+        accepted_count = sum(1 for flag in self._accepted if flag)
+        return f"{accepted_count}/{total} paragraphs accepted · Scroll with wheel/arrows · Click any paragraph badge to toggle"
+
+    def _verdicts_markup(self) -> str:
+        lines: list[str] = []
+        verdict = self._ctx.review_verdict
+        if verdict is None:
+            lines.append("[dim]Reviewer:[/] not run (disabled)")
+        else:
+            winner = "[green]TEXT_B (edited)[/]" if verdict.better == "TEXT_B" else "[yellow]TEXT_A (original)[/]"
+            parts = [p for p in (verdict.comparison, verdict.reasoning) if p]
+            detail = escape_markup(" ".join(parts))
+            rec = f" · [cyan]Rec: {escape_markup(verdict.recommendation)}[/]" if verdict.recommendation else ""
+            lines.append(f"[bold]Reviewer:[/] {winner} — {detail}{rec}")
+
+        fidelity = self._ctx.fidelity_check
+        if fidelity is None:
+            lines.append("[dim]Fidelity:[/] not run (disabled)")
+        elif not fidelity.has_issues:
+            lines.append("[bold]Fidelity:[/] [green]OK — no omissions, additions, or factual drift[/]")
+        else:
+            flagged = ", ".join(str(i) for i in fidelity.flagged_paragraphs) if fidelity.flagged_paragraphs else "none"
+            issue = escape_markup(fidelity.issues or "Issue detected")
+            rec = f" · [cyan]Rec: {escape_markup(fidelity.recommendation)}[/]" if fidelity.recommendation else ""
+            lines.append(
+                f"[bold]Fidelity:[/] [yellow]ISSUE ({escape_markup(fidelity.issue_type)}, flagged: {flagged})[/] — {issue}{rec}"
+            )
+
+        if self._ctx.guard_note:
+            lines.append(f"[bold]Guards:[/] [yellow]{escape_markup(self._ctx.guard_note)}[/]")
+        else:
+            lines.append("[bold]Guards:[/] [green]OK[/]")
+        return "\n".join(lines)
+
+    def _sync_toggles(self) -> None:
+        for idx in range(len(self._accepted)):
+            btn = self.query_one(f"#toggle-{idx}", Button)
+            btn.label = self._toggle_label(idx)
+            btn.variant = "success" if self._accepted[idx] else "warning"
+        self.query_one("#review-status", Static).update(self._status_markup())
+
+    def action_accept_all(self) -> None:
+        self._accepted = [True for _ in self._ctx.originals]
+        self._sync_toggles()
+
+    def action_keep_all(self) -> None:
+        self._accepted = [False for _ in self._ctx.originals]
+        self._sync_toggles()
+
+    def action_commit(self) -> None:
+        chosen = [
+            edited if keep_edited else orig
+            for orig, edited, keep_edited in zip(self._ctx.originals, self._ctx.edited, self._accepted, strict=True)
+        ]
+        self.dismiss(chosen)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id or ""
+        if btn_id.startswith("toggle-"):
+            idx = int(btn_id.split("-", 1)[1])
+            self._accepted[idx] = not self._accepted[idx]
+            self._sync_toggles()
+            return
+        if btn_id == "accept-all-btn":
+            self.action_accept_all()
+        elif btn_id == "keep-all-btn":
+            self.action_keep_all()
+        elif btn_id == "commit-btn":
+            self.action_commit()
+        elif btn_id == "cancel-btn":
+            self.action_cancel()

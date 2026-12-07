@@ -76,6 +76,7 @@ class SessionState:
     no_copy: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
     style_guide: str = ""
+    manual_review: bool = False
 
     @classmethod
     def from_config(
@@ -127,6 +128,7 @@ class SessionState:
             output_dir=str(output_dir) if output_dir is not None else config.output_path,
             max_chunk_tokens=config.max_chunk_tokens,
             style_guide=config.style_guide,
+            manual_review=config.manual_review,
             initial=initial,
             final=final,
             no_copy=no_copy,
@@ -204,6 +206,7 @@ class SessionState:
             "input_path": self.books_dir,
             "output_path": self.output_dir,
             "max_chunk_tokens": self.max_chunk_tokens,
+            "manual_review": self.manual_review,
         }
         if self.style_guide.strip():
             data["style_guide"] = self.style_guide.strip()

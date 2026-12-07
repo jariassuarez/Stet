@@ -587,3 +587,104 @@ def test_tui_preset_and_retry_commands(tmp_path, minimal_epub_path):
             assert (out_dir / "minimal.epub").is_file()
 
     asyncio.run(scenario())
+
+
+def test_tui_manual_review_option_and_paragraph_modal_commit_and_cancel(tmp_path, minimal_epub_path):
+    from textual.widgets import DataTable
+
+    from stet.epub import EpubParser
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def wait_until(predicate, pilot, timeout: float = 5.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError("Timed out waiting for condition")
+            await pilot.pause(0.05)
+
+    async def scenario() -> None:
+        cfg = load_config(max_workers=1)
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(120, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/review on"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.manual_review is True
+            assert app.state.to_stored_dict()["manual_review"] is True
+
+            # Run in manual review mode with 1 worker: pauses after chapter 0 before editing chapter 1
+            cmd.value = "/run"
+            await pilot.press("enter")
+            await wait_until(lambda: 0 in app._pending_batch, pilot)
+
+            dest = out_dir / "minimal.epub"
+            assert not dest.exists()
+            assert 0 in app._chapter_reviews
+            assert 1 not in app._chapter_reviews  # Did NOT keep editing chapter 1 while waiting!
+
+            # Focus chapters table and open row 0 (same RowSelected event as double-click)
+            table = app.query_one("#chapters", DataTable)
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ParagraphReviewModal)
+            verdict_text = app.screen._verdicts_markup()
+            assert "TEXT_B (edited)" in verdict_text
+            assert "B is better." in verdict_text
+            assert "Fidelity:" in verdict_text and "OK" in verdict_text
+            assert "not run" not in verdict_text
+
+            # Escape returns to the initial main screen without committing
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, ParagraphReviewModal)
+            assert not dest.exists()
+            assert 0 in app._pending_batch
+
+            # Open row 0 again, toggle paragraph 0 to keep original, then commit chapter 0
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ParagraphReviewModal)
+            await pilot.click("#toggle-0")
+            await pilot.pause()
+            await pilot.click("#commit-btn")
+
+            # Committing chapter 0 unblocks chapter 1, which then pauses for review
+            await wait_until(lambda: 1 in app._pending_batch, pilot)
+            assert dest.is_file()
+            edited_book = EpubParser().parse(str(dest))
+            orig_book = EpubParser().parse(minimal_epub_path)
+            assert edited_book.chapters[0].paragraphs[0] == orig_book.chapters[0].paragraphs[0]
+            if len(edited_book.chapters[0].paragraphs) > 1:
+                assert edited_book.chapters[0].paragraphs[1] != orig_book.chapters[0].paragraphs[1]
+
+            # Commit remaining paused chapter 1 via /commit and finish cleanly
+            cmd.focus()
+            cmd.value = "/commit"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not app._pipeline_running
+
+    asyncio.run(scenario())
+
+
+def test_highlight_side_by_side_diff_marks_changes_and_escapes_brackets():
+    from stet.tui.modals import highlight_side_by_side_diff
+
+    left, right = highlight_side_by_side_diff("He saw [old] wolf.", "He saw [new] fox.")
+    assert "\\[old]" in left
+    assert "\\[new]" in right
+    assert "red" in left
+    assert "green" in right
+
+    wm_left, wm_right = highlight_side_by_side_diff("FreeNovel.com", "")
+    assert "FreeNovel.com" in wm_left
+    assert "removed watermark" in wm_right

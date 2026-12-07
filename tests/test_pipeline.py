@@ -384,3 +384,76 @@ class TestBookCorrectionPipeline:
         assert pipeline.last_report.accepted_count == 1
         assert pipeline.last_report.chapters[0].attempts == 2
         assert len(pipeline.last_report.chapters[0].feedback_history) == 1
+
+    def test_manual_chapter_review_hook_applies_user_selection_and_receives_verdicts(
+        self, mock_correction, mock_review, mock_repo
+    ):
+        from stet.models import FidelityCheck, ReviewVerdict
+        from stet.pipeline import ChapterReviewContext
+
+        chapter = Chapter(["Original one.", "Original two."], "ch0.xhtml")
+        book = Book()
+        book.chapters = [chapter]
+
+        def edit(ch):
+            ch.corrected = ["Edited one.", "Edited two."]
+
+        verdict = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Smoother.",
+            text_a_quality="Stiff",
+            text_b_quality="Fluent",
+            comparison="B reads better.",
+            recommendation="",
+        )
+        fidelity = FidelityCheck(has_issues=False, issues="", recommendation="")
+        mock_correction.correct.side_effect = edit
+        mock_review.review.return_value = verdict
+        mock_review.check_fidelity.return_value = fidelity
+
+        seen: list[ChapterReviewContext] = []
+
+        def approve_partial(ctx: ChapterReviewContext) -> list[str]:
+            seen.append(ctx)
+            return [ctx.edited[0], ctx.originals[1]]
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir="/output",
+            on_chapter_review=approve_partial,
+        )
+        pipeline.run(book)
+
+        assert len(seen) == 1
+        assert seen[0].review_verdict == verdict
+        assert seen[0].fidelity_check == fidelity
+        assert chapter.corrected == ["Edited one.", "Original two."]
+        mock_repo.replace_chapters.assert_called_once()
+
+    def test_manual_chapter_review_hook_cancel_aborts_before_save(self, mock_correction, mock_review, mock_repo):
+        from stet.pipeline import PipelineCancelledError
+
+        chapter = Chapter(["Original one."], "ch0.xhtml")
+        book = Book()
+        book.chapters = [chapter]
+        mock_correction.correct.side_effect = lambda ch: setattr(ch, "corrected", ["Edited one."])
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=False,
+            output_dir="/output",
+            on_chapter_review=lambda _ctx: None,
+        )
+        with pytest.raises(PipelineCancelledError):
+            pipeline.run(book)
+
+        mock_repo.replace_chapters.assert_not_called()

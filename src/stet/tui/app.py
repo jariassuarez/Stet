@@ -32,12 +32,19 @@ from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, TokenUsage, list_models
-from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
+from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
 from stet.report import RunReport, estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.tui.modals import BookSelectModal, DiffPreviewModal, ModelConfigModal, ModelFetcher, OptionsModal
+from stet.tui.modals import (
+    BookSelectModal,
+    DiffPreviewModal,
+    ModelConfigModal,
+    ModelFetcher,
+    OptionsModal,
+    ParagraphReviewModal,
+)
 from stet.tui.state import SessionState, mask_secret
 
 SLASH_COMMANDS = [
@@ -58,6 +65,8 @@ SLASH_COMMANDS = [
     "/estimate",
     "/report",
     "/diff",
+    "/review",
+    "/commit",
     "/retry",
     "/test",
     "/run",
@@ -106,6 +115,11 @@ class StetApp(App[int]):
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
         self._last_report: RunReport | None = None
+        self._last_book: Any = None
+        self._chapter_reviews: dict[int, ChapterReviewContext] = {}
+        self._committed_chapters: set[int] = set()
+        self._pending_batch: set[int] = set()
+        self._batch_continue_event: threading.Event | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -172,10 +186,11 @@ class StetApp(App[int]):
         rev_desc = f"on ({rev_model})" if self.state.opinion else "off"
         fid_desc = f"on ({fid_model})" if self.state.fidelity else "off"
         mode_desc = "update (--no-copy)" if self.state.no_copy else "fresh copy"
+        manual_suffix = " · [cyan]Manual review: on[/]" if self.state.manual_review else ""
         pipeline_line = (
             f"[bold]Pipeline:[/] Editor [{self.state.editor_base_url}] · "
             f"Review [{rev_desc}] · Fidelity [{fid_desc}] · "
-            f"Workers: {self.state.max_workers} · Output: {mode_desc}"
+            f"Workers: {self.state.max_workers} · Output: {mode_desc}{manual_suffix}"
         )
         _ = (rev_url, fid_url)
         self.query_one("#summary", Static).update(f"{book_line}\n{pipeline_line}")
@@ -228,6 +243,8 @@ class StetApp(App[int]):
     def action_quit_app(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
+        if self._batch_continue_event is not None:
+            self._batch_continue_event.set()
         self.exit(0)
 
     def action_cancel_run(self) -> None:
@@ -235,6 +252,8 @@ class StetApp(App[int]):
             self._write_log("[dim]No active run to cancel.[/]")
             return
         self._cancel_event.set()
+        if self._batch_continue_event is not None:
+            self._batch_continue_event.set()
         self._write_log("[yellow]Cancellation requested — waiting for active requests to stop...[/]")
 
     def action_start_run(self) -> None:
@@ -324,6 +343,11 @@ class StetApp(App[int]):
         try:
             book = EpubParser().parse(str(self.state.book_path))
             BookCorrectionPipeline.chapter_range(book, self.state.initial, self.state.final)
+            self._last_book = book
+            self._chapter_reviews.clear()
+            self._committed_chapters.clear()
+            self._pending_batch.clear()
+            self._batch_continue_event = None
             repository = EpubRepository()
             destination = repository.output_path(book, self.state.output_dir)
             if self.state.no_copy and not destination.is_file():
@@ -387,11 +411,17 @@ class StetApp(App[int]):
                     intensity=self.state.edit_intensity,
                     enable_guards=True,
                     glossary=self.state.glossary or None,
-                    resume=True,
+                    resume=not self.state.manual_review,
+                    defer_save=self.state.manual_review,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
+                    on_chapter_ready=lambda ctx: self.call_from_thread(self._store_chapter_review, ctx),
+                    on_batch_wait=self._wait_for_batch_commit if self.state.manual_review else None,
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
+                self._last_book = book
+                for idx, ctx in pipeline.chapter_reviews.items():
+                    self._chapter_reviews[idx] = ctx
                 clients = [editor]
                 if reviewer is not editor:
                     clients.append(reviewer)
@@ -407,7 +437,18 @@ class StetApp(App[int]):
                 if (usage.total_tokens or usage.requests)
                 else ""
             )
-            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]{usage_suffix}")
+            if self.state.manual_review:
+                self.call_from_thread(
+                    self._on_run_finished,
+                    f"[bold cyan]Manual review ready[/]{usage_suffix} — double-click any chapter (or press Enter) "
+                    "to inspect side-by-side diffs & verdicts, or run [bold]/commit[/] to save all.",
+                )
+            else:
+                self.call_from_thread(
+                    self._on_run_finished,
+                    f"[bold green]Saved {destination}[/]{usage_suffix} "
+                    "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
+                )
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
         except OpenAIError as exc:
@@ -450,6 +491,8 @@ class StetApp(App[int]):
     def _on_run_finished(self, summary: str) -> None:
         self._pipeline_running = False
         self._cancel_event = None
+        self._pending_batch.clear()
+        self._batch_continue_event = None
         self._write_log(summary)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -496,6 +539,8 @@ class StetApp(App[int]):
                     "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
                     "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
+                    "  [cyan]/review[/] [on|off|N]     Toggle manual side-by-side review or review chapter N\n"
+                    "  [cyan]/commit[/]                Commit all reviewed chapters to the output EPUB\n"
                     "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
@@ -598,6 +643,10 @@ class StetApp(App[int]):
                 self._handle_report_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
+            elif cmd == "/review":
+                self._handle_review_command(args)
+            elif cmd == "/commit":
+                self._handle_commit_command()
             elif cmd == "/retry":
                 self._start_chapter_retry(args)
             elif cmd == "/save":
@@ -952,3 +1001,221 @@ class StetApp(App[int]):
                 guard_note=guard_note,
             )
         )
+
+    def _store_chapter_review(self, ctx: ChapterReviewContext) -> None:
+        self._chapter_reviews[ctx.chapter_index] = ctx
+
+    def _begin_batch_pause(self, batch_indices: list[int], event: threading.Event) -> None:
+        self._pending_batch = {idx for idx in batch_indices if idx not in self._committed_chapters}
+        self._batch_continue_event = event
+        if not self._pending_batch:
+            event.set()
+            return
+        listed = ", ".join(f"{idx:02d}" for idx in sorted(self._pending_batch))
+        self.query_one("#metrics", Static).update("paused — double-click chapter to review")
+        self._write_log(
+            f"[bold cyan]Paused for review[/] (chapter(s) {listed}). "
+            "Double-click each chapter to inspect diffs & commit, or run [bold]/commit[/] to continue."
+        )
+
+    def _wait_for_batch_commit(self, batch_indices: list[int]) -> bool:
+        event = threading.Event()
+        self.call_from_thread(self._begin_batch_pause, batch_indices, event)
+        while not event.wait(timeout=0.1):
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                return False
+        return not (self._cancel_event is not None and self._cancel_event.is_set())
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "chapters":
+            return
+        raw_key = event.row_key.value
+        if not isinstance(raw_key, str) or not raw_key.isdigit():
+            return
+        index = int(raw_key)
+        ctx = self._chapter_reviews.get(index)
+        if ctx is not None and self._last_book is not None:
+            self._open_single_chapter_review_modal(self._last_book, index, ctx)
+            return
+        if not self._pipeline_running and self.state.book_path is not None:
+            self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
+            self._single_chapter_review_worker(index)
+            return
+        self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
+
+    def _handle_commit_command(self) -> None:
+        if self._pipeline_running and not self._pending_batch:
+            self._write_log("[yellow]Cannot commit while chapters are actively editing.[/]")
+            return
+        if self._last_book is None or not self._chapter_reviews:
+            self._write_log("[dim]No reviewed chapters to commit. Run /run first.[/]")
+            return
+        indices = sorted(self._pending_batch) if self._pending_batch else sorted(self._chapter_reviews)
+        repo = EpubRepository()
+        dest = repo.output_path(self._last_book, self.state.output_dir)
+        fresh = (not self.state.no_copy) and (not dest.is_file())
+        repo.replace_chapters(self._last_book, indices, self.state.output_dir, fresh_copy=fresh)
+        table = self.query_one("#chapters", DataTable)
+        for idx in indices:
+            self._committed_chapters.add(idx)
+            self._pending_batch.discard(idx)
+            if idx in self._row_keys:
+                table.update_cell(self._row_keys[idx], "status", "committed")
+        self._write_log(f"[bold green]Committed {len(indices)} chapter(s) to {dest}[/]")
+        if self._batch_continue_event is not None and not self._pending_batch:
+            self._batch_continue_event.set()
+
+    def _handle_review_command(self, args: list[str]) -> None:
+        if not args:
+            self._write_log(f"Manual review before commit: [bold]{'on' if self.state.manual_review else 'off'}[/]")
+            return
+        token = args[0].lower()
+        if token in ("on", "true", "yes"):
+            self.state.manual_review = True
+            self._refresh_ui()
+            self._write_log("[green]Manual review mode enabled.[/] /run will show side-by-side diffs before commit.")
+            return
+        if token in ("off", "false", "no"):
+            self.state.manual_review = False
+            self._refresh_ui()
+            self._write_log("[green]Manual review mode disabled.[/]")
+            return
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot start single-chapter review while a run is in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        index = int(args[0])
+        if not (0 <= index < self.state.chapter_count):
+            raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
+        self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
+        self._single_chapter_review_worker(index)
+
+    @work(thread=True)
+    def _single_chapter_review_worker(self, index: int) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            chapter = book.chapters[index]
+            rev_url, rev_key, rev_model, rev_temp = self.state.effective_reviewer()
+            fid_url, fid_key, fid_model, fid_temp = self.state.effective_fidelity()
+            style_guide = self.state.style_guide or None
+            chunk_limit = self.state.max_chunk_tokens or None
+            with ExitStack() as stack:
+                editor = stack.enter_context(
+                    self._client_factory(
+                        self.state.editor_base_url,
+                        self.state.editor_api_key,
+                        self.state.editor_model,
+                        temperature=self.state.editor_temperature,
+                        language=self.state.target_language,
+                        intensity=self.state.edit_intensity,
+                        glossary=self.state.glossary or None,
+                        style_guide=style_guide,
+                    )
+                )
+                reviewer = editor
+                fidelity_client = editor
+                if self.state.opinion:
+                    reviewer = stack.enter_context(
+                        self._client_factory(
+                            rev_url,
+                            rev_key,
+                            rev_model,
+                            temperature=rev_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
+                            style_guide=style_guide,
+                        )
+                    )
+                if self.state.fidelity:
+                    fidelity_client = stack.enter_context(
+                        self._client_factory(
+                            fid_url,
+                            fid_key,
+                            fid_model,
+                            temperature=fid_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
+                            style_guide=style_guide,
+                        )
+                    )
+                correction_svc = CorrectionService(
+                    editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
+                )
+                review_svc = ReviewService(
+                    reviewer, fidelity_client, randomize_order=True, max_chunk_tokens=chunk_limit
+                )
+                correction_svc.correct(chapter)
+                guard_note = check_paragraph_guards(
+                    chapter.paragraphs,
+                    chapter.corrected,
+                    intensity=self.state.edit_intensity,
+                    glossary=self.state.glossary or None,
+                )
+                aligned = (
+                    tuple(chapter.corrected)
+                    if len(chapter.corrected) == len(chapter.paragraphs)
+                    else tuple(chapter.paragraphs)
+                )
+                review_verdict = (
+                    review_svc.review(chapter)
+                    if self.state.opinion and len(chapter.corrected) == len(chapter.paragraphs)
+                    else None
+                )
+                fidelity_check = (
+                    review_svc.check_fidelity(chapter)
+                    if self.state.fidelity and len(chapter.corrected) == len(chapter.paragraphs)
+                    else None
+                )
+
+            auto_rejected = (
+                guard_note is not None
+                or (review_verdict is not None and review_verdict.better == "TEXT_A")
+                or (fidelity_check is not None and fidelity_check.has_issues)
+            )
+            ctx = ChapterReviewContext(
+                chapter_index=index,
+                source_path=chapter.source_path,
+                originals=tuple(chapter.paragraphs),
+                edited=aligned,
+                guard_note=guard_note,
+                review_verdict=review_verdict,
+                fidelity_check=fidelity_check,
+                auto_outcome="kept_original" if auto_rejected else "accepted",
+            )
+            self.call_from_thread(self._open_single_chapter_review_modal, book, index, ctx)
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]Manual review failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]Manual review error: {exc}[/]")
+
+    def _open_single_chapter_review_modal(self, book: Any, index: int, ctx: ChapterReviewContext) -> None:
+        self._last_book = book
+        self._chapter_reviews[index] = ctx
+
+        def on_close(decision: list[str] | None) -> None:
+            if decision is None:
+                return
+            chapter = book.chapters[index]
+            chapter.corrected = [] if decision == chapter.paragraphs else list(decision)
+            repo = EpubRepository()
+            dest = repo.output_path(book, self.state.output_dir)
+            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
+            self._committed_chapters.add(index)
+            self._pending_batch.discard(index)
+            table = self.query_one("#chapters", DataTable)
+            if index in self._row_keys:
+                table.update_cell(self._row_keys[index], "status", "committed")
+            self._write_log(f"[bold green]Committed reviewed chapter {index:02d} to {dest}[/]")
+            if self._batch_continue_event is not None and not self._pending_batch:
+                self._batch_continue_event.set()
+
+        self.push_screen(ParagraphReviewModal(ctx), on_close)
