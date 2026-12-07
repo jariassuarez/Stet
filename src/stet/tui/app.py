@@ -17,7 +17,8 @@ from textual.containers import Horizontal, Vertical
 from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
-from stet.config import config_path
+from stet.chunking import DEFAULT_CHUNK_OVERLAP
+from stet.config import config_path, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
@@ -41,6 +42,7 @@ SLASH_COMMANDS = [
     "/opinion",
     "/fidelity",
     "/glossary",
+    "/style",
     "/diff",
     "/test",
     "/run",
@@ -315,6 +317,7 @@ class StetApp(App[int]):
             fid_url, fid_key, fid_model, fid_temp = self.state.effective_fidelity()
 
             with ExitStack() as stack:
+                style_guide = self.state.style_guide or None
                 editor = stack.enter_context(
                     self._client_factory(
                         self.state.editor_base_url,
@@ -324,6 +327,7 @@ class StetApp(App[int]):
                         language=self.state.target_language,
                         intensity=self.state.edit_intensity,
                         glossary=self.state.glossary or None,
+                        style_guide=style_guide,
                     )
                 )
                 reviewer = editor
@@ -338,6 +342,7 @@ class StetApp(App[int]):
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
                             glossary=self.state.glossary or None,
+                            style_guide=style_guide,
                         )
                     )
                 if self.state.fidelity:
@@ -350,11 +355,13 @@ class StetApp(App[int]):
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
                             glossary=self.state.glossary or None,
+                            style_guide=style_guide,
                         )
                     )
+                chunk_limit = self.state.max_chunk_tokens or None
                 pipeline = BookCorrectionPipeline(
-                    CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None),
-                    ReviewService(reviewer, fidelity, randomize_order=True),
+                    CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
+                    ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
                     repository,
                     max_workers=self.state.max_workers,
                     opinion=self.state.opinion,
@@ -452,6 +459,7 @@ class StetApp(App[int]):
                     "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
+                    "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
@@ -542,6 +550,8 @@ class StetApp(App[int]):
                     self._write_log(f"[green]Fidelity check:[/] {'on' if self.state.fidelity else 'off'}")
             elif cmd == "/glossary":
                 self._handle_glossary_command(args)
+            elif cmd == "/style":
+                self._handle_style_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
             elif cmd == "/save":
@@ -607,6 +617,25 @@ class StetApp(App[int]):
         else:
             self._write_log("Usage: /glossary [add Source=Target | rm Source | scan | clear]")
 
+    def _handle_style_command(self, args: list[str]) -> None:
+        if not args:
+            if not self.state.style_guide:
+                self._write_log("[dim]No style guide set. Use /style <rules>, /style file <path>, or /style clear.[/]")
+            else:
+                self._write_log(f"[bold]Style guide:[/]\n{self.state.style_guide}")
+            return
+        action = args[0].lower()
+        if action == "clear":
+            self.state.style_guide = ""
+            self._write_log("[green]Style guide cleared.[/]")
+        elif action == "file" and len(args) >= 2:
+            path = Path(" ".join(args[1:]))
+            self.state.style_guide = load_style_guide(path)
+            self._write_log(f"[green]Loaded style guide from[/] {path}")
+        else:
+            self.state.style_guide = " ".join(args).strip()
+            self._write_log("[green]Style guide updated.[/]")
+
     def _start_diff_preview(self, args: list[str]) -> None:
         if self._pipeline_running:
             self._write_log("[yellow]Cannot preview diff while a run is in progress.[/]")
@@ -634,8 +663,13 @@ class StetApp(App[int]):
                 language=self.state.target_language,
                 intensity=self.state.edit_intensity,
                 glossary=self.state.glossary or None,
+                style_guide=self.state.style_guide or None,
             ) as editor:
-                service = CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None)
+                service = CorrectionService(
+                    editor,
+                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                )
                 service.correct(chapter)
             guard_note = check_paragraph_guards(
                 chapter.paragraphs,

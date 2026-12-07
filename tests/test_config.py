@@ -208,3 +208,22 @@ def test_rejects_nonpositive_or_malformed_worker_settings(monkeypatch):
         load_config()
     with pytest.raises(ValueError, match="at least 1"):
         load_config(max_workers=0)
+
+
+def test_style_guide_file_and_precedence(tmp_path, monkeypatch):
+    from stet.config import load_style_guide
+
+    guide_file = tmp_path / "style.md"
+    guide_file.write_text("  Use British English.\nKeep honorifics.  \n", encoding="utf-8")
+    assert load_style_guide(guide_file) == "Use British English.\nKeep honorifics."
+
+    with pytest.raises(ValueError, match="Style guide"):
+        load_style_guide(tmp_path / "missing.md")
+
+    save_config({"style_guide": "From config"})
+    assert load_config().style_guide == "From config"
+
+    monkeypatch.setenv("STYLE_GUIDE", "From env")
+    assert load_config().style_guide == "From env"
+
+    assert load_config(style_guide="From CLI").style_guide == "From CLI"

@@ -188,3 +188,18 @@ def test_no_tui_flag_bypasses_tui_on_tty(monkeypatch, tmp_path, caplog):
     assert main(["--no-tui"]) == 1
     assert not called
     assert "Input is not an EPUB file or directory" in caplog.text
+
+
+def test_style_guide_cli_flag_passes_text_to_tui(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    guide = tmp_path / "style.md"
+    guide.write_text("Use British English.", encoding="utf-8")
+    called = {}
+
+    def fake_run_tui(**kwargs):
+        called.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("stet.cli._launch_tui", fake_run_tui)
+    assert main(["--tui", "--style-guide", str(guide)]) == 0
+    assert called["config"].style_guide == "Use British English."

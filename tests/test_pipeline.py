@@ -341,3 +341,42 @@ class TestBookCorrectionPipeline:
 
         mock_repo.replace_chapters.assert_not_called()
         assert any(e.stage == "cancelled" for e in events)
+
+    def test_guard_failure_passes_flagged_paragraphs_to_retry(self, mock_correction, mock_review, mock_repo):
+        chapter = Chapter(
+            [
+                "The first paragraph has no special numbers at all.",
+                "The expedition left with 42 horses and 7 wagons in 1892.",
+            ],
+            "ch0.xhtml",
+        )
+        book = Book()
+        book.chapters = [chapter]
+
+        def first_edit(ch):
+            ch.corrected = [
+                "The first paragraph has no special numbers at all.",
+                "The expedition left with many horses and several wagons.",
+            ]
+
+        def second_edit(ch, feedback, *, flagged_paragraphs=None):
+            ch.corrected = list(ch.paragraphs)
+
+        mock_correction.correct.side_effect = first_edit
+        mock_correction.correct_with_feedback.side_effect = second_edit
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=False,
+            output_dir="/output",
+            enable_guards=True,
+        )
+        pipeline.run(book)
+
+        mock_correction.correct_with_feedback.assert_called_once()
+        _, kwargs = mock_correction.correct_with_feedback.call_args
+        assert kwargs["flagged_paragraphs"] == [1]

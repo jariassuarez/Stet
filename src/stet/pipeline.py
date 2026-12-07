@@ -11,7 +11,7 @@ from typing import Literal
 
 from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
-from stet.guards import check_paragraph_guards
+from stet.guards import find_paragraph_guard_issue
 from stet.prompts import EditIntensity
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
@@ -111,21 +111,22 @@ class BookCorrectionPipeline:
             raise ValueError("Final must be >= initial")
         return range(initial, stop)
 
-    def _feedback(self, chapter: Chapter, index: int, attempt: int, total: int) -> str | None:
+    def _feedback(self, chapter: Chapter, index: int, attempt: int, total: int) -> tuple[str, list[int] | None] | None:
         self._check_cancelled()
         if not any(paragraph.strip() for paragraph in chapter.corrected):
-            return "Return the chapter text with its original paragraphs."
+            return ("Return the chapter text with its original paragraphs.", None)
         if len(chapter.corrected) != len(chapter.paragraphs):
-            return "Return one result per input paragraph, using an empty string for a removed watermark."
+            return ("Return one result per input paragraph, using an empty string for a removed watermark.", None)
         if self._enable_guards:
-            guard_feedback = check_paragraph_guards(
+            guard_issue = find_paragraph_guard_issue(
                 chapter.paragraphs,
                 chapter.corrected,
                 intensity=self._intensity,
                 glossary=self._glossary,
             )
-            if guard_feedback is not None:
-                return guard_feedback
+            if guard_issue is not None:
+                para_idx, message = guard_issue
+                return (message, [para_idx] if para_idx is not None else None)
         if self._opinion:
             self._emit(
                 PipelineEvent(
@@ -141,7 +142,8 @@ class BookCorrectionPipeline:
                 return (
                     verdict.recommendation
                     or verdict.reasoning
-                    or "Improve fluency while preserving the original meaning."
+                    or "Improve fluency while preserving the original meaning.",
+                    None,
                 )
         if self._fidelity:
             self._check_cancelled()
@@ -159,8 +161,8 @@ class BookCorrectionPipeline:
                 base = fidelity.recommendation or fidelity.issues
                 if fidelity.flagged_paragraphs:
                     indices_str = ", ".join(str(i) for i in fidelity.flagged_paragraphs)
-                    return f"Focus on paragraph(s) {indices_str}: {base}"
-                return base
+                    return (f"Focus on paragraph(s) {indices_str}: {base}", list(fidelity.flagged_paragraphs))
+                return (base, None)
         return None
 
     def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[PipelineStage, int]:
@@ -179,9 +181,10 @@ class BookCorrectionPipeline:
         )
         self._correction.correct(chapter)
         for attempt in range(3):
-            feedback = self._feedback(chapter, index, attempt + 1, total)
-            if feedback is None:
+            result = self._feedback(chapter, index, attempt + 1, total)
+            if result is None:
                 return ("accepted", attempt + 1)
+            feedback, flagged = result
             if attempt < 2:
                 self._check_cancelled()
                 logger.info("Re-editing chapter %d after check %d", index, attempt + 1)
@@ -195,7 +198,10 @@ class BookCorrectionPipeline:
                         message=feedback,
                     )
                 )
-                self._correction.correct_with_feedback(chapter, feedback)
+                if flagged:
+                    self._correction.correct_with_feedback(chapter, feedback, flagged_paragraphs=flagged)
+                else:
+                    self._correction.correct_with_feedback(chapter, feedback)
         logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
         chapter.corrected = []
         return ("kept_original", 3)

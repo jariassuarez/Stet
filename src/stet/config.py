@@ -45,6 +45,14 @@ class Config:
     opinion: bool = True
     fidelity: bool = True
     max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS
+    style_guide: str = ""
+
+
+def load_style_guide(path: Path) -> str:
+    """Read custom style-guide instructions from a UTF-8 text or Markdown file."""
+    if not path.is_file():
+        raise ValueError(f"Style guide file not found: {path}")
+    return path.read_text(encoding="utf-8").strip()
 
 
 def config_dir() -> Path:
@@ -159,6 +167,7 @@ def load_config(
     target_language: str | None = None,
     edit_intensity: str | None = None,
     max_chunk_tokens: int | None = None,
+    style_guide: str | None = None,
     config_file: Path | None = None,
 ) -> Config:
     """Resolve CLI values, process environment variables, stored config, and role defaults."""
@@ -259,6 +268,12 @@ def load_config(
     if max_chunk_tokens < 0:
         raise ValueError("Maximum chunk tokens must be 0 or greater")
 
+    resolved_style_guide = (
+        style_guide.strip()
+        if style_guide is not None and style_guide.strip()
+        else _env("STYLE_GUIDE").strip() or _stored_str(stored, "style_guide")
+    )
+
     return Config(
         editor_base_url=editor_url,
         editor_api_key=editor_key,
@@ -280,4 +295,5 @@ def load_config(
         opinion=_resolve_bool(stored, "opinion", True),
         fidelity=_resolve_bool(stored, "fidelity", True),
         max_chunk_tokens=max_chunk_tokens,
+        style_guide=resolved_style_guide,
     )

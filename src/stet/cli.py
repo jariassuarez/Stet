@@ -12,7 +12,8 @@ from pathlib import Path
 from lxml.etree import LxmlError
 from openai import OpenAIError
 
-from stet.config import Config, load_config
+from stet.chunking import DEFAULT_CHUNK_OVERLAP
+from stet.config import Config, load_config, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient
@@ -88,6 +89,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--glossary", type=Path, help="JSON glossary file ({source: target}) for consistent terms")
     parser.add_argument(
+        "--style-guide",
+        type=Path,
+        help="Text or Markdown file with custom style rules for the editor and reviewers",
+    )
+    parser.add_argument(
         "--tui",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -142,6 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.getLogger(dependency).setLevel(logging.WARNING)
 
     try:
+        cli_style_guide = load_style_guide(args.style_guide) if args.style_guide is not None else None
         config = load_config(
             editor=(args.base_url, args.api_key, args.model),
             reviewer=(args.reviewer_base_url, args.reviewer_api_key, args.reviewer_model),
@@ -153,6 +160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_language=args.language,
             edit_intensity=args.intensity,
             max_chunk_tokens=args.max_chunk_tokens,
+            style_guide=cli_style_guide,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -187,6 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.no_copy and not destination.is_file():
             raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
+        style_guide = config.style_guide or None
         with ExitStack() as stack:
             editor = stack.enter_context(
                 OpenAILLMClient(
@@ -197,6 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     language=config.target_language,
                     intensity=config.edit_intensity,
                     glossary=glossary_entries,
+                    style_guide=style_guide,
                 )
             )
             reviewer = editor
@@ -211,6 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         language=config.target_language,
                         intensity=config.edit_intensity,
                         glossary=glossary_entries,
+                        style_guide=style_guide,
                     )
                 )
             if use_fidelity:
@@ -223,11 +234,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         language=config.target_language,
                         intensity=config.edit_intensity,
                         glossary=glossary_entries,
+                        style_guide=style_guide,
                     )
                 )
+            chunk_limit = config.max_chunk_tokens or None
             pipeline = BookCorrectionPipeline(
-                CorrectionService(editor, max_chunk_tokens=config.max_chunk_tokens or None),
-                ReviewService(reviewer, fidelity, randomize_order=True),
+                CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
+                ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
                 repository,
                 max_workers=config.default_max_workers,
                 opinion=use_opinion,
