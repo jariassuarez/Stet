@@ -113,7 +113,12 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
                         type(exc).__name__,
                         wait,
                     )
-                    time.sleep(wait)
+                    cancel_event = getattr(args[0], "_cancel_event", None) if args else None
+                    if isinstance(cancel_event, threading.Event):
+                        if cancel_event.wait(wait):
+                            raise
+                    else:
+                        time.sleep(wait)
             return func(*args, **kwargs)
 
         return wrapper
@@ -163,6 +168,7 @@ class OpenAILLMClient:
         glossary: dict[str, str] | None = None,
         style_guide: str | None = None,
         structured_output: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize the OpenAI client."""
         if temperature is not None and (not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0)):
@@ -171,6 +177,7 @@ class OpenAILLMClient:
         self._model = model
         self._temperature = temperature
         self._structured_output = structured_output
+        self._cancel_event = cancel_event
         self._editor_prompt = build_editor_prompt(
             language=language, intensity=intensity, glossary=glossary, style_guide=style_guide
         )

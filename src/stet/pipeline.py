@@ -390,9 +390,17 @@ class BookCorrectionPipeline:
                 continue
             restored = store.chapters[idx]
             chapter = book.chapters[idx]
+            if restored and len(restored) != len(chapter.paragraphs):
+                remaining.append(idx)
+                continue
             chapter.corrected = list(restored)
             completed += 1
-            outcome: ChapterOutcome = "accepted" if restored else "kept_original"
+            if not chapter.paragraphs:
+                outcome: ChapterOutcome = "skipped"
+            elif restored:
+                outcome = "accepted"
+            else:
+                outcome = "kept_original"
             chapter_reports[idx] = self._chapter_report(chapter, idx, outcome, 0)
             res = _ChapterAttemptOutcome(
                 outcome=outcome,

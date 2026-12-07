@@ -217,3 +217,29 @@ def test_correction_service_targeted_feedback_only_reedits_flagged_chunk(mocker)
 
     mock_llm.correct_with_feedback.assert_called_once_with(paragraphs[2], "Restore number in paragraph 2.")
     assert chapter.corrected == ["GOOD_ALPHA", "GOOD_BETA", "FIXED_GAMMA"]
+
+
+def test_review_service_swaps_text_a_and_text_b_labels_in_prose_when_randomized(mocker):
+    import random
+
+    mock_reviewer = mocker.MagicMock()
+    mock_reviewer.review.return_value = ReviewVerdict(
+        text_a_quality="Fluent",
+        text_b_quality="Stiff",
+        comparison="TEXT A is much smoother than TEXT B.",
+        better="TEXT_A",
+        reasoning="TEXT_A preserves voice better than TEXT_B.",
+        recommendation="Improve TEXT B pacing.",
+    )
+    rng = mocker.MagicMock(spec=random.Random)
+    rng.random.return_value = 0.1  # triggers swap
+
+    chapter = Chapter(["Orig."], "ch.xhtml")
+    chapter.corrected = ["Edited."]
+    service = ReviewService(mock_reviewer, randomize_order=True, rng=rng)
+    verdict = service.review(chapter)
+
+    assert verdict.better == "TEXT_B"
+    assert verdict.comparison == "TEXT B is much smoother than TEXT A."
+    assert verdict.reasoning == "TEXT_B preserves voice better than TEXT_A."
+    assert verdict.recommendation == "Improve TEXT A pacing."

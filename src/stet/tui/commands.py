@@ -171,6 +171,15 @@ def _cmd_workers(app: "StetApp", args: list[str]) -> None:
     app._write_log(f"[green]Max workers set to[/] {workers}")
 
 
+def _parse_bool_toggle(raw: str) -> bool:
+    token = raw.lower()
+    if token in _TRUTHY_TOKENS:
+        return True
+    if token in _FALSY_TOKENS:
+        return False
+    raise ValueError(f"Expected 'on' or 'off', got {raw!r}")
+
+
 def _cmd_range(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Range: {app.state.initial}..{app.state.final or 'end'}")
@@ -179,6 +188,10 @@ def _cmd_range(app: "StetApp", args: list[str]) -> None:
     final = int(args[1]) if len(args) > 1 else 0
     if initial < 0 or final < 0 or (final and final < initial):
         raise ValueError("Invalid chapter range")
+    if app.state.book_path is not None:
+        count = app.state.chapter_count
+        if initial > count or final > count:
+            raise ValueError(f"Chapter range must be within 0..{count}")
     app.state.initial = initial
     app.state.final = final
     app._refresh_ui()
@@ -189,7 +202,7 @@ def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Style review: {'on' if app.state.opinion else 'off'}")
         return
-    app.state.opinion = args[0].lower() in _TRUTHY_TOKENS
+    app.state.opinion = _parse_bool_toggle(args[0])
     app._refresh_ui()
     app._write_log(f"[green]Style review:[/] {'on' if app.state.opinion else 'off'}")
 
@@ -198,7 +211,7 @@ def _cmd_fidelity(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Fidelity check: {'on' if app.state.fidelity else 'off'}")
         return
-    app.state.fidelity = args[0].lower() in _TRUTHY_TOKENS
+    app.state.fidelity = _parse_bool_toggle(args[0])
     app._refresh_ui()
     app._write_log(f"[green]Fidelity check:[/] {'on' if app.state.fidelity else 'off'}")
 

@@ -6,7 +6,65 @@ import re
 from stet.prompts import EditIntensity
 
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
+_WORD_RE = re.compile(r"[a-zA-ZÀ-ÿ]+")
 _MIN_CHECK_CHARS = 25
+
+_ENGLISH_STOPWORDS = frozenset({"the", "and", "that", "with", "from", "this", "have", "were", "they", "their"})
+_NON_ENGLISH_LATIN_STOPWORDS = frozenset(
+    {
+        "los",
+        "las",
+        "una",
+        "pero",
+        "como",
+        "para",
+        "por",
+        "con",
+        "les",
+        "des",
+        "dans",
+        "pour",
+        "avec",
+        "mais",
+        "une",
+        "der",
+        "die",
+        "das",
+        "und",
+        "nicht",
+        "mit",
+        "auf",
+        "che",
+        "della",
+        "degli",
+        "nella",
+        "uma",
+        "com",
+        "não",
+    }
+)
+
+
+def _normalize_number(token: str) -> str:
+    return token.replace(",", "").replace(".", "")
+
+
+def _contains_term(text: str, term: str) -> bool:
+    escaped = re.escape(term)
+    prefix = r"\b" if term[0].isalnum() else ""
+    suffix = r"\b" if term[-1].isalnum() else ""
+    return re.search(f"{prefix}{escaped}{suffix}", text, re.IGNORECASE) is not None
+
+
+def _is_likely_cross_language_latin(original_text: str, edited_text: str) -> bool:
+    orig_words = {w.lower() for w in _WORD_RE.findall(original_text)}
+    edit_words = {w.lower() for w in _WORD_RE.findall(edited_text)}
+    orig_en = len(orig_words & _ENGLISH_STOPWORDS)
+    edit_en = len(edit_words & _ENGLISH_STOPWORDS)
+    orig_other = len(orig_words & _NON_ENGLISH_LATIN_STOPWORDS)
+    edit_other = len(edit_words & _NON_ENGLISH_LATIN_STOPWORDS)
+    return (orig_en >= 1 and edit_en == 0 and edit_other >= 2) or (edit_en >= 1 and orig_en == 0 and orig_other >= 2)
+
 
 _LENGTH_BOUNDS: dict[EditIntensity, tuple[float, float]] = {
     "light": (0.70, 1.35),
@@ -52,9 +110,12 @@ def find_paragraph_guard_issue(
     if len(originals) != len(edited):
         return (None, "Return one result per input paragraph, using an empty string for a removed watermark.")
 
-    same_script = is_latin_dominant(" ".join(originals)) and is_latin_dominant(" ".join(edited))
+    joined_orig = " ".join(originals)
+    joined_edit = " ".join(edited)
+    same_script = is_latin_dominant(joined_orig) and is_latin_dominant(joined_edit)
+    cross_language = same_script and _is_likely_cross_language_latin(joined_orig, joined_edit)
     min_ratio, max_ratio = _LENGTH_BOUNDS[intensity] if same_script else _CROSS_SCRIPT_LENGTH_BOUNDS
-    sim_floor = _SIMILARITY_FLOOR[intensity] if (same_script and enforce_similarity) else 0.0
+    sim_floor = _SIMILARITY_FLOOR[intensity] if (same_script and not cross_language and enforce_similarity) else 0.0
 
     for idx, (orig, new) in enumerate(zip(originals, edited, strict=True)):
         orig_clean = orig.strip()
@@ -63,21 +124,19 @@ def find_paragraph_guard_issue(
             # Intentional watermark removal slot.
             continue
 
-        orig_numbers = set(_NUMBER_RE.findall(orig_clean))
+        orig_numbers = _NUMBER_RE.findall(orig_clean)
         if orig_numbers:
-            new_numbers = set(_NUMBER_RE.findall(new_clean))
-            missing_nums = sorted(orig_numbers - new_numbers)
+            new_norm = {_normalize_number(n) for n in _NUMBER_RE.findall(new_clean)}
+            missing_nums = sorted({n for n in orig_numbers if _normalize_number(n) not in new_norm})
             if missing_nums:
                 listed = ", ".join(missing_nums[:4])
                 return (idx, f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.")
 
         if glossary:
-            orig_lower = orig_clean.lower()
-            new_lower = new_clean.lower()
             for source_term, target_term in glossary.items():
                 src = source_term.strip()
                 dst = target_term.strip()
-                if src and dst and src.lower() in orig_lower and dst.lower() not in new_lower:
+                if src and dst and _contains_term(orig_clean, src) and not _contains_term(new_clean, dst):
                     return (idx, f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.")
 
         if len(orig_clean) < _MIN_CHECK_CHARS:

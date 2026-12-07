@@ -140,3 +140,9 @@ def test_replace_chapters_updates_opf_language_metadata(tmp_path, minimal_epub_p
         assert opf_path is not None
         opf_text = archive.read(opf_path).decode("utf-8")
         assert ">es<" in opf_text
+
+    # Subsequent --no-copy update without target_language must not fail OPF CRC verification
+    book.chapters[1].corrected = ["Segundo editado.", *book.chapters[1].paragraphs[1:]]
+    repository.replace_chapters(book, [1], output_dir, fresh_copy=False)
+    with zipfile.ZipFile(dest) as archive:
+        assert b"Segundo editado." in archive.read(book.chapters[1].source_path)

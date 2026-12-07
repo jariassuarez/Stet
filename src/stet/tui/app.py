@@ -222,9 +222,18 @@ class StetApp(App[int]):
         if self.state.book_path is None:
             self._write_log("[red]No book selected. Use /book or ^B first.[/]")
             return
+        count = len(self.state.chapter_paths)
+        stop = self.state.final or count
+        if not (0 <= self.state.initial <= count) or not (0 <= stop <= count) or stop < self.state.initial:
+            self._write_log(f"[red]Invalid chapter range {self.state.initial}..{stop} (book has {count} chapters).[/]")
+            return
+        self._chapter_reviews.clear()
+        self._committed_chapters.clear()
+        self._pending_batch.clear()
+        self._batch_continue_event = None
+        self._populate_for_run()
         self._pipeline_running = True
         self._cancel_event = threading.Event()
-        self._populate_for_run()
         self._run_pipeline_worker()
 
     def _test_endpoints(self) -> None:
@@ -295,6 +304,17 @@ class StetApp(App[int]):
             f"intensity={self.state.edit_intensity})"
         )
 
+    def _set_active_book(self, book: Book) -> None:
+        self._last_book = book
+
+    def _record_run_completion(
+        self, book: Book, reviews: dict[int, ChapterReviewContext], report: RunReport | None
+    ) -> None:
+        self._last_book = book
+        self._chapter_reviews.update(reviews)
+        if report is not None:
+            self._last_report = report
+
     @work(thread=True, exclusive=True)
     def _run_pipeline_worker(self) -> None:
         assert self.state.book_path is not None
@@ -302,18 +322,14 @@ class StetApp(App[int]):
         try:
             book = EpubParser().parse(str(self.state.book_path))
             BookCorrectionPipeline.chapter_range(book, self.state.initial, self.state.final)
-            self._last_book = book
-            self._chapter_reviews.clear()
-            self._committed_chapters.clear()
-            self._pending_batch.clear()
-            self._batch_continue_event = None
+            self.call_from_thread(self._set_active_book, book)
             repository = EpubRepository()
             destination = repository.output_path(book, self.state.output_dir)
             if self.state.no_copy and not destination.is_file():
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
             chunk_limit = self.state.max_chunk_tokens or None
-            with open_role_clients(self._client_factory, self.state) as clients:
+            with open_role_clients(self._client_factory, self.state, cancel_event=self._cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
                         clients.editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
@@ -338,11 +354,9 @@ class StetApp(App[int]):
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
-                self._last_book = book
-                self._chapter_reviews.update(pipeline.chapter_reviews)
                 usage = clients.combined_usage()
-                if pipeline.last_report is not None:
-                    self._last_report = pipeline.last_report.with_usage(usage)
+                report = pipeline.last_report.with_usage(usage) if pipeline.last_report is not None else None
+                self.call_from_thread(self._record_run_completion, book, dict(pipeline.chapter_reviews), report)
 
             usage_suffix = (
                 f" ({usage.total_tokens:,} tokens across {usage.requests:,} request(s))"
@@ -414,6 +428,18 @@ class StetApp(App[int]):
         """Parse and execute a slash command from the console prompt."""
         execute_command(self, raw)
 
+    def _apply_ai_glossary(self, proposed: dict[str, str]) -> None:
+        added: list[str] = []
+        for src, dst in proposed.items():
+            if src not in self.state.glossary:
+                self.state.glossary[src] = dst
+                added.append(f"{src} -> {dst}")
+        if added:
+            self.state.save_book_glossary()
+            self._write_log("[green]AI glossary added:[/] " + ", ".join(added))
+        else:
+            self._write_log("[dim]AI scan found no new glossary terms.[/]")
+
     @work(thread=True)
     def _ai_glossary_scan_worker(self) -> None:
         assert self.state.book_path is not None
@@ -435,18 +461,13 @@ class StetApp(App[int]):
                 return
             with open_editor_client(self._client_factory, self.state, include_editing_context=False) as client:
                 proposed = client.extract_glossary("\n\n".join(sample_parts))
-            added: list[str] = []
-            for src, dst in proposed.items():
-                if src not in self.state.glossary:
-                    self.state.glossary[src] = dst
-                    added.append(f"{src} -> {dst}")
-            if added:
-                self.state.save_book_glossary()
-                self.call_from_thread(self._write_log, "[green]AI glossary added:[/] " + ", ".join(added))
-            else:
-                self.call_from_thread(self._write_log, "[dim]AI scan found no new glossary terms.[/]")
+            self.call_from_thread(self._apply_ai_glossary, proposed)
         except Exception as exc:
             self.call_from_thread(self._write_log, format_worker_error("AI glossary scan", exc))
+
+    def _on_chapter_retried(self, index: int, dest: Path) -> None:
+        self._chapter_reviews.pop(index, None)
+        self._write_log(f"[bold green]Updated chapter {index:02d} in {dest}[/]")
 
     @work(thread=True)
     def _retry_chapter_worker(self, index: int, feedback: str) -> None:
@@ -473,8 +494,9 @@ class StetApp(App[int]):
                 return
             repo = EpubRepository()
             dest = repo.output_path(book, self.state.output_dir)
-            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
-            self.call_from_thread(self._write_log, f"[bold green]Updated chapter {index:02d} in {dest}[/]")
+            fresh = (not self.state.no_copy) and (not dest.is_file())
+            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=fresh)
+            self.call_from_thread(self._on_chapter_retried, index, dest)
         except Exception as exc:
             self.call_from_thread(self._write_log, format_worker_error("Chapter retry", exc))
 

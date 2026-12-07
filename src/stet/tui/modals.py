@@ -342,7 +342,7 @@ class ModelConfigModal(ModalScreen[bool]):
                 self.query_one(f"#{role}-key", Input).value = key
                 self.query_one(f"#{role}-model", Input).value = model
                 self.query_one(f"#{role}-temp", Input).value = raw_temp
-                if source_models:
+                if source_models and model in source_models:
                     self._on_models_fetched(role, source_models)
 
             self.query_one("#reviewer-inherit", Switch).value = True
