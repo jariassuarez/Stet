@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.2
+
+- Fix randomized `ReviewService` verdicts so `TEXT A` / `TEXT B` labels in `comparison`, `reasoning`, and `recommendation` are swapped consistently with `better`, and fix flaky TUI review test double.
+- Fix TUI `/range` out-of-bounds validation so invalid ranges can no longer crash `_populate_for_run()` and deadlock `_pipeline_running`, reject invalid `/opinion` and `/fidelity` arguments, preserve `structured_output` across TUI runs and `/save`, marshal worker-thread state updates onto the main thread, and make `/retry` honor `--no-copy` and invalidate cached reviews.
+- Fix `--preset` precedence so preset model and API key override stored `config.json` consistently without leaking `"lm-studio"` to cloud presets, catch `PackageNotFoundError` in CLI `--version`, and forward `--structured-output` and `--glossary` to `--tui`.
+- Fix `--no-copy` after `--update-language` (allow OPF path in `mutable_paths`), preserve forward order for `<br/>`-separated and bare-`<body>` bilingual `<p class="stet-source">` insertions, and fall back to filename sorting when an OPF `<spine>` matches zero HTML files.
+- Fix deterministic guard false positives on localized numbers (`1,000` vs `1.000`, `3.5` vs `3,5`), glossary substring matches (use word boundaries), and Latin-to-Latin translations; add chunk-local index hints on multi-paragraph targeted retries; validate resumed checkpoint paragraph counts and empty chapters; and make `retry_api_call` backoff interruptible on cancellation.
+
 ## v0.5.1
 
 - Decompose the interactive TUI into focused modules (`stet.tui.commands`, `stet.tui.clients`, and `stet.tui.review`) while preserving all public imports and CLI/TUI behavior.
