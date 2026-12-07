@@ -362,6 +362,7 @@ class StetApp(App[int]):
                     intensity=self.state.edit_intensity,
                     enable_guards=True,
                     glossary=self.state.glossary or None,
+                    resume=True,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
                     cancel_event=self._cancel_event,
                 )

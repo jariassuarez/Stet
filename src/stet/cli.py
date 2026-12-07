@@ -80,6 +80,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
     parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically checkpoint completed chapters and resume interrupted runs",
+    )
     parser.add_argument("--glossary", type=Path, help="JSON glossary file ({source: target}) for consistent terms")
     parser.add_argument(
         "--tui",
@@ -231,6 +237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 intensity=config.edit_intensity,
                 enable_guards=True,
                 glossary=glossary_entries,
+                resume=args.resume,
             )
             pipeline.run(book, args.initial, args.final)
 
