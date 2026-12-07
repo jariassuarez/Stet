@@ -1,0 +1,457 @@
+import asyncio
+import zipfile
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from stet.config import config_path, load_config
+from stet.models import FidelityCheck, ReviewVerdict
+
+
+class _FakeLLMClient:
+    def __init__(self, *_args, **_kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def correct(self, text: str) -> list[str]:
+        return [f"Edited: {p}" for p in text.split("\n\n")]
+
+    def review(self, text_a: str, text_b: str) -> ReviewVerdict:
+        return ReviewVerdict(
+            text_a_quality="ok",
+            text_b_quality="better",
+            comparison="B is better.",
+            better="TEXT_B",
+            reasoning="B is smoother.",
+            recommendation="",
+        )
+
+    def check_fidelity(self, original: str, corrected: str) -> FidelityCheck:
+        return FidelityCheck(has_issues=False, issues="", recommendation="")
+
+    def correct_with_feedback(self, text: str, feedback: str) -> list[str]:
+        return self.correct(text)
+
+
+@pytest.fixture(autouse=True)
+def isolated_xdg(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    for key in (
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "LLM_MODEL",
+        "LLM_TEMPERATURE",
+        "EDITOR_BASE_URL",
+        "EDITOR_API_KEY",
+        "EDITOR_MODEL",
+        "EDITOR_TEMPERATURE",
+        "TARGET_LANGUAGE",
+        "EDIT_INTENSITY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_mask_secret():
+    from stet.tui.state import mask_secret
+
+    assert mask_secret("") == "(unset)"
+    assert mask_secret("short") == "••••"
+    assert mask_secret("sk-1234567890abcd") == "sk••••abcd"
+
+
+def test_tui_slash_commands_update_state_and_persist(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            for command in (
+                f"/book {minimal_epub_path}",
+                "/language Spanish",
+                "/intensity deep",
+                "/temp 0.6",
+                "/workers 2",
+                "/save",
+            ):
+                cmd.value = command
+                await pilot.press("enter")
+                await pilot.pause()
+
+            assert app.state.book_path == Path(minimal_epub_path)
+            assert app.state.chapter_count == 2
+            assert app.state.target_language == "Spanish"
+            assert app.state.edit_intensity == "deep"
+            assert app.state.editor_temperature == 0.6
+            assert app.state.max_workers == 2
+            assert config_path().is_file()
+
+            reloaded = load_config()
+            assert reloaded.target_language == "Spanish"
+            assert reloaded.edit_intensity == "deep"
+            assert reloaded.editor_temperature == 0.6
+            assert reloaded.default_max_workers == 2
+
+    asyncio.run(scenario())
+
+
+def test_tui_runs_pipeline_and_saves_output_epub(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(
+            cfg,
+            input_path=Path(minimal_epub_path),
+            output_dir=out_dir,
+            opinion=False,
+            fidelity=False,
+        )
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/run"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+        output_epub = out_dir / "minimal.epub"
+        assert output_epub.is_file()
+        with zipfile.ZipFile(output_epub) as zf:
+            text = zf.read("OEBPS/chapter1.xhtml").decode("utf-8")
+            assert "Edited:" in text
+
+    asyncio.run(scenario())
+
+
+def test_tui_modals_open_and_close(tmp_path):
+    from stet.tui.app import StetApp
+    from stet.tui.modals import BookSelectModal, ModelConfigModal, OptionsModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=MagicMock)
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.press("ctrl+b")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert isinstance(app.screen, OptionsModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_tui_model_and_options_modals_save_to_config(tmp_path, minimal_epub_path):
+    from textual.widgets import Input, Select
+
+    from stet.tui.app import StetApp
+    from stet.tui.modals import BookSelectModal, ModelConfigModal, OptionsModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            # Book modal apply
+            await pilot.press("ctrl+b")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            app.screen.query_one("#book-path-input", Input).value = minimal_epub_path
+            app.screen.query_one("#initial-input", Input).value = "0"
+            app.screen.query_one("#final-input", Input).value = "1"
+            await pilot.click("#apply-btn")
+            await pilot.pause()
+            assert app.state.book_path == Path(minimal_epub_path)
+            assert app.state.final == 1
+
+            # Model modal save
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+            app.screen.query_one("#editor-url", Input).value = "https://openrouter.ai/api/v1"
+            app.screen.query_one("#editor-key", Input).value = "sk-test-123456"
+            app.screen.query_one("#editor-model", Input).value = "gpt-4.1"
+            app.screen.query_one("#editor-temp", Input).value = "0.3"
+            await pilot.click("#save-btn")
+            await pilot.pause()
+            assert app.state.editor_model == "gpt-4.1"
+            assert app.state.editor_api_key == "sk-test-123456"
+
+            # Options modal save
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert isinstance(app.screen, OptionsModal)
+            app.screen.query_one("#language-input", Input).value = "French"
+            app.screen.query_one("#intensity-select", Select).value = "light"
+            app.screen.query_one("#workers-input", Input).value = "3"
+            await pilot.click("#save-btn")
+            await pilot.pause()
+            assert app.state.target_language == "French"
+            assert app.state.edit_intensity == "light"
+            assert app.state.max_workers == 3
+
+            reloaded = load_config()
+            assert reloaded.editor_base_url == "https://openrouter.ai/api/v1"
+            assert reloaded.editor_api_key == "sk-test-123456"
+            assert reloaded.editor_model == "gpt-4.1"
+            assert reloaded.editor_temperature == 0.3
+            assert reloaded.target_language == "French"
+            assert reloaded.edit_intensity == "light"
+            assert reloaded.default_max_workers == 3
+
+    asyncio.run(scenario())
+
+
+def test_tui_model_modal_apply_to_all_overwrites_all_roles(tmp_path):
+    from textual.widgets import Input, Switch
+
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ModelConfigModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        state.reviewer_inherit = False
+        state.reviewer_base_url = "https://reviewer.old/v1"
+        state.reviewer_api_key = "old-rev-key"
+        state.reviewer_model = "old-rev-model"
+        state.reviewer_temperature = 1.1
+        state.fidelity_inherit = False
+        state.fidelity_base_url = "https://fidelity.old/v1"
+        state.fidelity_api_key = "old-fid-key"
+        state.fidelity_model = "old-fid-model"
+        state.fidelity_temperature = 1.4
+
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+
+            app.screen.query_one("#editor-url", Input).value = "https://shared.example/v1"
+            app.screen.query_one("#editor-key", Input).value = "sk-shared-9999"
+            app.screen.query_one("#editor-model", Input).value = "gpt-4.1-mini"
+            app.screen.query_one("#editor-temp", Input).value = "0.4"
+
+            await pilot.click("#apply-all-btn")
+            await pilot.pause()
+
+            assert app.screen.query_one("#reviewer-url", Input).value == "https://shared.example/v1"
+            assert app.screen.query_one("#reviewer-key", Input).value == "sk-shared-9999"
+            assert app.screen.query_one("#reviewer-model", Input).value == "gpt-4.1-mini"
+            assert app.screen.query_one("#reviewer-temp", Input).value == "0.4"
+            assert app.screen.query_one("#reviewer-inherit", Switch).value is True
+
+            assert app.screen.query_one("#fidelity-url", Input).value == "https://shared.example/v1"
+            assert app.screen.query_one("#fidelity-key", Input).value == "sk-shared-9999"
+            assert app.screen.query_one("#fidelity-model", Input).value == "gpt-4.1-mini"
+            assert app.screen.query_one("#fidelity-temp", Input).value == "0.4"
+            assert app.screen.query_one("#fidelity-inherit", Switch).value is True
+
+            await pilot.click("#save-btn")
+            await pilot.pause()
+
+            assert app.state.effective_reviewer() == (
+                "https://shared.example/v1",
+                "sk-shared-9999",
+                "gpt-4.1-mini",
+                0.4,
+            )
+            assert app.state.effective_fidelity() == (
+                "https://shared.example/v1",
+                "sk-shared-9999",
+                "gpt-4.1-mini",
+                0.4,
+            )
+
+            reloaded = load_config()
+            assert (
+                reloaded.editor_base_url
+                == reloaded.reviewer_base_url
+                == reloaded.fidelity_base_url
+                == "https://shared.example/v1"
+            )
+            assert reloaded.editor_api_key == reloaded.reviewer_api_key == reloaded.fidelity_api_key == "sk-shared-9999"
+            assert reloaded.editor_model == reloaded.reviewer_model == reloaded.fidelity_model == "gpt-4.1-mini"
+            assert reloaded.editor_temperature == reloaded.reviewer_temperature == reloaded.fidelity_temperature == 0.4
+
+    asyncio.run(scenario())
+
+
+def test_tui_model_modal_fetches_models_and_switches_to_select(tmp_path):
+    from textual.widgets import Input, Select
+
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ModelConfigModal
+    from stet.tui.state import SessionState
+
+    fetched_calls: list[tuple[str, str]] = []
+
+    def fake_fetcher(base_url: str, api_key: str) -> list[str]:
+        fetched_calls.append((base_url, api_key))
+        return ["gpt-4.1", "gpt-4.1-mini", "o3-mini"]
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient, model_fetcher=fake_fetcher)
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+
+            model_input = app.screen.query_one("#editor-model", Input)
+            model_select = app.screen.query_one("#editor-model-select", Select)
+            assert model_input.display is True
+            assert model_select.display is False
+
+            app.screen.query_one("#editor-url", Input).value = "https://api.openai.com/v1"
+            key_input = app.screen.query_one("#editor-key", Input)
+            key_input.value = "sk-live-secret"
+            key_input.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert fetched_calls == [("https://api.openai.com/v1", "sk-live-secret")]
+            assert model_input.display is False
+            assert model_select.display is True
+
+            model_select.value = "gpt-4.1-mini"
+            await pilot.pause()
+            await pilot.click("#save-btn")
+            await pilot.pause()
+
+            assert app.state.editor_model == "gpt-4.1-mini"
+            assert load_config().editor_model == "gpt-4.1-mini"
+
+    asyncio.run(scenario())
+
+
+def test_tui_model_modal_keeps_manual_input_when_fetch_fails(tmp_path):
+    from textual.widgets import Input, Select, Static
+
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ModelConfigModal
+    from stet.tui.state import SessionState
+
+    def failing_fetcher(base_url: str, api_key: str) -> list[str]:
+        raise RuntimeError(f"boom {api_key}")
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient, model_fetcher=failing_fetcher)
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+
+            app.screen.query_one("#editor-url", Input).value = "https://unreachable.invalid/v1"
+            key_input = app.screen.query_one("#editor-key", Input)
+            key_input.value = "sk-do-not-leak"
+            key_input.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert app.screen.query_one("#editor-model", Input).display is True
+            assert app.screen.query_one("#editor-model-select", Select).display is False
+            err_text = str(app.screen.query_one("#model-error", Static).render())
+            assert "sk-do-not-leak" not in err_text
+            assert "Could not fetch models" in err_text
+
+    asyncio.run(scenario())
+
+
+def test_tui_slash_test_reports_success_and_missing_model(tmp_path):
+    from textual.widgets import RichLog
+
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetcher(base_url: str, api_key: str) -> list[str]:
+        calls.append((base_url, api_key))
+        return ["gpt-4.1", "gpt-4.1-mini"]
+
+    async def scenario() -> None:
+        cfg = load_config(editor=("https://api.example/v1", "sk-test-key", "gpt-4.1"))
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient, model_fetcher=fake_fetcher)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/test"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert calls == [("https://api.example/v1", "sk-test-key")]
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "OK" in log_text
+            assert "gpt-4.1" in log_text
+            assert "sk-test-key" not in log_text
+
+    asyncio.run(scenario())
+
+
+def test_tui_slash_test_reports_failure_without_leaking_key(tmp_path):
+    from textual.widgets import RichLog
+
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    def failing_fetcher(base_url: str, api_key: str) -> list[str]:
+        raise RuntimeError(f"auth failed for {api_key}")
+
+    async def scenario() -> None:
+        cfg = load_config(editor=("https://bad.example/v1", "sk-secret-value", "gpt-4.1"))
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient, model_fetcher=failing_fetcher)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/test"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "failed" in log_text.lower()
+            assert "RuntimeError" in log_text
+            assert "sk-secret-value" not in log_text
+
+    asyncio.run(scenario())

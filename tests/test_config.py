@@ -1,28 +1,39 @@
+import json
+import os
+import stat
+
 import pytest
 
-from stet.config import Config, load_config
+from stet.config import Config, config_path, load_config, save_config
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch, tmp_path):
-    """Remove relevant env vars before each test."""
+    """Isolate XDG config and remove relevant env vars before each test."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     for key in [
         "LLM_BASE_URL",
         "LLM_API_KEY",
         "LLM_MODEL",
+        "LLM_TEMPERATURE",
         "EDITOR_BASE_URL",
         "EDITOR_API_KEY",
         "EDITOR_MODEL",
+        "EDITOR_TEMPERATURE",
         "REVIEWER_BASE_URL",
         "REVIEWER_API_KEY",
         "REVIEWER_MODEL",
+        "REVIEWER_TEMPERATURE",
         "FIDELITY_BASE_URL",
         "FIDELITY_API_KEY",
         "FIDELITY_MODEL",
+        "FIDELITY_TEMPERATURE",
         "MAX_WORKERS",
         "INPUT_PATH",
         "OUTPUT_PATH",
+        "TARGET_LANGUAGE",
+        "EDIT_INTENSITY",
     ]:
         monkeypatch.delenv(key, raising=False)
 
@@ -106,8 +117,9 @@ def test_config_immutable():
 
 
 def test_cli_values_flow_to_unspecified_roles_and_override_invalid_worker_env(monkeypatch, tmp_path):
-    (tmp_path / ".env").write_text("EDITOR_MODEL=dotenv\nMAX_WORKERS=invalid\n", encoding="utf-8")
+    save_config({"editor_model": "stored-model", "max_workers": 6})
     monkeypatch.setenv("REVIEWER_API_KEY", "reviewer-key")
+    monkeypatch.setenv("MAX_WORKERS", "invalid")
 
     cfg = load_config(editor=("https://editor.example/v1", None, "cli-model"), max_workers=1)
 
@@ -115,6 +127,79 @@ def test_cli_values_flow_to_unspecified_roles_and_override_invalid_worker_env(mo
     assert cfg.editor_base_url == cfg.fidelity_base_url == "https://editor.example/v1"
     assert cfg.reviewer_api_key == cfg.fidelity_api_key == "reviewer-key"
     assert cfg.default_max_workers == 1
+
+
+def test_dotenv_in_cwd_is_ignored(tmp_path):
+    (tmp_path / ".env").write_text("EDITOR_MODEL=dotenv-model\n", encoding="utf-8")
+    cfg = load_config()
+    assert cfg.editor_model == "local"
+
+
+def test_save_and_load_config_json_with_permissions(tmp_path):
+    saved = save_config(
+        {
+            "editor_base_url": "https://api.example/v1",
+            "editor_api_key": "sk-secret",
+            "editor_model": "gpt-4.1",
+            "editor_temperature": 0.4,
+            "target_language": "Spanish",
+            "edit_intensity": "deep",
+            "max_workers": 2,
+        }
+    )
+    assert saved == config_path()
+    assert saved.parent.name == "stet"
+    if os.name == "posix":
+        assert stat.S_IMODE(saved.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+
+    cfg = load_config()
+    assert cfg.editor_base_url == "https://api.example/v1"
+    assert cfg.editor_api_key == "sk-secret"
+    assert cfg.editor_model == "gpt-4.1"
+    assert cfg.editor_temperature == 0.4
+    assert cfg.reviewer_temperature == 0.4
+    assert cfg.fidelity_temperature == 0.4
+    assert cfg.target_language == "Spanish"
+    assert cfg.edit_intensity == "deep"
+    assert cfg.default_max_workers == 2
+
+
+def test_precedence_cli_over_env_over_stored_config(monkeypatch):
+    save_config(
+        {
+            "editor_model": "stored-model",
+            "target_language": "French",
+            "edit_intensity": "light",
+            "editor_temperature": 0.2,
+        }
+    )
+    monkeypatch.setenv("EDITOR_MODEL", "env-model")
+    monkeypatch.setenv("TARGET_LANGUAGE", "German")
+
+    cfg = load_config(editor=(None, None, "cli-model"), edit_intensity="deep", editor_temperature=0.8)
+    assert cfg.editor_model == "cli-model"
+    assert cfg.target_language == "German"
+    assert cfg.edit_intensity == "deep"
+    assert cfg.editor_temperature == 0.8
+
+
+def test_rejects_invalid_temperature_intensity_or_corrupt_json(monkeypatch):
+    with pytest.raises(ValueError, match="temperature"):
+        load_config(editor_temperature=2.5)
+    with pytest.raises(ValueError, match="temperature"):
+        load_config(editor_temperature=-0.1)
+    with pytest.raises(ValueError, match="intensity"):
+        load_config(edit_intensity="invalid")  # type: ignore[arg-type]
+
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="config"):
+        load_config()
+    path.write_text(json.dumps(["not", "an", "object"]), encoding="utf-8")
+    with pytest.raises(ValueError, match="config"):
+        load_config()
 
 
 def test_rejects_nonpositive_or_malformed_worker_settings(monkeypatch):

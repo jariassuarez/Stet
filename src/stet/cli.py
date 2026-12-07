@@ -12,10 +12,11 @@ from pathlib import Path
 from lxml.etree import LxmlError
 from openai import OpenAIError
 
-from stet.config import load_config
+from stet.config import Config, load_config
 from stet.epub import EpubParser
 from stet.llm import OpenAILLMClient
 from stet.pipeline import BookCorrectionPipeline
+from stet.prompts import VALID_INTENSITIES
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import natural_sort_key
@@ -50,7 +51,7 @@ def _select_book(directory: Path) -> Path:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Edit translated EPUBs with language models")
+    parser = argparse.ArgumentParser(description="Edit or translate EPUBs with language models")
     parser.add_argument("--version", action="version", version=f"stet {version('stet')}")
     parser.add_argument("--input", type=Path, help="EPUB file or directory containing EPUBs")
     parser.add_argument("--output", type=Path, help="Output directory")
@@ -58,20 +59,69 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument(f"--{prefix}base-url", help=f"{role.capitalize()} API base URL")
         parser.add_argument(f"--{prefix}api-key", help=f"{role.capitalize()} API key")
         parser.add_argument(f"--{prefix}model", help=f"{role.capitalize()} model name")
+        parser.add_argument(
+            f"--{prefix}temperature", type=float, help=f"{role.capitalize()} sampling temperature (0-2)"
+        )
+    parser.add_argument("--language", help="Target language for editing or translation (default: English)")
+    parser.add_argument(
+        "--intensity",
+        choices=list(VALID_INTENSITIES),
+        help="How heavily to edit prose: light, balanced, or deep",
+    )
     parser.add_argument("--initial", type=int, default=0, help="First chapter index, inclusive (default: 0)")
     parser.add_argument("--final", type=int, default=0, help="Stop before this chapter index (0 = through the end)")
     parser.add_argument("--max-workers", type=int, help="Maximum parallel chapters")
-    parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=True, help="Style review")
-    parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=True, help="Fidelity check")
+    parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
+    parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
+    parser.add_argument(
+        "--tui",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Launch the interactive console (default when run with no arguments on a TTY)",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable Stet debug logging")
     return parser
 
 
+def _should_launch_tui(raw_argv: Sequence[str], tui_flag: bool | None) -> bool:
+    if tui_flag is True:
+        return True
+    if tui_flag is False:
+        return False
+    return len(raw_argv) == 0 and sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _launch_tui(
+    *,
+    config: Config,
+    input_path: Path | None,
+    output_dir: Path | None,
+    initial: int,
+    final: int,
+    opinion: bool | None,
+    fidelity: bool | None,
+    no_copy: bool,
+) -> int:
+    from stet.tui import run_tui
+
+    return run_tui(
+        config=config,
+        input_path=input_path,
+        output_dir=output_dir,
+        initial=initial,
+        final=final,
+        opinion=opinion,
+        fidelity=fidelity,
+        no_copy=no_copy,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse command-line options and return an exit status."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if args.debug:
         logging.getLogger("stet").setLevel(logging.DEBUG)
@@ -84,7 +134,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             reviewer=(args.reviewer_base_url, args.reviewer_api_key, args.reviewer_model),
             fidelity=(args.fidelity_base_url, args.fidelity_api_key, args.fidelity_model),
             max_workers=args.max_workers,
+            editor_temperature=args.temperature,
+            reviewer_temperature=args.reviewer_temperature,
+            fidelity_temperature=args.fidelity_temperature,
+            target_language=args.language,
+            edit_intensity=args.intensity,
         )
+
+        if _should_launch_tui(raw_argv, args.tui):
+            return _launch_tui(
+                config=config,
+                input_path=args.input,
+                output_dir=args.output,
+                initial=args.initial,
+                final=args.final,
+                opinion=args.opinion,
+                fidelity=args.fidelity,
+                no_copy=args.no_copy,
+            )
+
+        use_opinion = config.opinion if args.opinion is None else args.opinion
+        use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
+
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path
         if source.is_dir():
@@ -103,25 +174,46 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         with ExitStack() as stack:
             editor = stack.enter_context(
-                OpenAILLMClient(config.editor_base_url, config.editor_api_key, config.editor_model)
+                OpenAILLMClient(
+                    config.editor_base_url,
+                    config.editor_api_key,
+                    config.editor_model,
+                    temperature=config.editor_temperature,
+                    language=config.target_language,
+                    intensity=config.edit_intensity,
+                )
             )
             reviewer = editor
             fidelity = editor
-            if args.opinion:
+            if use_opinion:
                 reviewer = stack.enter_context(
-                    OpenAILLMClient(config.reviewer_base_url, config.reviewer_api_key, config.reviewer_model)
+                    OpenAILLMClient(
+                        config.reviewer_base_url,
+                        config.reviewer_api_key,
+                        config.reviewer_model,
+                        temperature=config.reviewer_temperature,
+                        language=config.target_language,
+                        intensity=config.edit_intensity,
+                    )
                 )
-            if args.fidelity:
+            if use_fidelity:
                 fidelity = stack.enter_context(
-                    OpenAILLMClient(config.fidelity_base_url, config.fidelity_api_key, config.fidelity_model)
+                    OpenAILLMClient(
+                        config.fidelity_base_url,
+                        config.fidelity_api_key,
+                        config.fidelity_model,
+                        temperature=config.fidelity_temperature,
+                        language=config.target_language,
+                        intensity=config.edit_intensity,
+                    )
                 )
             pipeline = BookCorrectionPipeline(
                 CorrectionService(editor),
                 ReviewService(reviewer, fidelity),
                 repository,
                 max_workers=config.default_max_workers,
-                opinion=args.opinion,
-                fidelity=args.fidelity,
+                opinion=use_opinion,
+                fidelity=use_fidelity,
                 output_dir=output,
                 fresh_copy=not args.no_copy,
             )

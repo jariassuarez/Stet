@@ -1,0 +1,542 @@
+"""Interactive OpenCode/Codex/AGY-style terminal console for Stet."""
+
+import shlex
+import threading
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any
+
+from openai import OpenAIError
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.suggester import SuggestFromList
+from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
+
+from stet.config import config_path
+from stet.epub import EpubParser
+from stet.llm import OpenAILLMClient, list_models
+from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
+from stet.prompts import validate_intensity, validate_language
+from stet.repository import EpubRepository
+from stet.services import CorrectionService, ReviewService
+from stet.tui.modals import BookSelectModal, ModelConfigModal, ModelFetcher, OptionsModal
+from stet.tui.state import SessionState, mask_secret
+
+SLASH_COMMANDS = [
+    "/book",
+    "/model",
+    "/options",
+    "/language",
+    "/intensity",
+    "/temp",
+    "/workers",
+    "/range",
+    "/opinion",
+    "/fidelity",
+    "/test",
+    "/run",
+    "/cancel",
+    "/save",
+    "/help",
+    "/quit",
+]
+
+ClientFactory = Callable[..., Any]
+
+
+def _stet_version() -> str:
+    try:
+        return version("stet")
+    except PackageNotFoundError:
+        return "dev"
+
+
+class StetApp(App[int]):
+    """Interactive terminal console for configuring and running Stet."""
+
+    CSS_PATH = "styles.tcss"
+    TITLE = "stet"
+    BINDINGS = [
+        Binding("ctrl+b", "open_book_modal", "Book", priority=True),
+        Binding("ctrl+k", "open_model_modal", "Models", priority=True),
+        Binding("ctrl+o", "open_options_modal", "Options", priority=True),
+        Binding("ctrl+r", "start_run", "Run", priority=True),
+        Binding("ctrl+x", "cancel_run", "Cancel", priority=True),
+        Binding("ctrl+q", "quit_app", "Quit", priority=True),
+    ]
+
+    def __init__(
+        self,
+        state: SessionState,
+        *,
+        client_factory: ClientFactory = OpenAILLMClient,
+        model_fetcher: ModelFetcher = list_models,
+    ) -> None:
+        super().__init__()
+        self.state = state
+        self._client_factory = client_factory
+        self._model_fetcher = model_fetcher
+        self._cancel_event: threading.Event | None = None
+        self._pipeline_running = False
+        self._row_keys: dict[int, str] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="topbar")
+        yield Static("", id="summary")
+        with Horizontal(id="workspace"):
+            with Vertical(id="chapters-pane"):
+                yield Static("Chapters", classes="pane-title")
+                yield DataTable(id="chapters", cursor_type="row")
+            with Vertical(id="log-pane"):
+                yield Static("Console", classes="pane-title")
+                yield RichLog(id="log", highlight=False, markup=True, wrap=True)
+        with Horizontal(id="progress-row"):
+            yield ProgressBar(total=100, show_eta=False, id="progress")
+            yield Static("idle", id="metrics")
+        with Horizontal(id="command-box"):
+            yield Static(">", id="command-prefix")
+            yield Input(
+                placeholder="Type a /command (/book, /model, /options, /language, /intensity, /temp, /run, /help)...",
+                suggester=SuggestFromList(SLASH_COMMANDS, case_sensitive=False),
+                id="command-input",
+            )
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#chapters", DataTable)
+        table.add_column("#", key="idx")
+        table.add_column("Chapter", key="chapter")
+        table.add_column("Status", key="status")
+        table.add_column("Try", key="attempt")
+        self._refresh_ui()
+        self._write_log(
+            f"[bold cyan]stet v{_stet_version()}[/] — interactive EPUB editor & translator\n"
+            f"Config: [dim]{config_path()}[/]\n"
+            "Type [bold]/help[/] for commands, or use [bold]^B[/] Book · [bold]^K[/] Models · "
+            "[bold]^O[/] Options · [bold]^R[/] Run."
+        )
+        self.query_one("#command-input", Input).focus()
+
+    def _write_log(self, message: str) -> None:
+        self.query_one("#log", RichLog).write(message)
+
+    def _refresh_ui(self) -> None:
+        temp_label = "default" if self.state.editor_temperature is None else f"{self.state.editor_temperature:g}"
+        topbar = (
+            f"stet v{_stet_version()}   │   "
+            f"model: {self.state.editor_model} ({mask_secret(self.state.editor_api_key)})   │   "
+            f"lang: {self.state.target_language}   │   "
+            f"intensity: {self.state.edit_intensity}   │   "
+            f"temp: {temp_label}"
+        )
+        self.query_one("#topbar", Static).update(topbar)
+
+        if self.state.book_path is not None:
+            stop = self.state.final or self.state.chapter_count
+            book_line = (
+                f"[bold]Book:[/]     {self.state.book_path} "
+                f"({self.state.chapter_count} chapters, range {self.state.initial}..{stop} -> {self.state.output_dir}/)"
+            )
+        else:
+            book_line = "[bold]Book:[/]     [yellow](none selected — press ^B or run /book)[/]"
+
+        rev_url, _, rev_model, _ = self.state.effective_reviewer()
+        fid_url, _, fid_model, _ = self.state.effective_fidelity()
+        rev_desc = f"on ({rev_model})" if self.state.opinion else "off"
+        fid_desc = f"on ({fid_model})" if self.state.fidelity else "off"
+        mode_desc = "update (--no-copy)" if self.state.no_copy else "fresh copy"
+        pipeline_line = (
+            f"[bold]Pipeline:[/] Editor [{self.state.editor_base_url}] · "
+            f"Review [{rev_desc}] · Fidelity [{fid_desc}] · "
+            f"Workers: {self.state.max_workers} · Output: {mode_desc}"
+        )
+        _ = (rev_url, fid_url)
+        self.query_one("#summary", Static).update(f"{book_line}\n{pipeline_line}")
+        self._populate_chapter_table()
+
+    def _populate_chapter_table(self) -> None:
+        if self._pipeline_running:
+            return
+        table = self.query_one("#chapters", DataTable)
+        table.clear()
+        self._row_keys.clear()
+        if not self.state.chapter_paths:
+            return
+        stop = self.state.final or self.state.chapter_count
+        for idx in range(self.state.initial, min(stop, len(self.state.chapter_paths))):
+            key = str(idx)
+            self._row_keys[idx] = key
+            table.add_row(f"{idx:02d}", Path(self.state.chapter_paths[idx]).name, "ready", "-", key=key)
+
+    def action_open_book_modal(self) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot change book while a run is in progress.[/]")
+            return
+        self.push_screen(BookSelectModal(self.state), self._on_modal_closed("Book selection updated."))
+
+    def action_open_model_modal(self) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot change model settings while a run is in progress.[/]")
+            return
+        self.push_screen(
+            ModelConfigModal(self.state, model_fetcher=self._model_fetcher),
+            self._on_modal_closed("Model configuration updated."),
+        )
+
+    def action_open_options_modal(self) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot change options while a run is in progress.[/]")
+            return
+        self.push_screen(OptionsModal(self.state), self._on_modal_closed("Editing options updated."))
+
+    def _on_modal_closed(self, success_message: str) -> Callable[[bool | None], None]:
+        def callback(changed: bool | None) -> None:
+            if changed:
+                self._refresh_ui()
+                self._write_log(f"[green]{success_message}[/]")
+            self.query_one("#command-input", Input).focus()
+
+        return callback
+
+    def action_quit_app(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        self.exit(0)
+
+    def action_cancel_run(self) -> None:
+        if not self._pipeline_running or self._cancel_event is None:
+            self._write_log("[dim]No active run to cancel.[/]")
+            return
+        self._cancel_event.set()
+        self._write_log("[yellow]Cancellation requested — waiting for active requests to stop...[/]")
+
+    def action_start_run(self) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]A run is already in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        self._pipeline_running = True
+        self._cancel_event = threading.Event()
+        self._populate_for_run()
+        self._run_pipeline_worker()
+
+    def _test_endpoints(self) -> None:
+        targets: list[tuple[list[str], str, str, str]] = []
+
+        def add_target(role: str, url: str, key: str, model: str) -> None:
+            for roles, existing_url, existing_key, existing_model in targets:
+                if (existing_url, existing_key, existing_model) == (url, key, model):
+                    roles.append(role)
+                    return
+            targets.append(([role], url, key, model))
+
+        add_target("Editor", self.state.editor_base_url, self.state.editor_api_key, self.state.editor_model)
+        if self.state.opinion:
+            rev_url, rev_key, rev_model, _ = self.state.effective_reviewer()
+            add_target("Reviewer", rev_url, rev_key, rev_model)
+        if self.state.fidelity:
+            fid_url, fid_key, fid_model, _ = self.state.effective_fidelity()
+            add_target("Fidelity", fid_url, fid_key, fid_model)
+
+        self._write_log(f"[cyan]Testing {len(targets)} endpoint configuration(s)...[/]")
+        self._test_endpoints_worker(targets)
+
+    @work(thread=True)
+    def _test_endpoints_worker(self, targets: list[tuple[list[str], str, str, str]]) -> None:
+        for roles, url, key, model in targets:
+            label = "/".join(roles)
+            start = time.perf_counter()
+            try:
+                models = self._model_fetcher(url, key)
+                elapsed = time.perf_counter() - start
+                if not models:
+                    msg = f"[yellow]![/] {label} ({url}): reachable, but returned no models [{elapsed:.2f}s]"
+                elif model in models:
+                    msg = (
+                        f"[green]✓[/] {label} ({url}): OK — {len(models)} models; '{model}' available [{elapsed:.2f}s]"
+                    )
+                else:
+                    msg = (
+                        f"[yellow]![/] {label} ({url}): reachable ({len(models)} models), "
+                        f"but '{model}' not listed [{elapsed:.2f}s]"
+                    )
+            except OpenAIError as exc:
+                elapsed = time.perf_counter() - start
+                status = getattr(exc, "status_code", "n/a")
+                msg = f"[red]✗[/] {label} ({url}): failed ({type(exc).__name__}, HTTP status {status}) [{elapsed:.2f}s]"
+            except Exception as exc:
+                elapsed = time.perf_counter() - start
+                msg = f"[red]✗[/] {label} ({url}): failed ({type(exc).__name__}) [{elapsed:.2f}s]"
+            self.call_from_thread(self._write_log, msg)
+
+    def _populate_for_run(self) -> None:
+        table = self.query_one("#chapters", DataTable)
+        table.clear()
+        self._row_keys.clear()
+        stop = self.state.final or self.state.chapter_count
+        selected = range(self.state.initial, stop)
+        for idx in selected:
+            key = str(idx)
+            self._row_keys[idx] = key
+            table.add_row(f"{idx:02d}", Path(self.state.chapter_paths[idx]).name, "queued", "-", key=key)
+        progress = self.query_one("#progress", ProgressBar)
+        progress.update(total=max(len(selected), 1), progress=0)
+        self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
+        self._write_log(
+            f"[cyan]Starting run:[/] {self.state.book_path} "
+            f"(chapters {self.state.initial}..{stop}, lang={self.state.target_language}, "
+            f"intensity={self.state.edit_intensity})"
+        )
+
+    @work(thread=True, exclusive=True)
+    def _run_pipeline_worker(self) -> None:
+        assert self.state.book_path is not None
+        assert self._cancel_event is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            BookCorrectionPipeline.chapter_range(book, self.state.initial, self.state.final)
+            repository = EpubRepository()
+            destination = repository.output_path(book, self.state.output_dir)
+            if self.state.no_copy and not destination.is_file():
+                raise FileNotFoundError(f"Output EPUB not found: {destination}")
+
+            rev_url, rev_key, rev_model, rev_temp = self.state.effective_reviewer()
+            fid_url, fid_key, fid_model, fid_temp = self.state.effective_fidelity()
+
+            with ExitStack() as stack:
+                editor = stack.enter_context(
+                    self._client_factory(
+                        self.state.editor_base_url,
+                        self.state.editor_api_key,
+                        self.state.editor_model,
+                        temperature=self.state.editor_temperature,
+                        language=self.state.target_language,
+                        intensity=self.state.edit_intensity,
+                    )
+                )
+                reviewer = editor
+                fidelity = editor
+                if self.state.opinion:
+                    reviewer = stack.enter_context(
+                        self._client_factory(
+                            rev_url,
+                            rev_key,
+                            rev_model,
+                            temperature=rev_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                        )
+                    )
+                if self.state.fidelity:
+                    fidelity = stack.enter_context(
+                        self._client_factory(
+                            fid_url,
+                            fid_key,
+                            fid_model,
+                            temperature=fid_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                        )
+                    )
+                pipeline = BookCorrectionPipeline(
+                    CorrectionService(editor),
+                    ReviewService(reviewer, fidelity),
+                    repository,
+                    max_workers=self.state.max_workers,
+                    opinion=self.state.opinion,
+                    fidelity=self.state.fidelity,
+                    output_dir=self.state.output_dir,
+                    fresh_copy=not self.state.no_copy,
+                    on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
+                    cancel_event=self._cancel_event,
+                )
+                pipeline.run(book, self.state.initial, self.state.final)
+            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]")
+        except PipelineCancelledError:
+            self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._on_run_finished,
+                f"[bold red]Model request failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._on_run_finished, f"[bold red]Error: {exc}[/]")
+
+    def _handle_pipeline_event(self, event: PipelineEvent) -> None:
+        table = self.query_one("#chapters", DataTable)
+        if event.chapter_index is not None and event.chapter_index in self._row_keys:
+            row_key = self._row_keys[event.chapter_index]
+            stage_labels = {
+                "editing": "editing...",
+                "reviewing": "reviewing...",
+                "fidelity": "fidelity...",
+                "re_editing": f"re-editing ({event.attempt}/3)...",
+                "accepted": "accepted",
+                "kept_original": "kept original",
+                "skipped": "skipped",
+            }
+            label = stage_labels.get(event.stage, event.stage)
+            table.update_cell(row_key, "status", label)
+            table.update_cell(row_key, "attempt", str(event.attempt) if event.attempt else "-")
+        if event.stage in ("accepted", "kept_original", "skipped"):
+            self.query_one("#progress", ProgressBar).update(progress=event.completed)
+            self.query_one("#metrics", Static).update(
+                f"{event.completed}/{event.total} chapters · {event.elapsed:.1f}s · {event.tokens_per_sec:.0f} tok/s"
+            )
+        elif event.stage == "saving":
+            self.query_one("#metrics", Static).update("writing EPUB...")
+        elif event.stage == "saved":
+            self.query_one("#metrics", Static).update(f"done ({event.elapsed:.1f}s)")
+        elif event.stage == "cancelled":
+            self.query_one("#metrics", Static).update("cancelled")
+
+    def _on_run_finished(self, summary: str) -> None:
+        self._pipeline_running = False
+        self._cancel_event = None
+        self._write_log(summary)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "command-input":
+            return
+        raw = event.value.strip()
+        event.input.value = ""
+        if not raw:
+            return
+        self.handle_command(raw)
+
+    def handle_command(self, raw: str) -> None:
+        """Parse and execute a slash command from the console prompt."""
+        try:
+            parts = shlex.split(raw)
+        except ValueError as exc:
+            self._write_log(f"[red]Invalid command syntax: {exc}[/]")
+            return
+        if not parts:
+            return
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        try:
+            if cmd in ("/quit", "/exit"):
+                self.action_quit_app()
+            elif cmd == "/help":
+                self._write_log(
+                    "[bold]Commands:[/]\n"
+                    "  [cyan]/book[/] [path]           Open book picker or select an EPUB\n"
+                    "  [cyan]/model[/] [name]          Open provider/API key modal or set editor model\n"
+                    "  [cyan]/options[/]               Open editing & translation options modal\n"
+                    "  [cyan]/language[/] <lang>       Set target language (e.g. English, Spanish)\n"
+                    "  [cyan]/intensity[/] <level>     Set edit intensity: light, balanced, deep\n"
+                    "  [cyan]/temp[/] <0-2|default>    Set editor temperature\n"
+                    "  [cyan]/workers[/] <N>           Set max parallel chapters\n"
+                    "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
+                    "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
+                    "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
+                    "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
+                    "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
+                    "  [cyan]/run[/]                   Start processing the selected book\n"
+                    "  [cyan]/cancel[/]                Cancel an active run\n"
+                    "  [cyan]/quit[/]                  Exit Stet"
+                )
+            elif cmd == "/book":
+                if not args:
+                    self.action_open_book_modal()
+                else:
+                    self.state.select_book(Path(" ".join(args)))
+                    self._refresh_ui()
+                    self._write_log(f"[green]Selected[/] {self.state.book_path} ({self.state.chapter_count} chapters)")
+            elif cmd == "/model":
+                if not args:
+                    self.action_open_model_modal()
+                else:
+                    self.state.editor_model = " ".join(args)
+                    self._refresh_ui()
+                    self._write_log(f"[green]Editor model set to[/] {self.state.editor_model}")
+            elif cmd == "/options":
+                self.action_open_options_modal()
+            elif cmd == "/language":
+                if not args:
+                    self._write_log(f"Target language: [bold]{self.state.target_language}[/]")
+                else:
+                    self.state.target_language = validate_language(" ".join(args))
+                    self._refresh_ui()
+                    self._write_log(f"[green]Target language set to[/] {self.state.target_language}")
+            elif cmd == "/intensity":
+                if not args:
+                    self._write_log(f"Edit intensity: [bold]{self.state.edit_intensity}[/]")
+                else:
+                    self.state.edit_intensity = validate_intensity(args[0])
+                    self._refresh_ui()
+                    self._write_log(f"[green]Edit intensity set to[/] {self.state.edit_intensity}")
+            elif cmd == "/temp":
+                if not args:
+                    cur = "default" if self.state.editor_temperature is None else str(self.state.editor_temperature)
+                    self._write_log(f"Editor temperature: [bold]{cur}[/]")
+                elif args[0].lower() in ("default", "none", "unset"):
+                    self.state.editor_temperature = None
+                    self._refresh_ui()
+                    self._write_log("[green]Editor temperature reset to provider default[/]")
+                else:
+                    val = float(args[0])
+                    if not (0.0 <= val <= 2.0):
+                        raise ValueError("Temperature must be between 0.0 and 2.0")
+                    self.state.editor_temperature = val
+                    self._refresh_ui()
+                    self._write_log(f"[green]Editor temperature set to[/] {val:g}")
+            elif cmd == "/workers":
+                if not args:
+                    self._write_log(f"Max workers: [bold]{self.state.max_workers}[/]")
+                else:
+                    workers = int(args[0])
+                    if workers < 1:
+                        raise ValueError("Max workers must be at least 1")
+                    self.state.max_workers = workers
+                    self._refresh_ui()
+                    self._write_log(f"[green]Max workers set to[/] {workers}")
+            elif cmd == "/range":
+                if not args:
+                    self._write_log(f"Range: {self.state.initial}..{self.state.final or 'end'}")
+                else:
+                    initial = int(args[0])
+                    final = int(args[1]) if len(args) > 1 else 0
+                    if initial < 0 or final < 0 or (final and final < initial):
+                        raise ValueError("Invalid chapter range")
+                    self.state.initial = initial
+                    self.state.final = final
+                    self._refresh_ui()
+                    self._write_log(f"[green]Chapter range set to[/] {initial}..{final or 'end'}")
+            elif cmd == "/opinion":
+                if not args:
+                    self._write_log(f"Style review: {'on' if self.state.opinion else 'off'}")
+                else:
+                    self.state.opinion = args[0].lower() in ("on", "true", "1", "yes")
+                    self._refresh_ui()
+                    self._write_log(f"[green]Style review:[/] {'on' if self.state.opinion else 'off'}")
+            elif cmd == "/fidelity":
+                if not args:
+                    self._write_log(f"Fidelity check: {'on' if self.state.fidelity else 'off'}")
+                else:
+                    self.state.fidelity = args[0].lower() in ("on", "true", "1", "yes")
+                    self._refresh_ui()
+                    self._write_log(f"[green]Fidelity check:[/] {'on' if self.state.fidelity else 'off'}")
+            elif cmd == "/save":
+                saved = self.state.save()
+                self._write_log(f"[green]Saved configuration to[/] {saved}")
+            elif cmd == "/test":
+                self._test_endpoints()
+            elif cmd == "/run":
+                self.action_start_run()
+            elif cmd == "/cancel":
+                self.action_cancel_run()
+            else:
+                self._write_log(f"[yellow]Unknown command:[/] {cmd}. Type [bold]/help[/] for available commands.")
+        except Exception as exc:
+            self._write_log(f"[red]{exc}[/]")

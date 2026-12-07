@@ -1,10 +1,23 @@
-"""Application configuration loaded from environment variables."""
+"""Application configuration loaded from CLI, environment variables, and XDG config."""
 
+import json
+import math
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from dotenv import load_dotenv
+from stet.prompts import EditIntensity, validate_intensity, validate_language
+
+DEFAULT_BASE_URL = "http://localhost:1234/v1"
+DEFAULT_API_KEY = "lm-studio"
+DEFAULT_MODEL = "local"
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_INPUT_PATH = "books"
+DEFAULT_OUTPUT_PATH = "output"
+DEFAULT_LANGUAGE = "English"
+DEFAULT_INTENSITY: EditIntensity = "balanced"
 
 
 @dataclass(frozen=True)
@@ -23,11 +36,113 @@ class Config:
     default_max_workers: int
     input_path: str
     output_path: str
+    editor_temperature: float | None = None
+    reviewer_temperature: float | None = None
+    fidelity_temperature: float | None = None
+    target_language: str = DEFAULT_LANGUAGE
+    edit_intensity: EditIntensity = DEFAULT_INTENSITY
+    opinion: bool = True
+    fidelity: bool = True
+
+
+def config_dir() -> Path:
+    """Return the XDG config directory for Stet (~/.config/stet by default)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "stet"
+
+
+def config_path() -> Path:
+    """Return the path to Stet's persistent JSON configuration file."""
+    return config_dir() / "config.json"
+
+
+def load_stored_config(path: Path | None = None) -> dict[str, Any]:
+    """Read Stet's persistent JSON configuration if present."""
+    target = path if path is not None else config_path()
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in config file {target}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file {target} must contain a JSON object")
+    return raw
+
+
+def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
+    """Atomically write Stet's configuration file with owner-only permissions on POSIX."""
+    target = path if path is not None else config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(target.parent, 0o700)
+
+    payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix":
+            os.chmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _env(key: str, fallback: str = "") -> str:
     """Get an environment variable with optional fallback."""
     return os.environ.get(key) or fallback
+
+
+def _stored_str(stored: dict[str, Any], key: str) -> str:
+    value = stored.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+
+def _parse_temperature(value: Any, label: str) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} temperature must be a number between 0.0 and 2.0")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} temperature must be a number between 0.0 and 2.0") from exc
+    if not math.isfinite(parsed) or not (0.0 <= parsed <= 2.0):
+        raise ValueError(f"{label} temperature must be between 0.0 and 2.0")
+    return parsed
+
+
+def _resolve_temperature(
+    cli_val: float | None,
+    env_keys: tuple[str, ...],
+    stored: dict[str, Any],
+    stored_key: str,
+    fallback: float | None,
+    label: str,
+) -> float | None:
+    if cli_val is not None:
+        return _parse_temperature(cli_val, label)
+    for key in env_keys:
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip():
+            return _parse_temperature(raw, label)
+    if stored_key in stored and stored[stored_key] is not None and stored[stored_key] != "":
+        return _parse_temperature(stored[stored_key], label)
+    return fallback
+
+
+def _resolve_bool(stored: dict[str, Any], key: str, default: bool) -> bool:
+    value = stored.get(key)
+    if isinstance(value, bool):
+        return value
+    return default
 
 
 def load_config(
@@ -36,29 +151,93 @@ def load_config(
     reviewer: tuple[str | None, str | None, str | None] = (None, None, None),
     fidelity: tuple[str | None, str | None, str | None] = (None, None, None),
     max_workers: int | None = None,
+    editor_temperature: float | None = None,
+    reviewer_temperature: float | None = None,
+    fidelity_temperature: float | None = None,
+    target_language: str | None = None,
+    edit_intensity: str | None = None,
+    config_file: Path | None = None,
 ) -> Config:
-    """Resolve CLI values, environment variables, and role defaults."""
-    load_dotenv(Path.cwd() / ".env")
+    """Resolve CLI values, process environment variables, stored config, and role defaults."""
+    stored = load_stored_config(config_file)
 
-    editor_url = editor[0] or _env("EDITOR_BASE_URL") or _env("LLM_BASE_URL", "http://localhost:1234/v1")
-    editor_key = editor[1] or _env("EDITOR_API_KEY") or _env("LLM_API_KEY", "lm-studio")
-    editor_model = editor[2] or _env("EDITOR_MODEL") or _env("LLM_MODEL", "local")
+    editor_url = (
+        editor[0]
+        or _env("EDITOR_BASE_URL")
+        or _env("LLM_BASE_URL")
+        or _stored_str(stored, "editor_base_url")
+        or DEFAULT_BASE_URL
+    )
+    editor_key = (
+        editor[1]
+        or _env("EDITOR_API_KEY")
+        or _env("LLM_API_KEY")
+        or _stored_str(stored, "editor_api_key")
+        or DEFAULT_API_KEY
+    )
+    editor_model = (
+        editor[2] or _env("EDITOR_MODEL") or _env("LLM_MODEL") or _stored_str(stored, "editor_model") or DEFAULT_MODEL
+    )
 
-    reviewer_url = reviewer[0] or _env("REVIEWER_BASE_URL") or editor_url
-    reviewer_key = reviewer[1] or _env("REVIEWER_API_KEY") or editor_key
-    reviewer_model = reviewer[2] or _env("REVIEWER_MODEL") or editor_model
+    reviewer_url = reviewer[0] or _env("REVIEWER_BASE_URL") or _stored_str(stored, "reviewer_base_url") or editor_url
+    reviewer_key = reviewer[1] or _env("REVIEWER_API_KEY") or _stored_str(stored, "reviewer_api_key") or editor_key
+    reviewer_model = reviewer[2] or _env("REVIEWER_MODEL") or _stored_str(stored, "reviewer_model") or editor_model
 
-    fidelity_url = fidelity[0] or _env("FIDELITY_BASE_URL") or reviewer_url
-    fidelity_key = fidelity[1] or _env("FIDELITY_API_KEY") or reviewer_key
-    fidelity_model = fidelity[2] or _env("FIDELITY_MODEL") or reviewer_model
+    fidelity_url = fidelity[0] or _env("FIDELITY_BASE_URL") or _stored_str(stored, "fidelity_base_url") or reviewer_url
+    fidelity_key = fidelity[1] or _env("FIDELITY_API_KEY") or _stored_str(stored, "fidelity_api_key") or reviewer_key
+    fidelity_model = fidelity[2] or _env("FIDELITY_MODEL") or _stored_str(stored, "fidelity_model") or reviewer_model
+
+    resolved_editor_temp = _resolve_temperature(
+        editor_temperature,
+        ("EDITOR_TEMPERATURE", "LLM_TEMPERATURE"),
+        stored,
+        "editor_temperature",
+        None,
+        "Editor",
+    )
+    resolved_reviewer_temp = _resolve_temperature(
+        reviewer_temperature,
+        ("REVIEWER_TEMPERATURE",),
+        stored,
+        "reviewer_temperature",
+        resolved_editor_temp,
+        "Reviewer",
+    )
+    resolved_fidelity_temp = _resolve_temperature(
+        fidelity_temperature,
+        ("FIDELITY_TEMPERATURE",),
+        stored,
+        "fidelity_temperature",
+        resolved_reviewer_temp,
+        "Fidelity",
+    )
 
     if max_workers is None:
-        try:
-            max_workers = int(_env("MAX_WORKERS", "4"))
-        except ValueError as exc:
-            raise ValueError("MAX_WORKERS must be a positive integer") from exc
+        env_workers = os.environ.get("MAX_WORKERS")
+        if env_workers:
+            try:
+                max_workers = int(env_workers)
+            except ValueError as exc:
+                raise ValueError("MAX_WORKERS must be a positive integer") from exc
+        elif "max_workers" in stored and stored["max_workers"] is not None:
+            raw_workers = stored["max_workers"]
+            if isinstance(raw_workers, bool) or not isinstance(raw_workers, int):
+                raise ValueError("max_workers in config must be a positive integer")
+            max_workers = raw_workers
+        else:
+            max_workers = DEFAULT_MAX_WORKERS
     if max_workers < 1:
         raise ValueError("Maximum workers must be at least 1")
+
+    resolved_language = validate_language(
+        target_language or _env("TARGET_LANGUAGE") or _stored_str(stored, "target_language") or DEFAULT_LANGUAGE
+    )
+    resolved_intensity = validate_intensity(
+        edit_intensity or _env("EDIT_INTENSITY") or _stored_str(stored, "edit_intensity") or DEFAULT_INTENSITY
+    )
+
+    input_path = _env("INPUT_PATH") or _stored_str(stored, "input_path") or DEFAULT_INPUT_PATH
+    output_path = _env("OUTPUT_PATH") or _stored_str(stored, "output_path") or DEFAULT_OUTPUT_PATH
 
     return Config(
         editor_base_url=editor_url,
@@ -71,6 +250,13 @@ def load_config(
         fidelity_api_key=fidelity_key,
         fidelity_model=fidelity_model,
         default_max_workers=max_workers,
-        input_path=_env("INPUT_PATH", "books"),
-        output_path=_env("OUTPUT_PATH", "output"),
+        input_path=input_path,
+        output_path=output_path,
+        editor_temperature=resolved_editor_temp,
+        reviewer_temperature=resolved_reviewer_temp,
+        fidelity_temperature=resolved_fidelity_temp,
+        target_language=resolved_language,
+        edit_intensity=resolved_intensity,
+        opinion=_resolve_bool(stored, "opinion", True),
+        fidelity=_resolve_bool(stored, "fidelity", True),
     )

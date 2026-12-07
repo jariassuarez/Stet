@@ -1,6 +1,6 @@
 # Stet
 
-Stet edits translated English EPUBs with an OpenAI-compatible language model. It sends chapter text to an editor, optionally checks style and fidelity, and writes a separate EPUB. Accepted edits retain the chapter's markup, links, images, and stylesheets.
+Stet edits or translates EPUBs with an OpenAI-compatible language model. It sends chapter text to an editor, optionally checks style and fidelity, and writes a separate EPUB. Accepted edits retain the chapter's markup, links, images, and stylesheets.
 
 ## Install
 
@@ -10,38 +10,58 @@ Use Python 3.12 or newer and uv 0.11 or newer. Stet requires a model endpoint th
 git clone https://github.com/jariassuarez/Stet.git
 cd Stet
 uv sync --locked
-cp .env.example .env
 ```
 
-Set the endpoint, model name, and API key in `.env` if they differ from the defaults. When using a hosted service, the editor, reviewer, and fidelity endpoints receive chapter text. Keep credentials in the environment or `.env` to avoid putting them in shell history.
+To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.2.0-py3-none-any.whl`.
 
-To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.1.0-py3-none-any.whl`. Then run `stet` directly from the directory containing your `.env`.
+## Interactive console
 
-## Edit a book
+Run `stet` with no arguments in an interactive terminal to open Stet's full-screen console:
 
 ```bash
-uv run --locked stet --input "books/Translated Book.epub" --output output
+uv run --locked stet
 ```
 
-The default input directory is `books/`. Stet automatically chooses a single EPUB and prompts if the directory contains several. It saves the result under the original filename in `output/` by default. From a checkout, `uv run --locked python -m stet` and `uv run --locked python src/main.py` also work.
+From the console you can use keyboard shortcuts or `/` slash commands:
+
+- `Ctrl+B` or `/book [path]` — Select an EPUB, chapter range, output directory, and `--no-copy` update mode.
+- `Ctrl+K` or `/model [name]` — Configure provider base URLs, masked API keys, models (with automatic `/models` fetching and **Apply to all**), and per-role temperatures.
+- `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
+- `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
+- `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
+- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/test`, `/save`, `/help`, `/quit`.
+
+See the [interactive console guide](docs/console.md) for the full command reference, provider setup walkthrough, and `config.json` schema.
+
+Settings saved from the console are stored in `$XDG_CONFIG_HOME/stet/config.json` (default `~/.config/stet/config.json`) with owner-only (`0700`/`0600`) permissions on POSIX systems.
+
+## Headless CLI usage
+
+Passing flags runs Stet non-interactively (for scripts and CI). Use `--tui` to open the console pre-populated with CLI flags, or `--no-tui` to force headless execution.
+
+```bash
+uv run --locked stet --input "books/Translated Book.epub" --output output --language English --intensity balanced
+```
 
 Chapter indexes start at zero. `--initial` is inclusive, `--final` is exclusive, and `--final 0` means through the end. Edit the first ten chapters, then continue with the same output EPUB:
 
 ```bash
-uv run --locked stet --initial 0 --final 10
-uv run --locked stet --initial 10 --no-copy
+uv run --locked stet --input "books/Book.epub" --initial 0 --final 10
+uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 ```
-
-Use `--no-copy` with an existing output built from the same source. The selected chapters are edited again from the source and the other output chapters are preserved. A successful run without `--no-copy` replaces an existing output of the same name with a new result based on the source.
 
 | Option | Behavior |
 | --- | --- |
 | `--input`, `--output` | Select an EPUB file or input directory, and the output directory |
+| `--language` | Target language for editing or translation (default: `English`) |
+| `--intensity` | How heavily to edit prose: `light`, `balanced` (default), or `deep` |
+| `--temperature` | Editor sampling temperature (`0.0`–`2.0`; also `--reviewer-temperature`, `--fidelity-temperature`) |
 | `--initial`, `--final` | Select a chapter range using the EPUB reading order |
 | `--max-workers N` | Set the number of chapters processed concurrently |
 | `--no-opinion` | Skip style review |
 | `--no-fidelity` | Skip the separate fidelity check |
 | `--no-copy` | Update the existing output EPUB |
+| `--tui`, `--no-tui` | Force launching or bypassing the interactive console |
 | `--debug` | Show Stet's diagnostic logs |
 | `--help`, `--version` | Show options or the installed version |
 
@@ -49,13 +69,15 @@ Both checks are enabled by default. The editor makes up to three content attempt
 
 ## Configuration
 
-Stet loads `.env` from the directory where you run the command. Process environment values take precedence over the same variables in `.env`. A CLI option takes precedence for its role, and each missing role setting inherits the corresponding value from the preceding role.
+Stet resolves settings with the following precedence: **CLI flags > Process environment variables > `~/.config/stet/config.json` > built-in defaults**. Each missing role setting inherits the corresponding value from the preceding role.
 
 | Role or setting | Environment variables | CLI options | Fallback |
 | --- | --- | --- | --- |
-| Editor | `EDITOR_BASE_URL`, `EDITOR_API_KEY`, `EDITOR_MODEL` | `--base-url`, `--api-key`, `--model` | Legacy `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, then `http://localhost:1234/v1`, `lm-studio`, `local` |
-| Reviewer | `REVIEWER_BASE_URL`, `REVIEWER_API_KEY`, `REVIEWER_MODEL` | `--reviewer-base-url`, `--reviewer-api-key`, `--reviewer-model` | Editor |
-| Fidelity | `FIDELITY_BASE_URL`, `FIDELITY_API_KEY`, `FIDELITY_MODEL` | `--fidelity-base-url`, `--fidelity-api-key`, `--fidelity-model` | Reviewer |
+| Editor | `EDITOR_BASE_URL`, `EDITOR_API_KEY`, `EDITOR_MODEL`, `EDITOR_TEMPERATURE` | `--base-url`, `--api-key`, `--model`, `--temperature` | Legacy `LLM_*`, then `http://localhost:1234/v1`, `lm-studio`, `local`, provider default |
+| Reviewer | `REVIEWER_BASE_URL`, `REVIEWER_API_KEY`, `REVIEWER_MODEL`, `REVIEWER_TEMPERATURE` | `--reviewer-base-url`, `--reviewer-api-key`, `--reviewer-model`, `--reviewer-temperature` | Editor |
+| Fidelity | `FIDELITY_BASE_URL`, `FIDELITY_API_KEY`, `FIDELITY_MODEL`, `FIDELITY_TEMPERATURE` | `--fidelity-base-url`, `--fidelity-api-key`, `--fidelity-model`, `--fidelity-temperature` | Reviewer |
+| Language | `TARGET_LANGUAGE` | `--language` | `English` |
+| Intensity | `EDIT_INTENSITY` | `--intensity` | `balanced` |
 | Workers | `MAX_WORKERS` | `--max-workers` | `4` |
 | Input | `INPUT_PATH` | `--input` | `books` |
 | Output | `OUTPUT_PATH` | `--output` | `output` |
@@ -64,7 +86,7 @@ Stet loads `.env` from the directory where you run the command. Process environm
 
 | Symptom | Resolution |
 | --- | --- |
-| No EPUB files found | Supply a readable `.epub` file or directory with `--input`. |
+| No EPUB files found | Supply a readable `.epub` file or directory with `--input` or `/book`. |
 | Output EPUB must be separate | Use an output directory that keeps the generated file separate from the source. |
 | Model request fails | Check the base URL, key, and exact loaded model name. Confirm that the server supports structured JSON Schema output. |
 | A model reaches its context limit | Use a model with a larger context window. Stet sends a full chapter in each request, and the review and fidelity requests contain both versions. |
@@ -73,4 +95,4 @@ Stet loads `.env` from the directory where you run the command. Process environm
 
 Stet is intended for unencrypted, text-based EPUBs. It edits prose inside existing markup. It has no OCR, DRM support, document-level reflow, full EPUB conformance validation, or guarantee that a model catches every change in meaning. Avoid simultaneous runs against the same output file.
 
-See the [requirements](docs/requirements.md), [implementation specification](docs/specification.md), [development guide](docs/development.md), and [changelog](CHANGELOG.md).
+See the [interactive console guide](docs/console.md), [requirements](docs/requirements.md), [implementation specification](docs/specification.md), [development guide](docs/development.md), and [changelog](CHANGELOG.md).

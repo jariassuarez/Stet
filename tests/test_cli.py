@@ -29,7 +29,8 @@ def test_help_and_version(capsys):
 @pytest.mark.integration
 def test_cli_edits_a_range_with_the_real_sdk(monkeypatch, tmp_path, minimal_epub_path, caplog):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text("MAX_WORKERS=1\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("MAX_WORKERS", "1")
     requests = []
 
     def respond(request):
@@ -138,3 +139,52 @@ def test_invalid_range_does_not_replace_output(tmp_path, minimal_epub_path):
 def test_no_copy_requires_existing_output(tmp_path, minimal_epub_path, caplog):
     assert main(["--input", minimal_epub_path, "--output", str(tmp_path / "out"), "--no-copy"]) == 1
     assert "Output EPUB not found" in caplog.text
+
+
+def test_bare_stet_on_tty_launches_tui(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    called = {}
+
+    def fake_run_tui(**kwargs):
+        called.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("stet.cli._launch_tui", fake_run_tui)
+    assert main([]) == 0
+    assert called["config"].target_language == "English"
+    assert called["config"].edit_intensity == "balanced"
+
+
+def test_tui_flag_passes_cli_overrides_to_tui(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    called = {}
+
+    def fake_run_tui(**kwargs):
+        called.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("stet.cli._launch_tui", fake_run_tui)
+    assert main(["--tui", "--language", "Spanish", "--intensity", "deep", "--temperature", "0.5"]) == 0
+    assert called["config"].target_language == "Spanish"
+    assert called["config"].edit_intensity == "deep"
+    assert called["config"].editor_temperature == 0.5
+
+
+def test_no_tui_flag_bypasses_tui_on_tty(monkeypatch, tmp_path, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    called = False
+
+    def fake_run_tui(**kwargs):
+        nonlocal called
+        called = True
+        return 0
+
+    monkeypatch.setattr("stet.cli._launch_tui", fake_run_tui)
+    assert main(["--no-tui"]) == 1
+    assert not called
+    assert "Input is not an EPUB file or directory" in caplog.text

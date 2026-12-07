@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.2.0
+
+- Launch an interactive Textual terminal console when running `stet` with no arguments on a TTY (with `--tui` / `--no-tui` overrides and full backward compatibility for headless CLI invocations).
+- Add book & chapter-range picker (`/book`, `Ctrl+B`), provider/API key/model manager (`/model`, `Ctrl+K`) with **Apply to all** and automatic `/models` endpoint fetching, editing options modal (`/options`, `Ctrl+O`), live chapter progress & cancellation (`/run`, `/cancel`), and endpoint connectivity testing (`/test`).
+- Add single target language (`--language`), edit intensity (`--intensity light|balanced|deep`), and per-role sampling temperature (`--temperature`, `--reviewer-temperature`, `--fidelity-temperature`).
+- Replace `.env` / `python-dotenv` with persistent XDG JSON configuration at `$XDG_CONFIG_HOME/stet/config.json` (default `~/.config/stet/config.json`, `0700`/`0600` permissions on POSIX) with precedence CLI > process env > `config.json` > defaults.
+
 ## v0.1.0
 
 - Install Stet as a Python package with a `stet` command. Run the existing checkout launcher or `python -m stet` as alternatives.
