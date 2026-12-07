@@ -99,6 +99,7 @@ class BookCorrectionPipeline:
         resume: bool = False,
         bilingual: bool = False,
         target_language_metadata: str | None = None,
+        defer_save: bool = False,
         on_event: Callable[[PipelineEvent], None] | None = None,
         on_chapter_review: Callable[[ChapterReviewContext], list[str] | None] | None = None,
         cancel_event: threading.Event | None = None,
@@ -119,10 +120,12 @@ class BookCorrectionPipeline:
         self._resume = resume
         self._bilingual = bilingual
         self._target_language_metadata = target_language_metadata
+        self._defer_save = defer_save
         self._on_event = on_event
         self._on_chapter_review = on_chapter_review
         self._cancel_event = cancel_event
         self.last_report: RunReport | None = None
+        self.chapter_reviews: dict[int, ChapterReviewContext] = {}
 
     def _emit(self, event: PipelineEvent) -> None:
         if self._on_event is not None:
@@ -420,26 +423,34 @@ class BookCorrectionPipeline:
                 raise
 
         self._check_cancelled()
+        self.chapter_reviews = {}
+        for idx in indices:
+            chapter = book.chapters[idx]
+            if not chapter.paragraphs:
+                continue
+            res = attempt_outcomes.get(idx, _ChapterAttemptOutcome(outcome="kept_original", attempts=0))
+            aligned_edited = (
+                res.candidate if len(res.candidate) == len(chapter.paragraphs) else tuple(chapter.paragraphs)
+            )
+            ctx = ChapterReviewContext(
+                chapter_index=idx,
+                source_path=chapter.source_path,
+                originals=tuple(chapter.paragraphs),
+                edited=aligned_edited,
+                guard_note=res.guard_note,
+                review_verdict=res.review_verdict,
+                fidelity_check=res.fidelity_check,
+                auto_outcome=res.outcome,
+            )
+            self.chapter_reviews[idx] = ctx
+
         if self._on_chapter_review is not None:
             for idx in indices:
                 chapter = book.chapters[idx]
-                if not chapter.paragraphs:
+                if idx not in self.chapter_reviews:
                     continue
                 res = attempt_outcomes.get(idx, _ChapterAttemptOutcome(outcome="kept_original", attempts=0))
-                aligned_edited = (
-                    res.candidate if len(res.candidate) == len(chapter.paragraphs) else tuple(chapter.paragraphs)
-                )
-                ctx = ChapterReviewContext(
-                    chapter_index=idx,
-                    source_path=chapter.source_path,
-                    originals=tuple(chapter.paragraphs),
-                    edited=aligned_edited,
-                    guard_note=res.guard_note,
-                    review_verdict=res.review_verdict,
-                    fidelity_check=res.fidelity_check,
-                    auto_outcome=res.outcome,
-                )
-                decision = self._on_chapter_review(ctx)
+                decision = self._on_chapter_review(self.chapter_reviews[idx])
                 if decision is None:
                     self._emit(PipelineEvent(stage="cancelled", total=total, elapsed=time.perf_counter() - start))
                     raise PipelineCancelledError("Manual review cancelled")
@@ -466,24 +477,26 @@ class BookCorrectionPipeline:
 
         self._check_cancelled()
         elapsed = time.perf_counter() - start
-        self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
-        if self._bilingual or self._target_language_metadata:
-            self._repo.replace_chapters(
-                book,
-                indices,
-                self._output_dir,
-                fresh_copy=self._fresh_copy,
-                bilingual=self._bilingual,
-                target_language=self._target_language_metadata,
-            )
-        else:
-            self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
-        if store is not None:
-            store.clear()
+        if not self._defer_save:
+            self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
+            if self._bilingual or self._target_language_metadata:
+                self._repo.replace_chapters(
+                    book,
+                    indices,
+                    self._output_dir,
+                    fresh_copy=self._fresh_copy,
+                    bilingual=self._bilingual,
+                    target_language=self._target_language_metadata,
+                )
+            else:
+                self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
+            if store is not None:
+                store.clear()
         total_elapsed = time.perf_counter() - start
         self.last_report = RunReport(
             book_name=book_name,
             elapsed_seconds=total_elapsed,
             chapters=tuple(chapter_reports[i] for i in indices if i in chapter_reports),
         )
-        self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=total_elapsed))
+        if not self._defer_save:
+            self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=total_elapsed))

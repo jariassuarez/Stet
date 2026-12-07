@@ -590,6 +590,8 @@ def test_tui_preset_and_retry_commands(tmp_path, minimal_epub_path):
 
 
 def test_tui_manual_review_option_and_paragraph_modal_commit_and_cancel(tmp_path, minimal_epub_path):
+    from textual.widgets import DataTable
+
     from stet.epub import EpubParser
     from stet.tui.app import StetApp
     from stet.tui.modals import ParagraphReviewModal
@@ -609,25 +611,42 @@ def test_tui_manual_review_option_and_paragraph_modal_commit_and_cancel(tmp_path
             assert app.state.manual_review is True
             assert app.state.to_stored_dict()["manual_review"] is True
 
-            # Single-chapter manual review: keep paragraph 0 original, accept rest, then commit
-            cmd.value = "/review 0"
+            # Run in manual review mode: chapters process without auto-writing EPUB
+            cmd.value = "/run"
             await pilot.press("enter")
             await pilot.pause()
             await app.workers.wait_for_complete()
             await pilot.pause()
 
+            dest = out_dir / "minimal.epub"
+            assert not dest.exists()
+
+            # Focus chapters table and open row 0 (same RowSelected event as double-click)
+            table = app.query_one("#chapters", DataTable)
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
             assert isinstance(app.screen, ParagraphReviewModal)
-            # Revert paragraph 0 to original, then commit chapter
-            await pilot.press("k")
+
+            # Escape returns to the initial main screen without committing
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, ParagraphReviewModal)
+            assert not dest.exists()
+
+            # Open row 0 again, toggle paragraph 0 to keep original, then commit chapter
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ParagraphReviewModal)
+            await pilot.click("#toggle-0")
             await pilot.pause()
             await pilot.click("#commit-btn")
             await pilot.pause()
 
-            dest = out_dir / "minimal.epub"
             assert dest.is_file()
             edited_book = EpubParser().parse(str(dest))
             orig_book = EpubParser().parse(minimal_epub_path)
-            # Paragraph 0 was kept original; remaining paragraphs were accepted
             assert edited_book.chapters[0].paragraphs[0] == orig_book.chapters[0].paragraphs[0]
             if len(edited_book.chapters[0].paragraphs) > 1:
                 assert edited_book.chapters[0].paragraphs[1] != orig_book.chapters[0].paragraphs[1]

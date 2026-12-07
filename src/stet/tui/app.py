@@ -66,6 +66,7 @@ SLASH_COMMANDS = [
     "/report",
     "/diff",
     "/review",
+    "/commit",
     "/retry",
     "/test",
     "/run",
@@ -114,6 +115,8 @@ class StetApp(App[int]):
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
         self._last_report: RunReport | None = None
+        self._last_book: Any = None
+        self._chapter_reviews: dict[int, ChapterReviewContext] = {}
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -397,11 +400,13 @@ class StetApp(App[int]):
                     enable_guards=True,
                     glossary=self.state.glossary or None,
                     resume=True,
+                    defer_save=self.state.manual_review,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
-                    on_chapter_review=self._prompt_manual_review if self.state.manual_review else None,
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
+                self._last_book = book
+                self._chapter_reviews = dict(pipeline.chapter_reviews)
                 clients = [editor]
                 if reviewer is not editor:
                     clients.append(reviewer)
@@ -417,7 +422,18 @@ class StetApp(App[int]):
                 if (usage.total_tokens or usage.requests)
                 else ""
             )
-            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]{usage_suffix}")
+            if self.state.manual_review:
+                self.call_from_thread(
+                    self._on_run_finished,
+                    f"[bold cyan]Manual review ready[/]{usage_suffix} — double-click any chapter (or press Enter) "
+                    "to inspect side-by-side diffs & verdicts, or run [bold]/commit[/] to save all.",
+                )
+            else:
+                self.call_from_thread(
+                    self._on_run_finished,
+                    f"[bold green]Saved {destination}[/]{usage_suffix} "
+                    "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
+                )
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
         except OpenAIError as exc:
@@ -507,6 +523,7 @@ class StetApp(App[int]):
                     "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
                     "  [cyan]/review[/] [on|off|N]     Toggle manual side-by-side review or review chapter N\n"
+                    "  [cyan]/commit[/]                Commit all reviewed chapters to the output EPUB\n"
                     "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
@@ -611,6 +628,8 @@ class StetApp(App[int]):
                 self._start_diff_preview(args)
             elif cmd == "/review":
                 self._handle_review_command(args)
+            elif cmd == "/commit":
+                self._handle_commit_command()
             elif cmd == "/retry":
                 self._start_chapter_retry(args)
             elif cmd == "/save":
@@ -966,24 +985,40 @@ class StetApp(App[int]):
             )
         )
 
-    def _prompt_manual_review(self, ctx: ChapterReviewContext) -> list[str] | None:
-        done = threading.Event()
-        holder: list[list[str] | None] = [None]
-        self.call_from_thread(self._open_paragraph_review_modal, ctx, holder, done)
-        done.wait()
-        return holder[0]
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "chapters" or self._pipeline_running:
+            return
+        raw_key = event.row_key.value
+        if not isinstance(raw_key, str) or not raw_key.isdigit():
+            return
+        index = int(raw_key)
+        ctx = self._chapter_reviews.get(index)
+        if ctx is None or self._last_book is None:
+            self._write_log(
+                f"[dim]Chapter {index:02d} has no pending review yet. Run /run or /review {index} first.[/]"
+            )
+            return
+        self._open_single_chapter_review_modal(self._last_book, index, ctx)
 
-    def _open_paragraph_review_modal(
-        self,
-        ctx: ChapterReviewContext,
-        holder: list[list[str] | None],
-        done: threading.Event,
-    ) -> None:
-        def on_close(result: list[str] | None) -> None:
-            holder[0] = result
-            done.set()
-
-        self.push_screen(ParagraphReviewModal(ctx), on_close)
+    def _handle_commit_command(self) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot commit while a run is in progress.[/]")
+            return
+        if self._last_book is None or not self._chapter_reviews:
+            self._write_log("[dim]No reviewed chapters to commit. Run /run first.[/]")
+            return
+        indices = sorted(self._chapter_reviews)
+        repo = EpubRepository()
+        dest = repo.output_path(self._last_book, self.state.output_dir)
+        fresh = (not self.state.no_copy) and (not dest.is_file())
+        repo.replace_chapters(
+            self._last_book, indices, self.state.output_dir, fresh_copy=fresh or not self.state.no_copy
+        )
+        table = self.query_one("#chapters", DataTable)
+        for idx in indices:
+            if idx in self._row_keys:
+                table.update_cell(self._row_keys[idx], "status", "committed")
+        self._write_log(f"[bold green]Committed {len(indices)} chapter(s) to {dest}[/]")
 
     def _handle_review_command(self, args: list[str]) -> None:
         if not args:
@@ -1118,15 +1153,20 @@ class StetApp(App[int]):
             self.call_from_thread(self._write_log, f"[bold red]Manual review error: {exc}[/]")
 
     def _open_single_chapter_review_modal(self, book: Any, index: int, ctx: ChapterReviewContext) -> None:
+        self._last_book = book
+        self._chapter_reviews[index] = ctx
+
         def on_close(decision: list[str] | None) -> None:
             if decision is None:
-                self._write_log(f"[yellow]Cancelled manual review for chapter {index:02d}; EPUB unchanged.[/]")
                 return
             chapter = book.chapters[index]
             chapter.corrected = [] if decision == chapter.paragraphs else list(decision)
             repo = EpubRepository()
             dest = repo.output_path(book, self.state.output_dir)
             repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
+            table = self.query_one("#chapters", DataTable)
+            if index in self._row_keys:
+                table.update_cell(self._row_keys[index], "status", "committed")
             self._write_log(f"[bold green]Committed reviewed chapter {index:02d} to {dest}[/]")
 
         self.push_screen(ParagraphReviewModal(ctx), on_close)

@@ -50,7 +50,8 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and minimum model requests |
 | `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a Markdown/JSON file |
 | `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |
-| `/review [on\|off\|<chapter>]` | Toggle interactive side-by-side manual paragraph review before `/run` commits (also in `Ctrl+O`), or inspect and commit a single chapter with reviewer & fidelity verdicts |
+| `/review [on\|off\|<chapter>]` | Toggle manual review mode (defers EPUB save until you double-click chapters to inspect side-by-side diffs & verdicts or run `/commit`), or review a single chapter directly |
+| `/commit` | Commit all reviewed chapters to the output EPUB |
 | `/retry <chapter> [feedback]` | Re-edit a single chapter with optional custom feedback and update the output EPUB |
 | `/test` | Verify that each configured endpoint and API key works and check whether the configured model is listed |
 | `/save` | Persist current settings to `~/.config/stet/config.json` |

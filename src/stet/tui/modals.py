@@ -10,7 +10,7 @@ from typing import cast
 from rich.markup import escape as escape_markup
 from textual import work
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
@@ -598,53 +598,77 @@ def highlight_side_by_side_diff(original: str, edited: str) -> tuple[str, str]:
 
 
 class ParagraphReviewModal(ModalScreen[list[str] | None]):
-    """Interactive side-by-side paragraph diff reviewer with reviewer & fidelity verdicts."""
+    """Scrollable side-by-side paragraph diff viewer/reviewer with reviewer & fidelity verdicts."""
 
     BINDINGS = [
-        ("escape", "cancel", "Cancel"),
-        ("left", "prev_paragraph", "Prev"),
-        ("p", "prev_paragraph", "Prev"),
-        ("right", "next_paragraph", "Next"),
-        ("n", "next_paragraph", "Next"),
-        ("a", "accept_current", "Accept"),
-        ("k", "keep_current", "Keep orig"),
+        ("escape", "cancel", "Back"),
         ("A", "accept_all", "Accept all"),
         ("K", "keep_all", "Keep all"),
-        ("enter", "commit", "Commit"),
     ]
 
     def __init__(self, ctx: ChapterReviewContext) -> None:
         super().__init__()
         self._ctx = ctx
-        self._index = 0
         default_accept = ctx.auto_outcome == "accepted"
         self._accepted: list[bool] = [default_accept for _ in ctx.originals]
 
     def compose(self) -> ComposeResult:
+        total = len(self._ctx.originals)
+        name = Path(self._ctx.source_path).name or self._ctx.source_path
+        flagged_set = (
+            set(self._ctx.fidelity_check.flagged_paragraphs)
+            if self._ctx.fidelity_check is not None and self._ctx.fidelity_check.has_issues
+            else set()
+        )
         with Vertical(classes="modal-card review-card"):
-            yield Static("", id="review-title", classes="modal-title")
-            yield Static("", id="review-verdicts")
-            with Horizontal(id="review-split"):
-                with Vertical(id="review-left-pane", classes="review-pane"):
-                    yield Static("Original (Left)", classes="pane-title")
-                    yield RichLog(id="review-left", highlight=False, markup=True, wrap=True)
-                with Vertical(id="review-right-pane", classes="review-pane"):
-                    yield Static("Edited (Right)", classes="pane-title")
-                    yield RichLog(id="review-right", highlight=False, markup=True, wrap=True)
-            yield Static("", id="review-status")
-            with Horizontal(classes="modal-actions"):
-                yield Button("Prev (p)", id="prev-btn")
-                yield Button("Next (n)", id="next-btn")
-                yield Button("Accept (a)", variant="success", id="accept-btn")
-                yield Button("Keep orig (k)", variant="warning", id="keep-btn")
+            yield Static(
+                f"Chapter {self._ctx.chapter_index:02d} ({name}) — {total} paragraph(s)  [dim](Esc to return)[/]",
+                id="review-title",
+                classes="modal-title",
+            )
+            yield Static(self._verdicts_markup(), id="review-verdicts")
+            with Horizontal(id="review-columns-header"):
+                yield Static("Original (Left)", id="review-col-left", classes="review-col-title")
+                yield Static("Edited (Right)", id="review-col-right", classes="review-col-title")
+            with VerticalScroll(id="review-scroll"):
+                if total == 0:
+                    yield Static("[dim]Empty chapter[/]")
+                for idx, (orig, edited) in enumerate(zip(self._ctx.originals, self._ctx.edited, strict=True)):
+                    left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
+                    sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
+                    flag_badge = " · [bold red]FLAGGED BY FIDELITY[/]" if idx in flagged_set else ""
+                    with Vertical(classes="para-block"):
+                        with Horizontal(classes="para-header"):
+                            yield Static(
+                                f"[bold]#{idx}[/] · similarity {sim:.0%}{flag_badge}",
+                                classes="para-label",
+                            )
+                            yield Button(
+                                self._toggle_label(idx),
+                                variant="success" if self._accepted[idx] else "warning",
+                                id=f"toggle-{idx}",
+                                classes="para-toggle",
+                            )
+                        with Horizontal(classes="para-split"):
+                            yield Static(left_markup, classes="para-left")
+                            yield Static(right_markup, classes="para-right")
+            yield Static(self._status_markup(), id="review-status")
             with Horizontal(classes="modal-actions"):
                 yield Button("Accept all (A)", id="accept-all-btn")
                 yield Button("Keep all (K)", id="keep-all-btn")
-                yield Button("Cancel", id="cancel-btn")
+                yield Button("Back (Esc)", id="cancel-btn")
                 yield Button("Commit chapter", variant="primary", id="commit-btn")
 
     def on_mount(self) -> None:
-        self._render_current()
+        self.query_one("#review-scroll", VerticalScroll).focus()
+
+    def _toggle_label(self, idx: int) -> str:
+        return "Accepted ✓" if self._accepted[idx] else "Original ↺"
+
+    def _status_markup(self) -> str:
+        total = len(self._ctx.originals)
+        accepted_count = sum(1 for flag in self._accepted if flag)
+        return f"{accepted_count}/{total} paragraphs accepted · Scroll with wheel/arrows · Click any paragraph badge to toggle"
 
     def _verdicts_markup(self) -> str:
         lines: list[str] = []
@@ -675,79 +699,20 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
             lines.append("[bold]Guards:[/] [green]OK[/]")
         return "\n".join(lines)
 
-    def _render_current(self) -> None:
-        total = len(self._ctx.originals)
-        name = Path(self._ctx.source_path).name or self._ctx.source_path
-        self.query_one("#review-title", Static).update(
-            f"Manual Review — Chapter {self._ctx.chapter_index:02d} ({name}) — Paragraph {self._index + 1}/{total}"
-        )
-        self.query_one("#review-verdicts", Static).update(self._verdicts_markup())
-
-        left_log = self.query_one("#review-left", RichLog)
-        right_log = self.query_one("#review-right", RichLog)
-        left_log.clear()
-        right_log.clear()
-
-        if total == 0:
-            self.query_one("#review-status", Static).update("[dim]Empty chapter[/]")
-            return
-
-        orig = self._ctx.originals[self._index]
-        edited = self._ctx.edited[self._index]
-        left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
-        left_log.write(left_markup)
-        right_log.write(right_markup)
-
-        accepted_count = sum(1 for flag in self._accepted if flag)
-        decision_badge = (
-            "[bold green]ACCEPTED (edited)[/]" if self._accepted[self._index] else "[bold yellow]KEPT ORIGINAL[/]"
-        )
-        sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
-        flagged_badge = ""
-        if (
-            self._ctx.fidelity_check is not None
-            and self._ctx.fidelity_check.has_issues
-            and self._index in self._ctx.fidelity_check.flagged_paragraphs
-        ):
-            flagged_badge = " · [bold red]FLAGGED BY FIDELITY[/]"
-        self.query_one("#review-status", Static).update(
-            f"Paragraph {self._index}: {decision_badge} · similarity {sim:.0%}{flagged_badge} "
-            f"· {accepted_count}/{total} accepted"
-        )
-
-    def action_prev_paragraph(self) -> None:
-        if self._index > 0:
-            self._index -= 1
-            self._render_current()
-
-    def action_next_paragraph(self) -> None:
-        if self._index + 1 < len(self._ctx.originals):
-            self._index += 1
-            self._render_current()
-
-    def action_accept_current(self) -> None:
-        if not self._ctx.originals:
-            return
-        self._accepted[self._index] = True
-        if self._index + 1 < len(self._ctx.originals):
-            self._index += 1
-        self._render_current()
-
-    def action_keep_current(self) -> None:
-        if not self._ctx.originals:
-            return
-        self._accepted[self._index] = False
-        if self._index + 1 < len(self._ctx.originals):
-            self._index += 1
-        self._render_current()
+    def _sync_toggles(self) -> None:
+        for idx in range(len(self._accepted)):
+            btn = self.query_one(f"#toggle-{idx}", Button)
+            btn.label = self._toggle_label(idx)
+            btn.variant = "success" if self._accepted[idx] else "warning"
+        self.query_one("#review-status", Static).update(self._status_markup())
 
     def action_accept_all(self) -> None:
         self._accepted = [True for _ in self._ctx.originals]
-        self._render_current()
+        self._sync_toggles()
 
     def action_keep_all(self) -> None:
         self._accepted = [False for _ in self._ctx.originals]
-        self._render_current()
+        self._sync_toggles()
 
     def action_commit(self) -> None:
         chosen = [
@@ -760,16 +725,17 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        handlers = {
-            "prev-btn": self.action_prev_paragraph,
-            "next-btn": self.action_next_paragraph,
-            "accept-btn": self.action_accept_current,
-            "keep-btn": self.action_keep_current,
-            "accept-all-btn": self.action_accept_all,
-            "keep-all-btn": self.action_keep_all,
-            "commit-btn": self.action_commit,
-            "cancel-btn": self.action_cancel,
-        }
-        handler = handlers.get(event.button.id or "")
-        if handler is not None:
-            handler()
+        btn_id = event.button.id or ""
+        if btn_id.startswith("toggle-"):
+            idx = int(btn_id.split("-", 1)[1])
+            self._accepted[idx] = not self._accepted[idx]
+            self._sync_toggles()
+            return
+        if btn_id == "accept-all-btn":
+            self.action_accept_all()
+        elif btn_id == "keep-all-btn":
+            self.action_keep_all()
+        elif btn_id == "commit-btn":
+            self.action_commit()
+        elif btn_id == "cancel-btn":
+            self.action_cancel()
