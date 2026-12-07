@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.0
+
+- Add read-only previous-chunk overlap context (`DEFAULT_CHUNK_OVERLAP = 2`) for continuity across chunk boundaries, chunk-aligned style review and fidelity checks with global paragraph index offsetting, and targeted chunk-only re-editing when deterministic guards or fidelity flag specific paragraphs.
+- Add per-book and CLI style guides (`--style-guide PATH`, `STYLE_GUIDE`, `config.json`, and `/style [text|file <path>|clear]` in the console) injected into editor, review, and fidelity system prompts.
+- Add actual API token usage tracking (`TokenUsage` / `usage_snapshot()`), numeric `Retry-After` header support on transient rate-limit and gateway retries, dry-run workload/token estimation (`--dry-run` / `/estimate`), and atomic Markdown/JSON post-run audit reports (`--report PATH` / `/report [path]`).
+- Add named configuration profiles (`--profile NAME`, `STET_PROFILE`, and `/profile [list|use|save|rm]`), sequential batch directory processing (`--batch`), and bilingual/parallel EPUB output (`--bilingual`, inserting `<p class="stet-source">` beneath modified paragraphs).
+- Add built-in OpenAI-compatible provider presets (`--preset` / `/preset`: `lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`), interactive single-chapter retries with custom feedback (`/retry <chapter> [feedback]`), and optional OPF `<dc:language>` metadata updates (`--update-language`).
+- Add non-JSON-Schema fallback mode (`--no-structured-output`) with markdown-fence stripping for servers without strict JSON Schema support, and AI-assisted glossary extraction (`/glossary scan --ai`).
+
 ## v0.3.0
 
 - Add deterministic per-paragraph quality guardrails (`stet.guards`) checking length ratios, intensity-based similarity floors, number preservation, and glossary terms before reviewer/fidelity LLM calls.

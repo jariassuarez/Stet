@@ -12,7 +12,7 @@ cd Stet
 uv sync --locked
 ```
 
-To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.3.0-py3-none-any.whl`.
+To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.4.0-py3-none-any.whl`.
 
 ## Interactive console
 

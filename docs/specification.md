@@ -1,4 +1,4 @@
-# Stet v0.3.0 specification
+# Stet v0.4.0 specification
 
 ## Command and configuration
 
