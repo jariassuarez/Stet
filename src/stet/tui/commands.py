@@ -1,0 +1,486 @@
+"""Slash-command parser and handlers for the Stet interactive console."""
+
+import shlex
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from stet.config import (
+    PROVIDER_PRESETS,
+    delete_profile,
+    list_profiles,
+    load_config,
+    load_style_guide,
+    parse_temperature,
+    resolve_provider_preset,
+    save_profile,
+)
+from stet.epub import EpubParser
+from stet.glossary import extract_glossary_candidates
+from stet.prompts import validate_intensity, validate_language
+from stet.report import estimate_book_run, format_run_estimate, write_report
+from stet.tui.state import SessionState
+
+if TYPE_CHECKING:
+    from stet.tui.app import StetApp
+
+SLASH_COMMANDS = [
+    "/book",
+    "/model",
+    "/options",
+    "/language",
+    "/intensity",
+    "/temp",
+    "/workers",
+    "/range",
+    "/opinion",
+    "/fidelity",
+    "/glossary",
+    "/style",
+    "/profile",
+    "/preset",
+    "/estimate",
+    "/report",
+    "/diff",
+    "/review",
+    "/commit",
+    "/retry",
+    "/test",
+    "/run",
+    "/cancel",
+    "/save",
+    "/help",
+    "/quit",
+]
+
+HELP_TEXT = (
+    "[bold]Commands:[/]\n"
+    "  [cyan]/book[/] [path]           Open book picker or select an EPUB\n"
+    "  [cyan]/model[/] [name]          Open provider/API key modal or set editor model\n"
+    "  [cyan]/options[/]               Open editing & translation options modal\n"
+    "  [cyan]/language[/] <lang>       Set target language (e.g. English, Spanish)\n"
+    "  [cyan]/intensity[/] <level>     Set edit intensity: light, balanced, deep\n"
+    "  [cyan]/temp[/] <0-2|default>    Set editor temperature\n"
+    "  [cyan]/workers[/] <N>           Set max parallel chapters\n"
+    "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
+    "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
+    "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
+    "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
+    "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
+    "  [cyan]/profile[/] [list|use|save|rm] Manage named configuration profiles\n"
+    "  [cyan]/preset[/] [list|<name>]  Apply a built-in provider preset (ollama, openai, ...)\n"
+    "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
+    "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
+    "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
+    "  [cyan]/review[/] [on|off|N]     Toggle manual side-by-side review or review chapter N\n"
+    "  [cyan]/commit[/]                Commit all reviewed chapters to the output EPUB\n"
+    "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
+    "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
+    "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
+    "  [cyan]/run[/]                   Start processing the selected book\n"
+    "  [cyan]/cancel[/]                Cancel an active run\n"
+    "  [cyan]/quit[/]                  Exit Stet"
+)
+
+_TRUTHY_TOKENS = frozenset({"on", "true", "1", "yes"})
+_FALSY_TOKENS = frozenset({"off", "false", "0", "no"})
+
+
+def _validate_chapter_index(app: "StetApp", raw: str) -> int:
+    index = int(raw)
+    if not (0 <= index < app.state.chapter_count):
+        raise ValueError(f"Chapter index must be between 0 and {app.state.chapter_count - 1}")
+    return index
+
+
+def _cmd_quit(app: "StetApp", _args: list[str]) -> None:
+    app.action_quit_app()
+
+
+def _cmd_help(app: "StetApp", _args: list[str]) -> None:
+    app._write_log(HELP_TEXT)
+
+
+def _cmd_book(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app.action_open_book_modal()
+        return
+    app.state.select_book(Path(" ".join(args)))
+    app._refresh_ui()
+    app._write_log(f"[green]Selected[/] {app.state.book_path} ({app.state.chapter_count} chapters)")
+
+
+def _cmd_model(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app.action_open_model_modal()
+        return
+    app.state.editor_model = " ".join(args)
+    app._refresh_ui()
+    app._write_log(f"[green]Editor model set to[/] {app.state.editor_model}")
+
+
+def _cmd_options(app: "StetApp", _args: list[str]) -> None:
+    app.action_open_options_modal()
+
+
+def _cmd_language(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Target language: [bold]{app.state.target_language}[/]")
+        return
+    app.state.target_language = validate_language(" ".join(args))
+    app._refresh_ui()
+    app._write_log(f"[green]Target language set to[/] {app.state.target_language}")
+
+
+def _cmd_intensity(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Edit intensity: [bold]{app.state.edit_intensity}[/]")
+        return
+    app.state.edit_intensity = validate_intensity(args[0])
+    app._refresh_ui()
+    app._write_log(f"[green]Edit intensity set to[/] {app.state.edit_intensity}")
+
+
+def _cmd_temp(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        cur = "default" if app.state.editor_temperature is None else str(app.state.editor_temperature)
+        app._write_log(f"Editor temperature: [bold]{cur}[/]")
+        return
+    if args[0].lower() in ("default", "none", "unset"):
+        app.state.editor_temperature = None
+        app._refresh_ui()
+        app._write_log("[green]Editor temperature reset to provider default[/]")
+        return
+    val = parse_temperature(args[0], "Editor")
+    if val is None:
+        raise ValueError("Editor temperature must be a number between 0.0 and 2.0")
+    app.state.editor_temperature = val
+    app._refresh_ui()
+    app._write_log(f"[green]Editor temperature set to[/] {val:g}")
+
+
+def _cmd_workers(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Max workers: [bold]{app.state.max_workers}[/]")
+        return
+    workers = int(args[0])
+    if workers < 1:
+        raise ValueError("Max workers must be at least 1")
+    app.state.max_workers = workers
+    app._refresh_ui()
+    app._write_log(f"[green]Max workers set to[/] {workers}")
+
+
+def _cmd_range(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Range: {app.state.initial}..{app.state.final or 'end'}")
+        return
+    initial = int(args[0])
+    final = int(args[1]) if len(args) > 1 else 0
+    if initial < 0 or final < 0 or (final and final < initial):
+        raise ValueError("Invalid chapter range")
+    app.state.initial = initial
+    app.state.final = final
+    app._refresh_ui()
+    app._write_log(f"[green]Chapter range set to[/] {initial}..{final or 'end'}")
+
+
+def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Style review: {'on' if app.state.opinion else 'off'}")
+        return
+    app.state.opinion = args[0].lower() in _TRUTHY_TOKENS
+    app._refresh_ui()
+    app._write_log(f"[green]Style review:[/] {'on' if app.state.opinion else 'off'}")
+
+
+def _cmd_fidelity(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Fidelity check: {'on' if app.state.fidelity else 'off'}")
+        return
+    app.state.fidelity = args[0].lower() in _TRUTHY_TOKENS
+    app._refresh_ui()
+    app._write_log(f"[green]Fidelity check:[/] {'on' if app.state.fidelity else 'off'}")
+
+
+def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        if not app.state.glossary:
+            app._write_log("[dim]Glossary is empty. Use /glossary add Source=Target or /glossary scan.[/]")
+            return
+        lines = [f"  {src} -> {dst}" for src, dst in sorted(app.state.glossary.items())]
+        app._write_log("[bold]Glossary:[/]\n" + "\n".join(lines))
+        return
+
+    action = args[0].lower()
+    rest = args[1:]
+    if action == "add" and rest:
+        spec = " ".join(rest)
+        src, dst = spec.split("=", 1) if "=" in spec else (spec, spec)
+        src, dst = src.strip(), dst.strip()
+        if not src or not dst:
+            raise ValueError("Usage: /glossary add Source=Target")
+        app.state.glossary[src] = dst
+        app.state.save_book_glossary()
+        app._write_log(f"[green]Glossary added:[/] {src} -> {dst}")
+    elif action in ("rm", "remove", "del") and rest:
+        key = " ".join(rest).strip()
+        if key not in app.state.glossary:
+            app._write_log(f"[yellow]Term not in glossary:[/] {key}")
+            return
+        del app.state.glossary[key]
+        app.state.save_book_glossary()
+        app._write_log(f"[green]Removed from glossary:[/] {key}")
+    elif action == "clear":
+        app.state.glossary.clear()
+        app.state.save_book_glossary()
+        app._write_log("[green]Glossary cleared.[/]")
+    elif action == "scan":
+        if app.state.book_path is None:
+            app._write_log("[red]Select a book first (/book).[/]")
+            return
+        if "--ai" in rest:
+            app._write_log("[cyan]Scanning book excerpt with AI for glossary terms...[/]")
+            app._ai_glossary_scan_worker()
+            return
+        book = EpubParser().parse(str(app.state.book_path))
+        all_paragraphs = [p for ch in book.chapters for p in ch.paragraphs]
+        candidates = extract_glossary_candidates(all_paragraphs, min_count=2, limit=25)
+        if not candidates:
+            app._write_log("[dim]No recurring proper-noun candidates found.[/]")
+        else:
+            app._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
+    else:
+        app._write_log("Usage: /glossary [add Source=Target | rm Source | scan [--ai] | clear]")
+
+
+def _cmd_style(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        if not app.state.style_guide:
+            app._write_log("[dim]No style guide set. Use /style <rules>, /style file <path>, or /style clear.[/]")
+        else:
+            app._write_log(f"[bold]Style guide:[/]\n{app.state.style_guide}")
+        return
+    action = args[0].lower()
+    if action == "clear":
+        app.state.style_guide = ""
+        app._write_log("[green]Style guide cleared.[/]")
+    elif action == "file" and len(args) >= 2:
+        path = Path(" ".join(args[1:]))
+        app.state.style_guide = load_style_guide(path)
+        app._write_log(f"[green]Loaded style guide from[/] {path}")
+    else:
+        app.state.style_guide = " ".join(args).strip()
+        app._write_log("[green]Style guide updated.[/]")
+
+
+def _cmd_profile(app: "StetApp", args: list[str]) -> None:
+    if not args or args[0].lower() == "list":
+        names = list_profiles()
+        if not names:
+            app._write_log("[dim]No saved profiles. Use /profile save <name> to create one.[/]")
+        else:
+            app._write_log("[bold]Profiles:[/] " + ", ".join(names))
+        return
+    action = args[0].lower()
+    name = " ".join(args[1:]).strip()
+    if action == "save" and name:
+        save_profile(name, app.state.to_stored_dict())
+        app._write_log(f"[green]Saved profile[/] {name}")
+    elif action == "use" and name:
+        cfg = load_config(profile=name)
+        app.state = SessionState.from_config(
+            cfg,
+            input_path=app.state.book_path,
+            output_dir=Path(app.state.output_dir),
+            initial=app.state.initial,
+            final=app.state.final,
+            no_copy=app.state.no_copy,
+        )
+        app._refresh_ui()
+        app._write_log(f"[green]Loaded profile[/] {name}")
+    elif action in ("rm", "delete", "del") and name:
+        if delete_profile(name):
+            app._write_log(f"[green]Deleted profile[/] {name}")
+        else:
+            app._write_log(f"[yellow]Profile not found:[/] {name}")
+    else:
+        app._write_log("Usage: /profile [list | use <name> | save <name> | rm <name>]")
+
+
+def _cmd_preset(app: "StetApp", args: list[str]) -> None:
+    if not args or args[0].lower() == "list":
+        lines = [f"  [cyan]{p.name}[/] — {p.base_url} ({p.description})" for p in PROVIDER_PRESETS.values()]
+        app._write_log("[bold]Provider presets:[/]\n" + "\n".join(lines))
+        return
+    preset = resolve_provider_preset(args[0])
+    app.state.editor_base_url = preset.base_url
+    if preset.default_api_key:
+        app.state.editor_api_key = preset.default_api_key
+    if preset.default_model:
+        app.state.editor_model = preset.default_model
+    app._refresh_ui()
+    note = " Set your API key with ^K (/model)." if not preset.default_api_key else ""
+    app._write_log(f"[green]Applied preset {preset.name}[/] ({preset.base_url}, model {preset.default_model}).{note}")
+
+
+def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
+    if app.state.book_path is None:
+        app._write_log("[red]No book selected. Use /book or ^B first.[/]")
+        return
+    book = EpubParser().parse(str(app.state.book_path))
+    estimate = estimate_book_run(
+        book,
+        app.state.initial,
+        app.state.final,
+        max_chunk_tokens=app.state.max_chunk_tokens or None,
+        opinion=app.state.opinion,
+        fidelity=app.state.fidelity,
+    )
+    app._write_log(f"[cyan]{format_run_estimate(estimate)}[/]")
+
+
+def _cmd_report(app: "StetApp", args: list[str]) -> None:
+    if app._last_report is None:
+        app._write_log("[dim]No completed run yet. Run /run first.[/]")
+        return
+    if args:
+        target = Path(" ".join(args))
+        saved = write_report(app._last_report, target)
+        app._write_log(f"[green]Saved run report to[/] {saved}")
+        return
+    rep = app._last_report
+    app._write_log(
+        f"[bold]Last run ({rep.book_name}):[/] "
+        f"{rep.accepted_count} accepted, {rep.kept_original_count} kept original, "
+        f"{rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
+        f"({rep.usage.total_tokens:,} tokens / {rep.usage.requests:,} requests)."
+    )
+
+
+def _cmd_diff(app: "StetApp", args: list[str]) -> None:
+    if app._pipeline_running:
+        app._write_log("[yellow]Cannot preview diff while a run is in progress.[/]")
+        return
+    if app.state.book_path is None:
+        app._write_log("[red]No book selected. Use /book or ^B first.[/]")
+        return
+    index = _validate_chapter_index(app, args[0]) if args else app.state.initial
+    app._write_log(f"[cyan]Generating diff preview for chapter {index:02d}...[/]")
+    app._diff_preview_worker(index)
+
+
+def _cmd_retry(app: "StetApp", args: list[str]) -> None:
+    if app._pipeline_running:
+        app._write_log("[yellow]Cannot retry a chapter while a run is in progress.[/]")
+        return
+    if app.state.book_path is None:
+        app._write_log("[red]No book selected. Use /book or ^B first.[/]")
+        return
+    if not args:
+        app._write_log("Usage: /retry <chapter_index> [custom feedback]")
+        return
+    index = _validate_chapter_index(app, args[0])
+    feedback = " ".join(args[1:]).strip()
+    app._write_log(f"[cyan]Retrying chapter {index:02d}...[/]")
+    app._retry_chapter_worker(index, feedback)
+
+
+def _cmd_review(app: "StetApp", args: list[str]) -> None:
+    if not args:
+        app._write_log(f"Manual review before commit: [bold]{'on' if app.state.manual_review else 'off'}[/]")
+        return
+    token = args[0].lower()
+    if token in ("on", "true", "yes"):
+        app.state.manual_review = True
+        app._refresh_ui()
+        app._write_log("[green]Manual review mode enabled.[/] /run will show side-by-side diffs before commit.")
+        return
+    if token in _FALSY_TOKENS - {"0"}:
+        app.state.manual_review = False
+        app._refresh_ui()
+        app._write_log("[green]Manual review mode disabled.[/]")
+        return
+    if app._pipeline_running:
+        app._write_log("[yellow]Cannot start single-chapter review while a run is in progress.[/]")
+        return
+    if app.state.book_path is None:
+        app._write_log("[red]No book selected. Use /book or ^B first.[/]")
+        return
+    index = _validate_chapter_index(app, args[0])
+    app._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
+    app._single_chapter_review_worker(index)
+
+
+def _cmd_commit(app: "StetApp", _args: list[str]) -> None:
+    app._handle_commit_command()
+
+
+def _cmd_save(app: "StetApp", _args: list[str]) -> None:
+    saved = app.state.save()
+    app._write_log(f"[green]Saved configuration to[/] {saved}")
+
+
+def _cmd_test(app: "StetApp", _args: list[str]) -> None:
+    app._test_endpoints()
+
+
+def _cmd_run(app: "StetApp", _args: list[str]) -> None:
+    app.action_start_run()
+
+
+def _cmd_cancel(app: "StetApp", _args: list[str]) -> None:
+    app.action_cancel_run()
+
+
+_CommandHandler = Callable[["StetApp", list[str]], None]
+
+_COMMAND_HANDLERS: dict[str, _CommandHandler] = {
+    "/quit": _cmd_quit,
+    "/exit": _cmd_quit,
+    "/help": _cmd_help,
+    "/book": _cmd_book,
+    "/model": _cmd_model,
+    "/options": _cmd_options,
+    "/language": _cmd_language,
+    "/intensity": _cmd_intensity,
+    "/temp": _cmd_temp,
+    "/workers": _cmd_workers,
+    "/range": _cmd_range,
+    "/opinion": _cmd_opinion,
+    "/fidelity": _cmd_fidelity,
+    "/glossary": _cmd_glossary,
+    "/style": _cmd_style,
+    "/profile": _cmd_profile,
+    "/preset": _cmd_preset,
+    "/estimate": _cmd_estimate,
+    "/report": _cmd_report,
+    "/diff": _cmd_diff,
+    "/review": _cmd_review,
+    "/commit": _cmd_commit,
+    "/retry": _cmd_retry,
+    "/save": _cmd_save,
+    "/test": _cmd_test,
+    "/run": _cmd_run,
+    "/cancel": _cmd_cancel,
+}
+
+
+def execute_command(app: "StetApp", raw: str) -> None:
+    """Parse and execute a slash command against the given StetApp."""
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        app._write_log(f"[red]Invalid command syntax: {exc}[/]")
+        return
+    if not parts:
+        return
+    cmd = parts[0].lower()
+    handler = _COMMAND_HANDLERS.get(cmd)
+    if handler is None:
+        app._write_log(f"[yellow]Unknown command:[/] {cmd}. Type [bold]/help[/] for available commands.")
+        return
+    try:
+        handler(app, parts[1:])
+    except Exception as exc:
+        app._write_log(f"[red]{exc}[/]")

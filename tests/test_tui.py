@@ -688,3 +688,43 @@ def test_highlight_side_by_side_diff_marks_changes_and_escapes_brackets():
     wm_left, wm_right = highlight_side_by_side_diff("FreeNovel.com", "")
     assert "FreeNovel.com" in wm_left
     assert "removed watermark" in wm_right
+
+
+def test_tui_single_chapter_review_command_and_invalid_temp(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config(max_workers=1)
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(120, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+
+            # Reject non-finite temperature via canonical parse_temperature
+            cmd.value = "/temp nan"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.editor_temperature is None
+
+            # Single-chapter /review 0 delegates through BookCorrectionPipeline and opens ParagraphReviewModal
+            cmd.value = "/review 0"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert isinstance(app.screen, ParagraphReviewModal)
+            verdict_text = app.screen._verdicts_markup()
+            assert "TEXT_B (edited)" in verdict_text
+            assert "Fidelity:" in verdict_text and "OK" in verdict_text
+
+            await pilot.click("#commit-btn")
+            await pilot.pause()
+            assert (out_dir / "minimal.epub").is_file()
+            assert 0 in app._committed_chapters
+
+    asyncio.run(scenario())
