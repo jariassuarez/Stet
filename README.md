@@ -66,6 +66,7 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--batch` | Process all `.epub` files in the input directory sequentially |
 | `--bilingual` | Include the original source paragraph (`<p class="stet-source">`) beneath each edited paragraph |
 | `--update-language` | Update OPF `<dc:language>` metadata in the output EPUB to match `--language` |
+| `--no-structured-output` | Fall back to plain JSON-prompted Chat Completions for servers without JSON Schema structured outputs |
 | `--dry-run` | Estimate chapters, chunks, tokens, and minimum requests without calling any model or writing output |
 | `--report PATH` | Write a post-run audit report (`.json` for JSON, otherwise Markdown) with chapter outcomes, retry feedback, and API token usage |
 | `--resume`, `--no-resume` | Automatically checkpoint completed chapters and resume interrupted runs (enabled by default) |

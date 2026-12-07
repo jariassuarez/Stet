@@ -145,6 +145,17 @@ def build_review_prompt(language: str = "English", *, style_guide: str | None = 
     )
 
 
+def build_glossary_prompt(language: str = "English") -> str:
+    """Build the system prompt for extracting canonical glossary terms from a book sample."""
+    target = validate_language(language)
+    return (
+        "You extract recurring character names, places, factions, titles, and unique fictional terms from prose "
+        f"so they remain consistent when edited or translated into {target}. "
+        "Return up to 25 high-value entries with exact source text and canonical target spelling/translation. "
+        "Skip ordinary words and common nouns."
+    )
+
+
 SYSTEM_PROMPT = build_editor_prompt()
 FIDELITY_SYSTEM_PROMPT = build_fidelity_prompt()
 REVIEW_SYSTEM_PROMPT = build_review_prompt()

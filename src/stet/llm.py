@@ -1,8 +1,10 @@
 """LLM client protocol and OpenAI implementation."""
 
 import functools
+import json
 import logging
 import math
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -11,14 +13,15 @@ from types import TracebackType
 from typing import Protocol, Self
 
 from openai import APIConnectionError, APIError, OpenAI, RateLimitError
-from openai.types.chat import ParsedChatCompletion
+from openai.types.chat import ChatCompletion, ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
-from stet.models import CorrectedChapter, FidelityCheck, ReviewVerdict
+from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict
 from stet.prompts import (
     EditIntensity,
     build_editor_prompt,
     build_fidelity_prompt,
+    build_glossary_prompt,
     build_review_prompt,
 )
 
@@ -118,18 +121,29 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
     return decorator
 
 
-def _parse_reply[T: BaseModel](response: ParsedChatCompletion[T], schema: type[T], operation: str) -> T | None:
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_json_fences(raw: str) -> str:
+    match = _JSON_FENCE_RE.match(raw)
+    return match.group(1).strip() if match is not None else raw.strip()
+
+
+def _parse_reply[T: BaseModel](
+    response: ParsedChatCompletion[T] | ChatCompletion, schema: type[T], operation: str
+) -> T | None:
     if not response.choices:
         raise RuntimeError(f"No choices in {operation} response")
     message = response.choices[0].message
-    if message.refusal:
+    if getattr(message, "refusal", None):
         raise RuntimeError(f"Model refused the {operation} request")
-    if message.parsed is not None:
-        return message.parsed
+    parsed = getattr(message, "parsed", None)
+    if isinstance(parsed, schema):
+        return parsed
     if message.content is None:
         return None
     try:
-        return schema.model_validate_json(message.content)
+        return schema.model_validate_json(_strip_json_fences(message.content))
     except ValidationError as exc:
         raise RuntimeError(f"Failed to parse {operation} response") from exc
 
@@ -148,6 +162,7 @@ class OpenAILLMClient:
         intensity: EditIntensity = "balanced",
         glossary: dict[str, str] | None = None,
         style_guide: str | None = None,
+        structured_output: bool = True,
     ) -> None:
         """Initialize the OpenAI client."""
         if temperature is not None and (not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0)):
@@ -155,11 +170,13 @@ class OpenAILLMClient:
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._model = model
         self._temperature = temperature
+        self._structured_output = structured_output
         self._editor_prompt = build_editor_prompt(
             language=language, intensity=intensity, glossary=glossary, style_guide=style_guide
         )
         self._review_prompt = build_review_prompt(language=language, style_guide=style_guide)
         self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary, style_guide=style_guide)
+        self._glossary_prompt = build_glossary_prompt(language=language)
         self._usage_lock = threading.Lock()
         self._prompt_tokens = 0
         self._completion_tokens = 0
@@ -204,19 +221,38 @@ class OpenAILLMClient:
     def _request[T: BaseModel](self, system: str, prompt: str, schema: type[T], operation: str) -> T | None:
         logger.debug("Sending %s request (%d characters)", operation, len(prompt))
         try:
-            if self._temperature is None:
-                response = self._client.chat.completions.parse(
-                    model=self._model,
-                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                    response_format=schema,
-                )
+            response: ParsedChatCompletion[T] | ChatCompletion
+            if self._structured_output:
+                if self._temperature is None:
+                    response = self._client.chat.completions.parse(
+                        model=self._model,
+                        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                        response_format=schema,
+                    )
+                else:
+                    response = self._client.chat.completions.parse(
+                        model=self._model,
+                        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                        response_format=schema,
+                        temperature=self._temperature,
+                    )
             else:
-                response = self._client.chat.completions.parse(
-                    model=self._model,
-                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                    response_format=schema,
-                    temperature=self._temperature,
+                schema_hint = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+                json_system = (
+                    f"{system}\n\nRespond ONLY with a valid JSON object matching this JSON Schema "
+                    f"(no prose, no markdown fences):\n{schema_hint}"
                 )
+                if self._temperature is None:
+                    response = self._client.chat.completions.create(
+                        model=self._model,
+                        messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
+                    )
+                else:
+                    response = self._client.chat.completions.create(
+                        model=self._model,
+                        messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
+                        temperature=self._temperature,
+                    )
         except ValidationError as exc:
             raise RuntimeError(f"Failed to parse {operation} response") from exc
         self._record_usage(response)
@@ -261,6 +297,18 @@ class OpenAILLMClient:
         )
         parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "re-correction")
         return parsed.paragraphs if parsed is not None else []
+
+    def extract_glossary(self, text: str) -> dict[str, str]:
+        """Use the model to propose canonical glossary entries from a book excerpt."""
+        prompt = f"Extract recurring character names, places, and key terms from this excerpt:\n\n{text}"
+        parsed = self._request(self._glossary_prompt, prompt, GlossaryExtraction, "glossary extraction")
+        if parsed is None:
+            return {}
+        return {
+            entry.source.strip(): entry.target.strip()
+            for entry in parsed.entries
+            if entry.source.strip() and entry.target.strip()
+        }
 
 
 def list_models(base_url: str, api_key: str, *, timeout: float = 10.0) -> list[str]:

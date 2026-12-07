@@ -131,6 +131,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Update OPF <dc:language> metadata in the output EPUB to match --language",
     )
     parser.add_argument(
+        "--structured-output",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use OpenAI JSON Schema structured outputs (pass --no-structured-output for plain JSON fallback)",
+    )
+    parser.add_argument(
         "--tui",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -216,6 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
+        use_structured = config.structured_output if args.structured_output is None else args.structured_output
         glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         source = args.input if args.input is not None else Path(config.input_path)
@@ -268,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         intensity=config.edit_intensity,
                         glossary=glossary_entries,
                         style_guide=style_guide,
+                        structured_output=use_structured,
                     )
                 )
                 reviewer = editor
@@ -283,6 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             intensity=config.edit_intensity,
                             glossary=glossary_entries,
                             style_guide=style_guide,
+                            structured_output=use_structured,
                         )
                     )
                 if use_fidelity:
@@ -296,6 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             intensity=config.edit_intensity,
                             glossary=glossary_entries,
                             style_guide=style_guide,
+                            structured_output=use_structured,
                         )
                     )
                 pipeline = BookCorrectionPipeline(

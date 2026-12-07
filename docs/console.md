@@ -43,7 +43,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
 | `/opinion <on\|off>` | Enable or disable the style-review pass |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
-| `/glossary [add\|rm\|scan\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`) or scan the book for recurring proper nouns |
+| `/glossary [add\|rm\|scan [--ai]\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`), scan for recurring proper nouns, or run an AI glossary scan (`scan --ai`) |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
 | `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`) |

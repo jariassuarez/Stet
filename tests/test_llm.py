@@ -374,3 +374,47 @@ def test_retry_api_call_honors_retry_after_header(mocker):
 
     assert flaky() == "ok"
     sleep_mock.assert_called_once_with(7.0)
+
+
+def test_openai_client_unstructured_fallback_strips_code_fences(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [MagicMock(message=MagicMock(refusal=None, content='```json\n{"paragraphs": ["clean"]}\n```'))]
+    resp.usage = MagicMock(prompt_tokens=20, completion_tokens=10, total_tokens=30)
+    mock_openai.return_value.chat.completions.create.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", structured_output=False)
+    result = client.correct("raw")
+
+    assert result == ["clean"]
+    mock_openai.return_value.chat.completions.create.assert_called_once()
+    mock_openai.return_value.chat.completions.parse.assert_not_called()
+    assert client.usage_snapshot().total_tokens == 30
+
+
+def test_openai_client_extract_glossary(mocker):
+    from stet.models import GlossaryEntry, GlossaryExtraction
+
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                refusal=None,
+                parsed=GlossaryExtraction(
+                    entries=[
+                        GlossaryEntry(source="黒鉄", target="Kurogane"),
+                        GlossaryEntry(source="  ", target="Blank"),
+                        GlossaryEntry(source="Muramasa", target="Muramasa"),
+                    ]
+                ),
+                content=None,
+            )
+        )
+    ]
+    resp.usage = None
+    mock_openai.return_value.chat.completions.parse.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", language="English")
+    extracted = client.extract_glossary("黒鉄 drew Muramasa.")
+    assert extracted == {"黒鉄": "Kurogane", "Muramasa": "Muramasa"}

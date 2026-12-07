@@ -653,6 +653,10 @@ class StetApp(App[int]):
             if self.state.book_path is None:
                 self._write_log("[red]Select a book first (/book).[/]")
                 return
+            if "--ai" in rest:
+                self._write_log("[cyan]Scanning book excerpt with AI for glossary terms...[/]")
+                self._ai_glossary_scan_worker()
+                return
             book = EpubParser().parse(str(self.state.book_path))
             all_paragraphs = [p for ch in book.chapters for p in ch.paragraphs]
             candidates = extract_glossary_candidates(all_paragraphs, min_count=2, limit=25)
@@ -661,7 +665,54 @@ class StetApp(App[int]):
             else:
                 self._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
         else:
-            self._write_log("Usage: /glossary [add Source=Target | rm Source | scan | clear]")
+            self._write_log("Usage: /glossary [add Source=Target | rm Source | scan [--ai] | clear]")
+
+    @work(thread=True)
+    def _ai_glossary_scan_worker(self) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            sample_parts: list[str] = []
+            char_budget = 12_000
+            used = 0
+            for ch in book.chapters:
+                for para in ch.paragraphs:
+                    if used + len(para) > char_budget and sample_parts:
+                        break
+                    sample_parts.append(para)
+                    used += len(para)
+                if used >= char_budget:
+                    break
+            if not sample_parts:
+                self.call_from_thread(self._write_log, "[dim]No text found to scan.[/]")
+                return
+            with self._client_factory(
+                self.state.editor_base_url,
+                self.state.editor_api_key,
+                self.state.editor_model,
+                temperature=self.state.editor_temperature,
+                language=self.state.target_language,
+                intensity=self.state.edit_intensity,
+            ) as client:
+                proposed = client.extract_glossary("\n\n".join(sample_parts))
+            added: list[str] = []
+            for src, dst in proposed.items():
+                if src not in self.state.glossary:
+                    self.state.glossary[src] = dst
+                    added.append(f"{src} -> {dst}")
+            if added:
+                self.state.save_book_glossary()
+                self.call_from_thread(self._write_log, "[green]AI glossary added:[/] " + ", ".join(added))
+            else:
+                self.call_from_thread(self._write_log, "[dim]AI scan found no new glossary terms.[/]")
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]AI glossary scan failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]AI glossary scan error: {exc}[/]")
 
     def _handle_style_command(self, args: list[str]) -> None:
         if not args:
