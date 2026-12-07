@@ -674,23 +674,25 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         lines: list[str] = []
         verdict = self._ctx.review_verdict
         if verdict is None:
-            lines.append("[dim]Reviewer:[/] not run")
+            lines.append("[dim]Reviewer:[/] not run (disabled)")
         else:
             winner = "[green]TEXT_B (edited)[/]" if verdict.better == "TEXT_B" else "[yellow]TEXT_A (original)[/]"
-            detail = escape_markup(verdict.comparison or verdict.reasoning or "")
-            rec = f" · [cyan]{escape_markup(verdict.recommendation)}[/]" if verdict.recommendation else ""
+            parts = [p for p in (verdict.comparison, verdict.reasoning) if p]
+            detail = escape_markup(" ".join(parts))
+            rec = f" · [cyan]Rec: {escape_markup(verdict.recommendation)}[/]" if verdict.recommendation else ""
             lines.append(f"[bold]Reviewer:[/] {winner} — {detail}{rec}")
 
         fidelity = self._ctx.fidelity_check
         if fidelity is None:
-            lines.append("[dim]Fidelity:[/] not run")
+            lines.append("[dim]Fidelity:[/] not run (disabled)")
         elif not fidelity.has_issues:
-            lines.append("[bold]Fidelity:[/] [green]OK[/]")
+            lines.append("[bold]Fidelity:[/] [green]OK — no omissions, additions, or factual drift[/]")
         else:
             flagged = ", ".join(str(i) for i in fidelity.flagged_paragraphs) if fidelity.flagged_paragraphs else "none"
-            issue = escape_markup(fidelity.issues or fidelity.recommendation or "Issue detected")
+            issue = escape_markup(fidelity.issues or "Issue detected")
+            rec = f" · [cyan]Rec: {escape_markup(fidelity.recommendation)}[/]" if fidelity.recommendation else ""
             lines.append(
-                f"[bold]Fidelity:[/] [yellow]ISSUE ({escape_markup(fidelity.issue_type)}, flagged: {flagged})[/] — {issue}"
+                f"[bold]Fidelity:[/] [yellow]ISSUE ({escape_markup(fidelity.issue_type)}, flagged: {flagged})[/] — {issue}{rec}"
             )
 
         if self._ctx.guard_note:
