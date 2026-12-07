@@ -29,7 +29,7 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 - `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
 - `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
-- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
+- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
 
 See the [interactive console guide](docs/console.md) for the full command reference, provider setup walkthrough, and `config.json` schema.
 

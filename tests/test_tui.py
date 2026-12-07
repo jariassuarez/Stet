@@ -587,3 +587,63 @@ def test_tui_preset_and_retry_commands(tmp_path, minimal_epub_path):
             assert (out_dir / "minimal.epub").is_file()
 
     asyncio.run(scenario())
+
+
+def test_tui_manual_review_option_and_paragraph_modal_commit_and_cancel(tmp_path, minimal_epub_path):
+    from stet.epub import EpubParser
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(120, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/review on"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.manual_review is True
+            assert app.state.to_stored_dict()["manual_review"] is True
+
+            # Single-chapter manual review: keep paragraph 0 original, accept rest, then commit
+            cmd.value = "/review 0"
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            assert isinstance(app.screen, ParagraphReviewModal)
+            # Revert paragraph 0 to original, then commit chapter
+            await pilot.press("k")
+            await pilot.pause()
+            await pilot.click("#commit-btn")
+            await pilot.pause()
+
+            dest = out_dir / "minimal.epub"
+            assert dest.is_file()
+            edited_book = EpubParser().parse(str(dest))
+            orig_book = EpubParser().parse(minimal_epub_path)
+            # Paragraph 0 was kept original; remaining paragraphs were accepted
+            assert edited_book.chapters[0].paragraphs[0] == orig_book.chapters[0].paragraphs[0]
+            if len(edited_book.chapters[0].paragraphs) > 1:
+                assert edited_book.chapters[0].paragraphs[1] != orig_book.chapters[0].paragraphs[1]
+
+    asyncio.run(scenario())
+
+
+def test_highlight_side_by_side_diff_marks_changes_and_escapes_brackets():
+    from stet.tui.modals import highlight_side_by_side_diff
+
+    left, right = highlight_side_by_side_diff("He saw [old] wolf.", "He saw [new] fox.")
+    assert "\\[old]" in left
+    assert "\\[new]" in right
+    assert "red" in left
+    assert "green" in right
+
+    wm_left, wm_right = highlight_side_by_side_diff("FreeNovel.com", "")
+    assert "FreeNovel.com" in wm_left
+    assert "removed watermark" in wm_right

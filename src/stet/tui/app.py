@@ -32,12 +32,19 @@ from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, TokenUsage, list_models
-from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
+from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
 from stet.report import RunReport, estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.tui.modals import BookSelectModal, DiffPreviewModal, ModelConfigModal, ModelFetcher, OptionsModal
+from stet.tui.modals import (
+    BookSelectModal,
+    DiffPreviewModal,
+    ModelConfigModal,
+    ModelFetcher,
+    OptionsModal,
+    ParagraphReviewModal,
+)
 from stet.tui.state import SessionState, mask_secret
 
 SLASH_COMMANDS = [
@@ -58,6 +65,7 @@ SLASH_COMMANDS = [
     "/estimate",
     "/report",
     "/diff",
+    "/review",
     "/retry",
     "/test",
     "/run",
@@ -172,10 +180,11 @@ class StetApp(App[int]):
         rev_desc = f"on ({rev_model})" if self.state.opinion else "off"
         fid_desc = f"on ({fid_model})" if self.state.fidelity else "off"
         mode_desc = "update (--no-copy)" if self.state.no_copy else "fresh copy"
+        manual_suffix = " · [cyan]Manual review: on[/]" if self.state.manual_review else ""
         pipeline_line = (
             f"[bold]Pipeline:[/] Editor [{self.state.editor_base_url}] · "
             f"Review [{rev_desc}] · Fidelity [{fid_desc}] · "
-            f"Workers: {self.state.max_workers} · Output: {mode_desc}"
+            f"Workers: {self.state.max_workers} · Output: {mode_desc}{manual_suffix}"
         )
         _ = (rev_url, fid_url)
         self.query_one("#summary", Static).update(f"{book_line}\n{pipeline_line}")
@@ -389,6 +398,7 @@ class StetApp(App[int]):
                     glossary=self.state.glossary or None,
                     resume=True,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
+                    on_chapter_review=self._prompt_manual_review if self.state.manual_review else None,
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
@@ -496,6 +506,7 @@ class StetApp(App[int]):
                     "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
                     "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
+                    "  [cyan]/review[/] [on|off|N]     Toggle manual side-by-side review or review chapter N\n"
                     "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
@@ -598,6 +609,8 @@ class StetApp(App[int]):
                 self._handle_report_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
+            elif cmd == "/review":
+                self._handle_review_command(args)
             elif cmd == "/retry":
                 self._start_chapter_retry(args)
             elif cmd == "/save":
@@ -952,3 +965,168 @@ class StetApp(App[int]):
                 guard_note=guard_note,
             )
         )
+
+    def _prompt_manual_review(self, ctx: ChapterReviewContext) -> list[str] | None:
+        done = threading.Event()
+        holder: list[list[str] | None] = [None]
+        self.call_from_thread(self._open_paragraph_review_modal, ctx, holder, done)
+        done.wait()
+        return holder[0]
+
+    def _open_paragraph_review_modal(
+        self,
+        ctx: ChapterReviewContext,
+        holder: list[list[str] | None],
+        done: threading.Event,
+    ) -> None:
+        def on_close(result: list[str] | None) -> None:
+            holder[0] = result
+            done.set()
+
+        self.push_screen(ParagraphReviewModal(ctx), on_close)
+
+    def _handle_review_command(self, args: list[str]) -> None:
+        if not args:
+            self._write_log(f"Manual review before commit: [bold]{'on' if self.state.manual_review else 'off'}[/]")
+            return
+        token = args[0].lower()
+        if token in ("on", "true", "yes"):
+            self.state.manual_review = True
+            self._refresh_ui()
+            self._write_log("[green]Manual review mode enabled.[/] /run will show side-by-side diffs before commit.")
+            return
+        if token in ("off", "false", "no"):
+            self.state.manual_review = False
+            self._refresh_ui()
+            self._write_log("[green]Manual review mode disabled.[/]")
+            return
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot start single-chapter review while a run is in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        index = int(args[0])
+        if not (0 <= index < self.state.chapter_count):
+            raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
+        self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
+        self._single_chapter_review_worker(index)
+
+    @work(thread=True)
+    def _single_chapter_review_worker(self, index: int) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            chapter = book.chapters[index]
+            rev_url, rev_key, rev_model, rev_temp = self.state.effective_reviewer()
+            fid_url, fid_key, fid_model, fid_temp = self.state.effective_fidelity()
+            style_guide = self.state.style_guide or None
+            chunk_limit = self.state.max_chunk_tokens or None
+            with ExitStack() as stack:
+                editor = stack.enter_context(
+                    self._client_factory(
+                        self.state.editor_base_url,
+                        self.state.editor_api_key,
+                        self.state.editor_model,
+                        temperature=self.state.editor_temperature,
+                        language=self.state.target_language,
+                        intensity=self.state.edit_intensity,
+                        glossary=self.state.glossary or None,
+                        style_guide=style_guide,
+                    )
+                )
+                reviewer = editor
+                fidelity_client = editor
+                if self.state.opinion:
+                    reviewer = stack.enter_context(
+                        self._client_factory(
+                            rev_url,
+                            rev_key,
+                            rev_model,
+                            temperature=rev_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
+                            style_guide=style_guide,
+                        )
+                    )
+                if self.state.fidelity:
+                    fidelity_client = stack.enter_context(
+                        self._client_factory(
+                            fid_url,
+                            fid_key,
+                            fid_model,
+                            temperature=fid_temp,
+                            language=self.state.target_language,
+                            intensity=self.state.edit_intensity,
+                            glossary=self.state.glossary or None,
+                            style_guide=style_guide,
+                        )
+                    )
+                correction_svc = CorrectionService(
+                    editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
+                )
+                review_svc = ReviewService(
+                    reviewer, fidelity_client, randomize_order=True, max_chunk_tokens=chunk_limit
+                )
+                correction_svc.correct(chapter)
+                guard_note = check_paragraph_guards(
+                    chapter.paragraphs,
+                    chapter.corrected,
+                    intensity=self.state.edit_intensity,
+                    glossary=self.state.glossary or None,
+                )
+                aligned = (
+                    tuple(chapter.corrected)
+                    if len(chapter.corrected) == len(chapter.paragraphs)
+                    else tuple(chapter.paragraphs)
+                )
+                review_verdict = (
+                    review_svc.review(chapter)
+                    if self.state.opinion and len(chapter.corrected) == len(chapter.paragraphs)
+                    else None
+                )
+                fidelity_check = (
+                    review_svc.check_fidelity(chapter)
+                    if self.state.fidelity and len(chapter.corrected) == len(chapter.paragraphs)
+                    else None
+                )
+
+            auto_rejected = (
+                guard_note is not None
+                or (review_verdict is not None and review_verdict.better == "TEXT_A")
+                or (fidelity_check is not None and fidelity_check.has_issues)
+            )
+            ctx = ChapterReviewContext(
+                chapter_index=index,
+                source_path=chapter.source_path,
+                originals=tuple(chapter.paragraphs),
+                edited=aligned,
+                guard_note=guard_note,
+                review_verdict=review_verdict,
+                fidelity_check=fidelity_check,
+                auto_outcome="kept_original" if auto_rejected else "accepted",
+            )
+            self.call_from_thread(self._open_single_chapter_review_modal, book, index, ctx)
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]Manual review failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]Manual review error: {exc}[/]")
+
+    def _open_single_chapter_review_modal(self, book: Any, index: int, ctx: ChapterReviewContext) -> None:
+        def on_close(decision: list[str] | None) -> None:
+            if decision is None:
+                self._write_log(f"[yellow]Cancelled manual review for chapter {index:02d}; EPUB unchanged.[/]")
+                return
+            chapter = book.chapters[index]
+            chapter.corrected = [] if decision == chapter.paragraphs else list(decision)
+            repo = EpubRepository()
+            dest = repo.output_path(book, self.state.output_dir)
+            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
+            self._write_log(f"[bold green]Committed reviewed chapter {index:02d} to {dest}[/]")
+
+        self.push_screen(ParagraphReviewModal(ctx), on_close)

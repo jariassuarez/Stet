@@ -90,6 +90,7 @@ class Config:
     max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS
     style_guide: str = ""
     structured_output: bool = True
+    manual_review: bool = False
 
 
 def load_style_guide(path: Path) -> str:
@@ -410,4 +411,5 @@ def load_config(
         max_chunk_tokens=max_chunk_tokens,
         style_guide=resolved_style_guide,
         structured_output=_resolve_bool(stored, "structured_output", True),
+        manual_review=_resolve_bool(stored, "manual_review", False),
     )

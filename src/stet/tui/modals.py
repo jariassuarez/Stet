@@ -1,10 +1,13 @@
 """Modal dialogs for book selection, model/API configuration, and editing options."""
 
+import difflib
 import math
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+from rich.markup import escape as escape_markup
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -25,6 +28,7 @@ from textual.widgets import (
 
 from stet.guards import paragraph_similarity
 from stet.llm import list_models
+from stet.pipeline import ChapterReviewContext
 from stet.prompts import validate_intensity, validate_language
 from stet.tui.state import SessionState, discover_epubs
 
@@ -448,6 +452,9 @@ class OptionsModal(ModalScreen[bool]):
             with Horizontal(classes="switch-row"):
                 yield Switch(value=self._state.fidelity, id="fidelity-switch")
                 yield Label("Fidelity check (detect omissions & name changes)", classes="switch-label")
+            with Horizontal(classes="switch-row"):
+                yield Switch(value=self._state.manual_review, id="manual-review-switch")
+                yield Label("Manual review (side-by-side paragraph diff before commit)", classes="switch-label")
             yield Static("", id="options-error", classes="error-text")
             with Horizontal(classes="modal-actions"):
                 yield Button("Cancel", id="cancel-btn")
@@ -482,6 +489,7 @@ class OptionsModal(ModalScreen[bool]):
             self._state.max_workers = workers
             self._state.opinion = self.query_one("#opinion-switch", Switch).value
             self._state.fidelity = self.query_one("#fidelity-switch", Switch).value
+            self._state.manual_review = self.query_one("#manual-review-switch", Switch).value
 
             if persist:
                 self._state.save()
@@ -555,3 +563,213 @@ class DiffPreviewModal(ModalScreen[None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close-btn":
             self.dismiss(None)
+
+
+_WORD_TOKEN_RE = re.compile(r"\S+|\s+")
+
+
+def highlight_side_by_side_diff(original: str, edited: str) -> tuple[str, str]:
+    """Build Rich-markup side-by-side word diff strings for original (left) and edited (right)."""
+    if not edited.strip():
+        return (f"[bold red]{escape_markup(original)}[/]", "[yellow italic](removed watermark)[/]")
+    if original == edited:
+        escaped = escape_markup(original)
+        return (escaped, escaped)
+
+    orig_tokens = _WORD_TOKEN_RE.findall(original)
+    edit_tokens = _WORD_TOKEN_RE.findall(edited)
+    matcher = difflib.SequenceMatcher(None, orig_tokens, edit_tokens, autojunk=False)
+    left_parts: list[str] = []
+    right_parts: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        orig_seg = escape_markup("".join(orig_tokens[i1:i2]))
+        edit_seg = escape_markup("".join(edit_tokens[j1:j2]))
+        if tag == "equal":
+            left_parts.append(orig_seg)
+            right_parts.append(edit_seg)
+        elif tag == "delete":
+            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
+        elif tag == "insert":
+            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
+        elif tag == "replace":
+            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
+            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
+    return ("".join(left_parts), "".join(right_parts))
+
+
+class ParagraphReviewModal(ModalScreen[list[str] | None]):
+    """Interactive side-by-side paragraph diff reviewer with reviewer & fidelity verdicts."""
+
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("left", "prev_paragraph", "Prev"),
+        ("p", "prev_paragraph", "Prev"),
+        ("right", "next_paragraph", "Next"),
+        ("n", "next_paragraph", "Next"),
+        ("a", "accept_current", "Accept"),
+        ("k", "keep_current", "Keep orig"),
+        ("A", "accept_all", "Accept all"),
+        ("K", "keep_all", "Keep all"),
+        ("enter", "commit", "Commit"),
+    ]
+
+    def __init__(self, ctx: ChapterReviewContext) -> None:
+        super().__init__()
+        self._ctx = ctx
+        self._index = 0
+        default_accept = ctx.auto_outcome == "accepted"
+        self._accepted: list[bool] = [default_accept for _ in ctx.originals]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card review-card"):
+            yield Static("", id="review-title", classes="modal-title")
+            yield Static("", id="review-verdicts")
+            with Horizontal(id="review-split"):
+                with Vertical(id="review-left-pane", classes="review-pane"):
+                    yield Static("Original (Left)", classes="pane-title")
+                    yield RichLog(id="review-left", highlight=False, markup=True, wrap=True)
+                with Vertical(id="review-right-pane", classes="review-pane"):
+                    yield Static("Edited (Right)", classes="pane-title")
+                    yield RichLog(id="review-right", highlight=False, markup=True, wrap=True)
+            yield Static("", id="review-status")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Prev (p)", id="prev-btn")
+                yield Button("Next (n)", id="next-btn")
+                yield Button("Accept (a)", variant="success", id="accept-btn")
+                yield Button("Keep orig (k)", variant="warning", id="keep-btn")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Accept all (A)", id="accept-all-btn")
+                yield Button("Keep all (K)", id="keep-all-btn")
+                yield Button("Cancel", id="cancel-btn")
+                yield Button("Commit chapter", variant="primary", id="commit-btn")
+
+    def on_mount(self) -> None:
+        self._render_current()
+
+    def _verdicts_markup(self) -> str:
+        lines: list[str] = []
+        verdict = self._ctx.review_verdict
+        if verdict is None:
+            lines.append("[dim]Reviewer:[/] not run")
+        else:
+            winner = "[green]TEXT_B (edited)[/]" if verdict.better == "TEXT_B" else "[yellow]TEXT_A (original)[/]"
+            detail = escape_markup(verdict.comparison or verdict.reasoning or "")
+            rec = f" · [cyan]{escape_markup(verdict.recommendation)}[/]" if verdict.recommendation else ""
+            lines.append(f"[bold]Reviewer:[/] {winner} — {detail}{rec}")
+
+        fidelity = self._ctx.fidelity_check
+        if fidelity is None:
+            lines.append("[dim]Fidelity:[/] not run")
+        elif not fidelity.has_issues:
+            lines.append("[bold]Fidelity:[/] [green]OK[/]")
+        else:
+            flagged = ", ".join(str(i) for i in fidelity.flagged_paragraphs) if fidelity.flagged_paragraphs else "none"
+            issue = escape_markup(fidelity.issues or fidelity.recommendation or "Issue detected")
+            lines.append(
+                f"[bold]Fidelity:[/] [yellow]ISSUE ({escape_markup(fidelity.issue_type)}, flagged: {flagged})[/] — {issue}"
+            )
+
+        if self._ctx.guard_note:
+            lines.append(f"[bold]Guards:[/] [yellow]{escape_markup(self._ctx.guard_note)}[/]")
+        else:
+            lines.append("[bold]Guards:[/] [green]OK[/]")
+        return "\n".join(lines)
+
+    def _render_current(self) -> None:
+        total = len(self._ctx.originals)
+        name = Path(self._ctx.source_path).name or self._ctx.source_path
+        self.query_one("#review-title", Static).update(
+            f"Manual Review — Chapter {self._ctx.chapter_index:02d} ({name}) — Paragraph {self._index + 1}/{total}"
+        )
+        self.query_one("#review-verdicts", Static).update(self._verdicts_markup())
+
+        left_log = self.query_one("#review-left", RichLog)
+        right_log = self.query_one("#review-right", RichLog)
+        left_log.clear()
+        right_log.clear()
+
+        if total == 0:
+            self.query_one("#review-status", Static).update("[dim]Empty chapter[/]")
+            return
+
+        orig = self._ctx.originals[self._index]
+        edited = self._ctx.edited[self._index]
+        left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
+        left_log.write(left_markup)
+        right_log.write(right_markup)
+
+        accepted_count = sum(1 for flag in self._accepted if flag)
+        decision_badge = (
+            "[bold green]ACCEPTED (edited)[/]" if self._accepted[self._index] else "[bold yellow]KEPT ORIGINAL[/]"
+        )
+        sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
+        flagged_badge = ""
+        if (
+            self._ctx.fidelity_check is not None
+            and self._ctx.fidelity_check.has_issues
+            and self._index in self._ctx.fidelity_check.flagged_paragraphs
+        ):
+            flagged_badge = " · [bold red]FLAGGED BY FIDELITY[/]"
+        self.query_one("#review-status", Static).update(
+            f"Paragraph {self._index}: {decision_badge} · similarity {sim:.0%}{flagged_badge} "
+            f"· {accepted_count}/{total} accepted"
+        )
+
+    def action_prev_paragraph(self) -> None:
+        if self._index > 0:
+            self._index -= 1
+            self._render_current()
+
+    def action_next_paragraph(self) -> None:
+        if self._index + 1 < len(self._ctx.originals):
+            self._index += 1
+            self._render_current()
+
+    def action_accept_current(self) -> None:
+        if not self._ctx.originals:
+            return
+        self._accepted[self._index] = True
+        if self._index + 1 < len(self._ctx.originals):
+            self._index += 1
+        self._render_current()
+
+    def action_keep_current(self) -> None:
+        if not self._ctx.originals:
+            return
+        self._accepted[self._index] = False
+        if self._index + 1 < len(self._ctx.originals):
+            self._index += 1
+        self._render_current()
+
+    def action_accept_all(self) -> None:
+        self._accepted = [True for _ in self._ctx.originals]
+        self._render_current()
+
+    def action_keep_all(self) -> None:
+        self._accepted = [False for _ in self._ctx.originals]
+        self._render_current()
+
+    def action_commit(self) -> None:
+        chosen = [
+            edited if keep_edited else orig
+            for orig, edited, keep_edited in zip(self._ctx.originals, self._ctx.edited, self._accepted, strict=True)
+        ]
+        self.dismiss(chosen)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        handlers = {
+            "prev-btn": self.action_prev_paragraph,
+            "next-btn": self.action_next_paragraph,
+            "accept-btn": self.action_accept_current,
+            "keep-btn": self.action_keep_current,
+            "accept-all-btn": self.action_accept_all,
+            "keep-all-btn": self.action_keep_all,
+            "commit-btn": self.action_commit,
+            "cancel-btn": self.action_cancel,
+        }
+        handler = handlers.get(event.button.id or "")
+        if handler is not None:
+            handler()

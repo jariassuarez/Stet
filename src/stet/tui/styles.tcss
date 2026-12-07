@@ -187,3 +187,45 @@ ModalScreen {
     background: #0f1117;
     padding: 0 1;
 }
+
+.review-card {
+    width: 96%;
+    height: 90%;
+}
+
+#review-verdicts {
+    height: auto;
+    padding: 0 1;
+    margin-bottom: 1;
+    border: round #30363d;
+    background: #11161f;
+    color: #cbd5e1;
+}
+
+#review-split {
+    height: 1fr;
+    margin-bottom: 1;
+}
+
+.review-pane {
+    width: 1fr;
+    height: 1fr;
+    border: round #30363d;
+    background: #0f1117;
+}
+
+#review-left-pane {
+    margin-right: 1;
+}
+
+#review-left, #review-right {
+    height: 1fr;
+    padding: 0 1;
+    background: #0f1117;
+}
+
+#review-status {
+    height: auto;
+    color: #cbd5e1;
+    margin-bottom: 0;
+}
