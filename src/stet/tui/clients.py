@@ -1,0 +1,98 @@
+"""Shared LLM client lifecycle and error formatting helpers for the Stet TUI."""
+
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from openai import OpenAIError
+
+from stet.llm import TokenUsage
+from stet.tui.state import SessionState
+
+ClientFactory = Callable[..., Any]
+
+
+@dataclass(frozen=True)
+class RoleClients:
+    """Active editor, reviewer, and fidelity clients for a pipeline run."""
+
+    editor: Any
+    reviewer: Any
+    fidelity: Any
+
+    def combined_usage(self) -> TokenUsage:
+        """Aggregate token usage across distinct client instances."""
+        clients: list[Any] = [self.editor]
+        if self.reviewer is not self.editor:
+            clients.append(self.reviewer)
+        if self.fidelity is not self.editor and self.fidelity is not self.reviewer:
+            clients.append(self.fidelity)
+        return TokenUsage.combine(client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot"))
+
+
+@contextmanager
+def open_editor_client(
+    client_factory: ClientFactory,
+    state: SessionState,
+    *,
+    include_editing_context: bool = True,
+) -> Iterator[Any]:
+    """Open a single editor client configured from the current TUI session state."""
+    kwargs: dict[str, Any] = {
+        "temperature": state.editor_temperature,
+        "language": state.target_language,
+        "intensity": state.edit_intensity,
+    }
+    if include_editing_context:
+        kwargs["glossary"] = state.glossary or None
+        kwargs["style_guide"] = state.style_guide or None
+    with client_factory(
+        state.editor_base_url,
+        state.editor_api_key,
+        state.editor_model,
+        **kwargs,
+    ) as client:
+        yield client
+
+
+@contextmanager
+def open_role_clients(client_factory: ClientFactory, state: SessionState) -> Iterator[RoleClients]:
+    """Open editor, reviewer, and fidelity clients under a single ExitStack."""
+    rev_url, rev_key, rev_model, rev_temp = state.effective_reviewer()
+    fid_url, fid_key, fid_model, fid_temp = state.effective_fidelity()
+    common_kwargs: dict[str, Any] = {
+        "language": state.target_language,
+        "intensity": state.edit_intensity,
+        "glossary": state.glossary or None,
+        "style_guide": state.style_guide or None,
+    }
+    with ExitStack() as stack:
+        editor = stack.enter_context(
+            client_factory(
+                state.editor_base_url,
+                state.editor_api_key,
+                state.editor_model,
+                temperature=state.editor_temperature,
+                **common_kwargs,
+            )
+        )
+        reviewer = editor
+        fidelity = editor
+        if state.opinion:
+            reviewer = stack.enter_context(
+                client_factory(rev_url, rev_key, rev_model, temperature=rev_temp, **common_kwargs)
+            )
+        if state.fidelity:
+            fidelity = stack.enter_context(
+                client_factory(fid_url, fid_key, fid_model, temperature=fid_temp, **common_kwargs)
+            )
+        yield RoleClients(editor=editor, reviewer=reviewer, fidelity=fidelity)
+
+
+def format_worker_error(action: str, exc: Exception) -> str:
+    """Format a background worker exception for the console log without leaking secrets."""
+    if isinstance(exc, OpenAIError):
+        status = getattr(exc, "status_code", "n/a")
+        return f"[bold red]{action} failed ({type(exc).__name__}, HTTP status {status})[/]"
+    return f"[bold red]{action} error: {exc}[/]"
