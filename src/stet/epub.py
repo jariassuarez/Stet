@@ -163,7 +163,7 @@ class ChapterHtmlSerializer:
         )
 
     @staticmethod
-    def update(content: bytes, chapter: Chapter) -> bytes:
+    def update(content: bytes, chapter: Chapter, *, bilingual: bool = False) -> bytes:
         """Replace editable text in an existing document, preserving its elements."""
         if not chapter.corrected or chapter.corrected == chapter.paragraphs:
             return content
@@ -173,6 +173,7 @@ class ChapterHtmlSerializer:
         if len(paragraphs) != len(chapter.corrected):
             raise ValueError(f"Correction has a different paragraph count for {chapter.source_path}")
 
+        bilingual_insertions: list[tuple[list[TextSlot], str]] = []
         for (original, slots), replacement in zip(paragraphs, chapter.corrected, strict=True):
             if original == replacement:
                 continue
@@ -180,7 +181,32 @@ class ChapterHtmlSerializer:
             leading = raw[: len(raw) - len(raw.lstrip())]
             trailing = raw[len(raw.rstrip()) :]
             ChapterHtmlSerializer._replace_slots(slots, raw, leading + replacement + trailing)
+            if bilingual and replacement.strip() and original.strip() != replacement.strip():
+                bilingual_insertions.append((slots, original))
+
+        for slots, original in bilingual_insertions:
+            ChapterHtmlSerializer._insert_bilingual_source(slots, original)
         return document.render()
+
+    @staticmethod
+    def _insert_bilingual_source(slots: list[TextSlot], original: str) -> None:
+        anchor: etree._Element | None = slots[0].element
+        while anchor is not None and isinstance(anchor.tag, str):
+            local = etree.QName(anchor).localname.lower()
+            if local in ChapterExtractor.BLOCK_TAGS and local not in {"body", "html"}:
+                break
+            anchor = anchor.getparent()
+        if anchor is None:
+            return
+        parent = anchor.getparent()
+        if parent is None:
+            return
+        ns = etree.QName(anchor).namespace if isinstance(anchor.tag, str) else None
+        tag = f"{{{ns}}}p" if ns else "p"
+        source_el = etree.Element(tag, {"class": "stet-source"})
+        source_el.text = original
+        insert_at = list(parent).index(anchor) + 1
+        parent.insert(insert_at, source_el)
 
     @staticmethod
     def _replace_slots(slots: list[TextSlot], text: str, replacement: str) -> None:

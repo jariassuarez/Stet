@@ -27,13 +27,18 @@ from stet.utils import natural_sort_key
 logger = logging.getLogger(__name__)
 
 
-def _select_book(directory: Path) -> Path:
+def _discover_books(directory: Path) -> list[Path]:
     books = sorted(
         (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
         key=lambda path: (natural_sort_key(path.name), path.name),
     )
     if not books:
         raise ValueError(f"No EPUB files in {directory}")
+    return books
+
+
+def _select_book(directory: Path) -> Path:
+    books = _discover_books(directory)
     if len(books) == 1:
         return books[0]
 
@@ -94,6 +99,7 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Text or Markdown file with custom style rules for the editor and reviewers",
     )
+    parser.add_argument("--profile", help="Named configuration profile stored in config.json")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -103,6 +109,16 @@ def _parser() -> argparse.ArgumentParser:
         "--report",
         type=Path,
         help="Write a post-run audit report to this path (.json for JSON, otherwise Markdown)",
+    )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Process all EPUB files in the input directory sequentially",
+    )
+    parser.add_argument(
+        "--bilingual",
+        action="store_true",
+        help="Include the original source paragraph beneath each edited paragraph in the output EPUB",
     )
     parser.add_argument(
         "--tui",
@@ -172,6 +188,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             edit_intensity=args.intensity,
             max_chunk_tokens=args.max_chunk_tokens,
             style_guide=cli_style_guide,
+            profile=args.profile,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -192,111 +209,130 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path
-        if source.is_dir():
-            source = _select_book(source)
-        if not source.is_file() or source.suffix.lower() != ".epub":
-            raise ValueError(f"Input is not an EPUB file or directory: {source}")
-        book = EpubParser().parse(str(source))
-        if not book.chapters:
-            raise ValueError(f"No editable HTML chapters in {source}")
-        BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
-
-        if args.dry_run:
-            estimate = estimate_book_run(
-                book,
-                args.initial,
-                args.final,
-                max_chunk_tokens=config.max_chunk_tokens or None,
-                opinion=use_opinion,
-                fidelity=use_fidelity,
-            )
-            print(format_run_estimate(estimate))
-            return 0
+        if args.batch:
+            if not source.is_dir():
+                raise ValueError(f"--batch requires an input directory containing EPUB files: {source}")
+            sources = _discover_books(source)
+        else:
+            if source.is_dir():
+                source = _select_book(source)
+            if not source.is_file() or source.suffix.lower() != ".epub":
+                raise ValueError(f"Input is not an EPUB file or directory: {source}")
+            sources = [source]
 
         repository = EpubRepository()
-        destination = repository.output_path(book, output)
-        if args.no_copy and not destination.is_file():
-            raise FileNotFoundError(f"Output EPUB not found: {destination}")
-
         style_guide = config.style_guide or None
-        with ExitStack() as stack:
-            editor = stack.enter_context(
-                OpenAILLMClient(
-                    config.editor_base_url,
-                    config.editor_api_key,
-                    config.editor_model,
-                    temperature=config.editor_temperature,
-                    language=config.target_language,
-                    intensity=config.edit_intensity,
-                    glossary=glossary_entries,
-                    style_guide=style_guide,
-                )
-            )
-            reviewer = editor
-            fidelity = editor
-            if use_opinion:
-                reviewer = stack.enter_context(
-                    OpenAILLMClient(
-                        config.reviewer_base_url,
-                        config.reviewer_api_key,
-                        config.reviewer_model,
-                        temperature=config.reviewer_temperature,
-                        language=config.target_language,
-                        intensity=config.edit_intensity,
-                        glossary=glossary_entries,
-                        style_guide=style_guide,
-                    )
-                )
-            if use_fidelity:
-                fidelity = stack.enter_context(
-                    OpenAILLMClient(
-                        config.fidelity_base_url,
-                        config.fidelity_api_key,
-                        config.fidelity_model,
-                        temperature=config.fidelity_temperature,
-                        language=config.target_language,
-                        intensity=config.edit_intensity,
-                        glossary=glossary_entries,
-                        style_guide=style_guide,
-                    )
-                )
-            chunk_limit = config.max_chunk_tokens or None
-            pipeline = BookCorrectionPipeline(
-                CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
-                ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
-                repository,
-                max_workers=config.default_max_workers,
-                opinion=use_opinion,
-                fidelity=use_fidelity,
-                output_dir=output,
-                fresh_copy=not args.no_copy,
-                intensity=config.edit_intensity,
-                enable_guards=True,
-                glossary=glossary_entries,
-                resume=args.resume,
-            )
-            pipeline.run(book, args.initial, args.final)
-            clients = [editor]
-            if reviewer is not editor:
-                clients.append(reviewer)
-            if fidelity is not editor and fidelity is not reviewer:
-                clients.append(fidelity)
-            usage = TokenUsage.combine(
-                client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
-            )
+        chunk_limit = config.max_chunk_tokens or None
 
-        if usage.requests or usage.total_tokens:
-            logger.info(
-                "API usage: %d request(s), %d prompt + %d completion = %d total tokens",
-                usage.requests,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-                usage.total_tokens,
-            )
-        if args.report is not None and pipeline.last_report is not None:
-            saved_report = write_report(pipeline.last_report.with_usage(usage), args.report)
-            logger.info("Saved report %s", saved_report)
-        logger.info("Saved %s", destination)
+        for book_source in sources:
+            book = EpubParser().parse(str(book_source))
+            if not book.chapters:
+                raise ValueError(f"No editable HTML chapters in {book_source}")
+            BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
+
+            if args.dry_run:
+                estimate = estimate_book_run(
+                    book,
+                    args.initial,
+                    args.final,
+                    max_chunk_tokens=chunk_limit,
+                    opinion=use_opinion,
+                    fidelity=use_fidelity,
+                )
+                print(format_run_estimate(estimate))
+                continue
+
+            destination = repository.output_path(book, output)
+            if args.no_copy and not destination.is_file():
+                raise FileNotFoundError(f"Output EPUB not found: {destination}")
+
+            with ExitStack() as stack:
+                editor = stack.enter_context(
+                    OpenAILLMClient(
+                        config.editor_base_url,
+                        config.editor_api_key,
+                        config.editor_model,
+                        temperature=config.editor_temperature,
+                        language=config.target_language,
+                        intensity=config.edit_intensity,
+                        glossary=glossary_entries,
+                        style_guide=style_guide,
+                    )
+                )
+                reviewer = editor
+                fidelity = editor
+                if use_opinion:
+                    reviewer = stack.enter_context(
+                        OpenAILLMClient(
+                            config.reviewer_base_url,
+                            config.reviewer_api_key,
+                            config.reviewer_model,
+                            temperature=config.reviewer_temperature,
+                            language=config.target_language,
+                            intensity=config.edit_intensity,
+                            glossary=glossary_entries,
+                            style_guide=style_guide,
+                        )
+                    )
+                if use_fidelity:
+                    fidelity = stack.enter_context(
+                        OpenAILLMClient(
+                            config.fidelity_base_url,
+                            config.fidelity_api_key,
+                            config.fidelity_model,
+                            temperature=config.fidelity_temperature,
+                            language=config.target_language,
+                            intensity=config.edit_intensity,
+                            glossary=glossary_entries,
+                            style_guide=style_guide,
+                        )
+                    )
+                pipeline = BookCorrectionPipeline(
+                    CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
+                    ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
+                    repository,
+                    max_workers=config.default_max_workers,
+                    opinion=use_opinion,
+                    fidelity=use_fidelity,
+                    output_dir=output,
+                    fresh_copy=not args.no_copy,
+                    intensity=config.edit_intensity,
+                    enable_guards=True,
+                    glossary=glossary_entries,
+                    resume=args.resume,
+                    bilingual=args.bilingual,
+                )
+                pipeline.run(book, args.initial, args.final)
+                clients = [editor]
+                if reviewer is not editor:
+                    clients.append(reviewer)
+                if fidelity is not editor and fidelity is not reviewer:
+                    clients.append(fidelity)
+                usage = TokenUsage.combine(
+                    client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
+                )
+
+            if usage.requests or usage.total_tokens:
+                logger.info(
+                    "API usage: %d request(s), %d prompt + %d completion = %d total tokens",
+                    usage.requests,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
+                )
+            if args.report is not None and pipeline.last_report is not None:
+                report_target = (
+                    args.report / f"{book_source.stem}.md"
+                    if args.report.is_dir()
+                    else (
+                        args.report.with_name(f"{book_source.stem}-{args.report.name}")
+                        if len(sources) > 1
+                        else args.report
+                    )
+                )
+                saved_report = write_report(pipeline.last_report.with_usage(usage), report_target)
+                logger.info("Saved report %s", saved_report)
+            logger.info("Saved %s", destination)
         return 0
     except OpenAIError as exc:
         # Remote error bodies can contain request data or credentials.

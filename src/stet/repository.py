@@ -56,7 +56,13 @@ class EpubRepository:
         self.replace_chapters(book, [chapter_index], output_dir)
 
     def replace_chapters(
-        self, book: Book, chapter_indices: Iterable[int], output_dir: str, *, fresh_copy: bool = False
+        self,
+        book: Book,
+        chapter_indices: Iterable[int],
+        output_dir: str,
+        *,
+        fresh_copy: bool = False,
+        bilingual: bool = False,
     ) -> None:
         """Apply selected chapter decisions together, including restoring rejected edits."""
         destination = self.output_path(book, output_dir)
@@ -99,6 +105,6 @@ class EpubRepository:
                     ):
                         shutil.copyfileobj(original, new_entry)
                 else:
-                    content = ChapterHtmlSerializer.update(source.read(entry.filename), chapter)
+                    content = ChapterHtmlSerializer.update(source.read(entry.filename), chapter, bilingual=bilingual)
                     updated.writestr(copy(entry), content)
             shutil.copymode(baseline, temporary)

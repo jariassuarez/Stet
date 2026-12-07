@@ -230,3 +230,22 @@ def test_spine_resolves_escaped_paths_and_skips_duplicate_and_navigation_entries
 def test_empty_legacy_html_is_an_empty_chapter():
     chapter = ChapterExtractor.from_bytes(b"", "empty.html", "empty.html")
     assert chapter.paragraphs == []
+
+
+def test_bilingual_serializer_keeps_source_paragraph_after_edited_paragraph():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<p>Original first.</p><p>Unchanged second.</p>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    chapter.corrected = ["Edited first.", "Unchanged second."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True).decode("utf-8")
+    assert "Edited first." in rendered
+    assert 'class="stet-source"' in rendered
+    assert "Original first." in rendered
+    assert rendered.index("Edited first.") < rendered.index("Original first.")
+    # Unchanged paragraph should not be duplicated as a source block
+    assert rendered.count("Unchanged second.") == 1

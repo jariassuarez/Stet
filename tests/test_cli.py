@@ -261,3 +261,49 @@ def test_report_flag_writes_audit_report(monkeypatch, tmp_path, minimal_epub_pat
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["summary"]["accepted"] >= 1
     assert data["usage"]["total_tokens"] == 150
+
+
+def test_batch_flag_processes_all_epubs_in_directory(monkeypatch, tmp_path, minimal_epub_path):
+    import shutil
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    books_dir = tmp_path / "books"
+    books_dir.mkdir()
+    shutil.copy2(minimal_epub_path, books_dir / "vol1.epub")
+    shutil.copy2(minimal_epub_path, books_dir / "vol2.epub")
+    out_dir = tmp_path / "out"
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def correct(self, text: str) -> list[str]:
+            return [f"{p} (edited)" for p in text.split("\n\n")]
+
+        def usage_snapshot(self):
+            from stet.llm import TokenUsage
+
+            return TokenUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20, requests=1)
+
+    monkeypatch.setattr("stet.cli.OpenAILLMClient", _FakeClient)
+    code = main(
+        [
+            "--input",
+            str(books_dir),
+            "--output",
+            str(out_dir),
+            "--batch",
+            "--bilingual",
+            "--no-opinion",
+            "--no-fidelity",
+        ]
+    )
+    assert code == 0
+    assert (out_dir / "vol1.epub").is_file()
+    assert (out_dir / "vol2.epub").is_file()

@@ -71,6 +71,7 @@ class BookCorrectionPipeline:
         enable_guards: bool = False,
         glossary: dict[str, str] | None = None,
         resume: bool = False,
+        bilingual: bool = False,
         on_event: Callable[[PipelineEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -88,6 +89,7 @@ class BookCorrectionPipeline:
         self._enable_guards = enable_guards
         self._glossary = glossary
         self._resume = resume
+        self._bilingual = bilingual
         self._on_event = on_event
         self._cancel_event = cancel_event
         self.last_report: RunReport | None = None
@@ -331,7 +333,10 @@ class BookCorrectionPipeline:
         self._check_cancelled()
         elapsed = time.perf_counter() - start
         self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
-        self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
+        if self._bilingual:
+            self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy, bilingual=True)
+        else:
+            self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
         if store is not None:
             store.clear()
         total_elapsed = time.perf_counter() - start

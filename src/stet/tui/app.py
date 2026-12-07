@@ -18,7 +18,7 @@ from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
-from stet.config import config_path, load_style_guide
+from stet.config import config_path, delete_profile, list_profiles, load_config, load_style_guide, save_profile
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
@@ -44,6 +44,7 @@ SLASH_COMMANDS = [
     "/fidelity",
     "/glossary",
     "/style",
+    "/profile",
     "/estimate",
     "/report",
     "/diff",
@@ -479,6 +480,7 @@ class StetApp(App[int]):
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
                     "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
+                    "  [cyan]/profile[/] [list|use|save|rm] Manage named configuration profiles\n"
                     "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
                     "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
@@ -573,6 +575,8 @@ class StetApp(App[int]):
                 self._handle_glossary_command(args)
             elif cmd == "/style":
                 self._handle_style_command(args)
+            elif cmd == "/profile":
+                self._handle_profile_command(args)
             elif cmd == "/estimate":
                 self._handle_estimate_command()
             elif cmd == "/report":
@@ -660,6 +664,39 @@ class StetApp(App[int]):
         else:
             self.state.style_guide = " ".join(args).strip()
             self._write_log("[green]Style guide updated.[/]")
+
+    def _handle_profile_command(self, args: list[str]) -> None:
+        if not args or args[0].lower() == "list":
+            names = list_profiles()
+            if not names:
+                self._write_log("[dim]No saved profiles. Use /profile save <name> to create one.[/]")
+            else:
+                self._write_log("[bold]Profiles:[/] " + ", ".join(names))
+            return
+        action = args[0].lower()
+        name = " ".join(args[1:]).strip()
+        if action == "save" and name:
+            save_profile(name, self.state.to_stored_dict())
+            self._write_log(f"[green]Saved profile[/] {name}")
+        elif action == "use" and name:
+            cfg = load_config(profile=name)
+            self.state = SessionState.from_config(
+                cfg,
+                input_path=self.state.book_path,
+                output_dir=Path(self.state.output_dir),
+                initial=self.state.initial,
+                final=self.state.final,
+                no_copy=self.state.no_copy,
+            )
+            self._refresh_ui()
+            self._write_log(f"[green]Loaded profile[/] {name}")
+        elif action in ("rm", "delete", "del") and name:
+            if delete_profile(name):
+                self._write_log(f"[green]Deleted profile[/] {name}")
+            else:
+                self._write_log(f"[yellow]Profile not found:[/] {name}")
+        else:
+            self._write_log("Usage: /profile [list | use <name> | save <name> | rm <name>]")
 
     def _handle_estimate_command(self) -> None:
         if self.state.book_path is None:

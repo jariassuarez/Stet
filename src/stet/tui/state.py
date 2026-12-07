@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from stet.config import Config, save_config
+from stet.config import Config, load_stored_config, save_config
 from stet.epub import EpubParser
 from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
@@ -220,5 +220,10 @@ class SessionState:
         return data
 
     def save(self) -> Path:
-        """Persist current settings to ~/.config/stet/config.json."""
-        return save_config(self.to_stored_dict())
+        """Persist current settings to ~/.config/stet/config.json, preserving saved profiles."""
+        data = self.to_stored_dict()
+        with suppress(Exception):
+            existing = load_stored_config()
+            if isinstance(existing.get("profiles"), dict):
+                data["profiles"] = existing["profiles"]
+        return save_config(data)

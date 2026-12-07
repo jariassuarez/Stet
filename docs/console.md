@@ -45,6 +45,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
 | `/glossary [add\|rm\|scan\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`) or scan the book for recurring proper nouns |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
+| `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
 | `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and minimum model requests |
 | `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a Markdown/JSON file |
 | `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |

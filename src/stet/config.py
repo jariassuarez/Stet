@@ -103,6 +103,56 @@ def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
     return target
 
 
+def _validate_profile_name(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("Profile name must not be empty")
+    return cleaned
+
+
+def _profiles_map(stored: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = stored.get("profiles")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("profiles in config must be a JSON object")
+    result: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, dict):
+            result[key] = dict(val)
+    return result
+
+
+def list_profiles(path: Path | None = None) -> list[str]:
+    """Return sorted names of saved configuration profiles."""
+    stored = load_stored_config(path)
+    return sorted(_profiles_map(stored))
+
+
+def save_profile(name: str, profile_data: dict[str, Any], path: Path | None = None) -> Path:
+    """Save or overwrite a named profile inside Stet's persistent config.json."""
+    key = _validate_profile_name(name)
+    stored = load_stored_config(path)
+    profiles = _profiles_map(stored)
+    cleaned = {k: v for k, v in profile_data.items() if k != "profiles"}
+    profiles[key] = cleaned
+    stored["profiles"] = profiles
+    return save_config(stored, path)
+
+
+def delete_profile(name: str, path: Path | None = None) -> bool:
+    """Delete a named profile from config.json. Returns True if it existed."""
+    key = _validate_profile_name(name)
+    stored = load_stored_config(path)
+    profiles = _profiles_map(stored)
+    if key not in profiles:
+        return False
+    del profiles[key]
+    stored["profiles"] = profiles
+    save_config(stored, path)
+    return True
+
+
 def _env(key: str, fallback: str = "") -> str:
     """Get an environment variable with optional fallback."""
     return os.environ.get(key) or fallback
@@ -168,10 +218,19 @@ def load_config(
     edit_intensity: str | None = None,
     max_chunk_tokens: int | None = None,
     style_guide: str | None = None,
+    profile: str | None = None,
     config_file: Path | None = None,
 ) -> Config:
     """Resolve CLI values, process environment variables, stored config, and role defaults."""
-    stored = load_stored_config(config_file)
+    base_stored = load_stored_config(config_file)
+    resolved_profile = (profile or _env("STET_PROFILE")).strip()
+    if resolved_profile:
+        profiles = _profiles_map(base_stored)
+        if resolved_profile not in profiles:
+            raise ValueError(f"Unknown profile: {resolved_profile!r}")
+        stored = {**base_stored, **profiles[resolved_profile]}
+    else:
+        stored = base_stored
 
     editor_url = (
         editor[0]
