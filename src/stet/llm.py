@@ -3,8 +3,10 @@
 import functools
 import logging
 import math
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Protocol, Self
 
@@ -21,6 +23,46 @@ from stet.prompts import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Aggregated token usage and request counts reported by the model API."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    requests: int = 0
+
+    @classmethod
+    def combine(cls, items: Iterable["TokenUsage"]) -> "TokenUsage":
+        """Sum multiple TokenUsage snapshots into one total."""
+        prompt = completion = total = requests = 0
+        for item in items:
+            prompt += item.prompt_tokens
+            completion += item.completion_tokens
+            total += item.total_tokens
+            requests += item.requests
+        return cls(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total, requests=requests)
+
+
+def _retry_after_seconds(exc: APIError) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        parsed = float(str(raw).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return min(parsed, _MAX_RETRY_AFTER_SECONDS)
 
 
 class LLMClient(Protocol):
@@ -58,9 +100,10 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
                     status_code = getattr(exc, "status_code", None)
                     if not isinstance(exc, (APIConnectionError, RateLimitError)) and status_code not in (502, 503, 504):
                         raise
-                    wait = 2**attempt
+                    retry_after = _retry_after_seconds(exc)
+                    wait: float = retry_after if retry_after is not None else 2**attempt
                     logger.debug(
-                        "%s attempt %d/%d failed (%s), retrying in %ds",
+                        "%s attempt %d/%d failed (%s), retrying in %gs",
                         func.__name__,
                         attempt + 1,
                         max_retries,
@@ -117,6 +160,37 @@ class OpenAILLMClient:
         )
         self._review_prompt = build_review_prompt(language=language, style_guide=style_guide)
         self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary, style_guide=style_guide)
+        self._usage_lock = threading.Lock()
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+        self._total_tokens = 0
+        self._requests = 0
+
+    def usage_snapshot(self) -> TokenUsage:
+        """Return a thread-safe snapshot of recorded token usage for this client."""
+        with self._usage_lock:
+            return TokenUsage(
+                prompt_tokens=self._prompt_tokens,
+                completion_tokens=self._completion_tokens,
+                total_tokens=self._total_tokens,
+                requests=self._requests,
+            )
+
+    def _record_usage(self, response: object) -> None:
+        usage = getattr(response, "usage", None)
+        prompt = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        completion = getattr(usage, "completion_tokens", None) if usage is not None else None
+        total = getattr(usage, "total_tokens", None) if usage is not None else None
+        with self._usage_lock:
+            self._requests += 1
+            if isinstance(prompt, int):
+                self._prompt_tokens += prompt
+            if isinstance(completion, int):
+                self._completion_tokens += completion
+            if isinstance(total, int):
+                self._total_tokens += total
+            elif isinstance(prompt, int) and isinstance(completion, int):
+                self._total_tokens += prompt + completion
 
     def __enter__(self) -> Self:
         return self
@@ -145,6 +219,7 @@ class OpenAILLMClient:
                 )
         except ValidationError as exc:
             raise RuntimeError(f"Failed to parse {operation} response") from exc
+        self._record_usage(response)
         return _parse_reply(response, schema, operation)
 
     def correct(self, text: str) -> list[str]:

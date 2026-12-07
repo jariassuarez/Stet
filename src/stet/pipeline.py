@@ -13,6 +13,7 @@ from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
 from stet.guards import find_paragraph_guard_issue
 from stet.prompts import EditIntensity
+from stet.report import ChapterOutcome, ChapterReport, RunReport
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import estimate_tokens
@@ -89,6 +90,7 @@ class BookCorrectionPipeline:
         self._resume = resume
         self._on_event = on_event
         self._cancel_event = cancel_event
+        self.last_report: RunReport | None = None
 
     def _emit(self, event: PipelineEvent) -> None:
         if self._on_event is not None:
@@ -165,11 +167,11 @@ class BookCorrectionPipeline:
                 return (base, None)
         return None
 
-    def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[PipelineStage, int]:
+    def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[ChapterOutcome, int, tuple[str, ...]]:
         self._check_cancelled()
         chapter.corrected = []
         if not chapter.paragraphs:
-            return ("skipped", 0)
+            return ("skipped", 0, ())
         self._emit(
             PipelineEvent(
                 stage="editing",
@@ -180,11 +182,13 @@ class BookCorrectionPipeline:
             )
         )
         self._correction.correct(chapter)
+        feedback_history: list[str] = []
         for attempt in range(3):
             result = self._feedback(chapter, index, attempt + 1, total)
             if result is None:
-                return ("accepted", attempt + 1)
+                return ("accepted", attempt + 1, tuple(feedback_history))
             feedback, flagged = result
+            feedback_history.append(feedback)
             if attempt < 2:
                 self._check_cancelled()
                 logger.info("Re-editing chapter %d after check %d", index, attempt + 1)
@@ -204,17 +208,42 @@ class BookCorrectionPipeline:
                     self._correction.correct_with_feedback(chapter, feedback)
         logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
         chapter.corrected = []
-        return ("kept_original", 3)
+        return ("kept_original", 3, tuple(feedback_history))
+
+    @staticmethod
+    def _chapter_report(
+        chapter: Chapter,
+        index: int,
+        outcome: ChapterOutcome,
+        attempts: int,
+        feedback_history: tuple[str, ...] = (),
+    ) -> ChapterReport:
+        changed = (
+            sum(1 for orig, new in zip(chapter.paragraphs, chapter.corrected, strict=True) if orig != new)
+            if outcome == "accepted" and len(chapter.corrected) == len(chapter.paragraphs)
+            else 0
+        )
+        return ChapterReport(
+            chapter_index=index,
+            source_path=chapter.source_path,
+            status=outcome,
+            attempts=attempts,
+            paragraphs=len(chapter.paragraphs),
+            changed_paragraphs=changed,
+            feedback_history=feedback_history,
+        )
 
     def run(self, book: Book, initial: int = 0, final: int = 0) -> None:
         """Run correction on the specified range and save all selected chapters together."""
         indices = self.chapter_range(book, initial, final)
         total = len(indices)
+        book_name = Path(book.source_epub).name if book.source_epub else "(unnamed book)"
         if not indices:
             if self._fresh_copy:
                 self._emit(PipelineEvent(stage="saving", total=0))
                 self._repo.save_copy(book, self._output_dir)
                 self._emit(PipelineEvent(stage="saved", total=0))
+            self.last_report = RunReport(book_name=book_name, elapsed_seconds=0.0, chapters=())
             return
 
         start = time.perf_counter()
@@ -222,6 +251,7 @@ class BookCorrectionPipeline:
         completed = 0
         store: CheckpointStore | None = None
         pending_indices = list(indices)
+        chapter_reports: dict[int, ChapterReport] = {}
 
         if self._resume:
             dest = self._repo.output_path(book, self._output_dir)
@@ -233,7 +263,8 @@ class BookCorrectionPipeline:
                     restored = store.chapters[idx]
                     book.chapters[idx].corrected = list(restored)
                     completed += 1
-                    outcome: PipelineStage = "accepted" if restored else "kept_original"
+                    outcome: ChapterOutcome = "accepted" if restored else "kept_original"
+                    chapter_reports[idx] = self._chapter_report(book.chapters[idx], idx, outcome, 0)
                     self._emit(
                         PipelineEvent(
                             stage=outcome,
@@ -255,8 +286,11 @@ class BookCorrectionPipeline:
             futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in pending_indices}
             try:
                 for future in as_completed(futures):
-                    outcome, attempts = future.result()
+                    outcome, attempts, feedback_history = future.result()
                     index = futures[future]
+                    chapter_reports[index] = self._chapter_report(
+                        book.chapters[index], index, outcome, attempts, feedback_history
+                    )
                     if store is not None:
                         store.record(index, book.chapters[index].corrected)
                     self._check_cancelled()
@@ -300,4 +334,10 @@ class BookCorrectionPipeline:
         self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
         if store is not None:
             store.clear()
-        self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=time.perf_counter() - start))
+        total_elapsed = time.perf_counter() - start
+        self.last_report = RunReport(
+            book_name=book_name,
+            elapsed_seconds=total_elapsed,
+            chapters=tuple(chapter_reports[i] for i in indices if i in chapter_reports),
+        )
+        self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=total_elapsed))

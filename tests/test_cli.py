@@ -203,3 +203,61 @@ def test_style_guide_cli_flag_passes_text_to_tui(monkeypatch, tmp_path):
     monkeypatch.setattr("stet.cli._launch_tui", fake_run_tui)
     assert main(["--tui", "--style-guide", str(guide)]) == 0
     assert called["config"].style_guide == "Use British English."
+
+
+def test_dry_run_prints_estimate_without_calling_llm(monkeypatch, tmp_path, minimal_epub_path, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("LLM client should not be constructed during --dry-run")
+
+    monkeypatch.setattr("stet.cli.OpenAILLMClient", fail_if_called)
+    assert main(["--input", minimal_epub_path, "--output", str(tmp_path / "out"), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Dry-run estimate" in out
+    assert not (tmp_path / "out" / "minimal.epub").exists()
+
+
+def test_report_flag_writes_audit_report(monkeypatch, tmp_path, minimal_epub_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    out_dir = tmp_path / "out"
+    report_path = tmp_path / "run-report.json"
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def correct(self, text: str) -> list[str]:
+            return [f"{p} (edited)" for p in text.split("\n\n")]
+
+        def usage_snapshot(self):
+            from stet.llm import TokenUsage
+
+            return TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150, requests=1)
+
+    monkeypatch.setattr("stet.cli.OpenAILLMClient", _FakeClient)
+    code = main(
+        [
+            "--input",
+            minimal_epub_path,
+            "--output",
+            str(out_dir),
+            "--no-opinion",
+            "--no-fidelity",
+            "--report",
+            str(report_path),
+        ]
+    )
+    assert code == 0
+    assert report_path.is_file()
+    import json
+
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert data["summary"]["accepted"] >= 1
+    assert data["usage"]["total_tokens"] == 150

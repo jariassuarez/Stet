@@ -542,3 +542,21 @@ def test_tui_style_command_sets_loads_and_clears_style_guide(tmp_path):
             assert app.state.style_guide == ""
 
     asyncio.run(scenario())
+
+
+def test_tui_estimate_command_runs_without_calling_llm(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/estimate"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not (tmp_path / "out" / "minimal.epub").exists()
+
+    asyncio.run(scenario())

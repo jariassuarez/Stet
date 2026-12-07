@@ -16,9 +16,10 @@ from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import Config, load_config, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import load_glossary
-from stet.llm import OpenAILLMClient
+from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES
+from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import natural_sort_key
@@ -92,6 +93,16 @@ def _parser() -> argparse.ArgumentParser:
         "--style-guide",
         type=Path,
         help="Text or Markdown file with custom style rules for the editor and reviewers",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Estimate chapters, chunks, tokens, and requests without calling any model or writing output",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="Write a post-run audit report to this path (.json for JSON, otherwise Markdown)",
     )
     parser.add_argument(
         "--tui",
@@ -190,6 +201,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(f"No editable HTML chapters in {source}")
         BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
 
+        if args.dry_run:
+            estimate = estimate_book_run(
+                book,
+                args.initial,
+                args.final,
+                max_chunk_tokens=config.max_chunk_tokens or None,
+                opinion=use_opinion,
+                fidelity=use_fidelity,
+            )
+            print(format_run_estimate(estimate))
+            return 0
+
         repository = EpubRepository()
         destination = repository.output_path(book, output)
         if args.no_copy and not destination.is_file():
@@ -253,7 +276,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resume=args.resume,
             )
             pipeline.run(book, args.initial, args.final)
+            clients = [editor]
+            if reviewer is not editor:
+                clients.append(reviewer)
+            if fidelity is not editor and fidelity is not reviewer:
+                clients.append(fidelity)
+            usage = TokenUsage.combine(
+                client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
+            )
 
+        if usage.requests or usage.total_tokens:
+            logger.info(
+                "API usage: %d request(s), %d prompt + %d completion = %d total tokens",
+                usage.requests,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.total_tokens,
+            )
+        if args.report is not None and pipeline.last_report is not None:
+            saved_report = write_report(pipeline.last_report.with_usage(usage), args.report)
+            logger.info("Saved report %s", saved_report)
         logger.info("Saved %s", destination)
         return 0
     except OpenAIError as exc:

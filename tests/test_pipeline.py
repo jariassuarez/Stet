@@ -380,3 +380,7 @@ class TestBookCorrectionPipeline:
         mock_correction.correct_with_feedback.assert_called_once()
         _, kwargs = mock_correction.correct_with_feedback.call_args
         assert kwargs["flagged_paragraphs"] == [1]
+        assert pipeline.last_report is not None
+        assert pipeline.last_report.accepted_count == 1
+        assert pipeline.last_report.chapters[0].attempts == 2
+        assert len(pipeline.last_report.chapters[0].feedback_history) == 1

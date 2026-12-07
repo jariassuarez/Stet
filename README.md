@@ -29,7 +29,7 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 - `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
 - `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
-- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/diff [chapter]`, `/test`, `/save`, `/help`, `/quit`.
+- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/test`, `/save`, `/help`, `/quit`.
 
 See the [interactive console guide](docs/console.md) for the full command reference, provider setup walkthrough, and `config.json` schema.
 
@@ -61,6 +61,8 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--max-chunk-tokens N` | Split long chapters into paragraph chunks of at most `N` estimated tokens (`0` disables chunking; default: `3000`) |
 | `--glossary PATH` | JSON file (`{source: target}`) of locked character names and terms |
 | `--style-guide PATH` | Text or Markdown file with custom editing or translation style rules |
+| `--dry-run` | Estimate chapters, chunks, tokens, and minimum requests without calling any model or writing output |
+| `--report PATH` | Write a post-run audit report (`.json` for JSON, otherwise Markdown) with chapter outcomes, retry feedback, and API token usage |
 | `--resume`, `--no-resume` | Automatically checkpoint completed chapters and resume interrupted runs (enabled by default) |
 | `--no-opinion` | Skip style review |
 | `--no-fidelity` | Skip the separate fidelity check |

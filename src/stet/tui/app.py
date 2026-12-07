@@ -22,9 +22,10 @@ from stet.config import config_path, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
-from stet.llm import OpenAILLMClient, list_models
+from stet.llm import OpenAILLMClient, TokenUsage, list_models
 from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
+from stet.report import RunReport, estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.tui.modals import BookSelectModal, DiffPreviewModal, ModelConfigModal, ModelFetcher, OptionsModal
@@ -43,6 +44,8 @@ SLASH_COMMANDS = [
     "/fidelity",
     "/glossary",
     "/style",
+    "/estimate",
+    "/report",
     "/diff",
     "/test",
     "/run",
@@ -90,6 +93,7 @@ class StetApp(App[int]):
         self._cancel_event: threading.Event | None = None
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
+        self._last_report: RunReport | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -376,7 +380,22 @@ class StetApp(App[int]):
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
-            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]")
+                clients = [editor]
+                if reviewer is not editor:
+                    clients.append(reviewer)
+                if fidelity is not editor and fidelity is not reviewer:
+                    clients.append(fidelity)
+                usage = TokenUsage.combine(
+                    client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
+                )
+                if pipeline.last_report is not None:
+                    self._last_report = pipeline.last_report.with_usage(usage)
+            usage_suffix = (
+                f" ({usage.total_tokens:,} tokens across {usage.requests:,} request(s))"
+                if (usage.total_tokens or usage.requests)
+                else ""
+            )
+            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]{usage_suffix}")
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
         except OpenAIError as exc:
@@ -460,6 +479,8 @@ class StetApp(App[int]):
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
                     "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
+                    "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
+                    "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
@@ -552,6 +573,10 @@ class StetApp(App[int]):
                 self._handle_glossary_command(args)
             elif cmd == "/style":
                 self._handle_style_command(args)
+            elif cmd == "/estimate":
+                self._handle_estimate_command()
+            elif cmd == "/report":
+                self._handle_report_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
             elif cmd == "/save":
@@ -635,6 +660,38 @@ class StetApp(App[int]):
         else:
             self.state.style_guide = " ".join(args).strip()
             self._write_log("[green]Style guide updated.[/]")
+
+    def _handle_estimate_command(self) -> None:
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        book = EpubParser().parse(str(self.state.book_path))
+        estimate = estimate_book_run(
+            book,
+            self.state.initial,
+            self.state.final,
+            max_chunk_tokens=self.state.max_chunk_tokens or None,
+            opinion=self.state.opinion,
+            fidelity=self.state.fidelity,
+        )
+        self._write_log(f"[cyan]{format_run_estimate(estimate)}[/]")
+
+    def _handle_report_command(self, args: list[str]) -> None:
+        if self._last_report is None:
+            self._write_log("[dim]No completed run yet. Run /run first.[/]")
+            return
+        if args:
+            target = Path(" ".join(args))
+            saved = write_report(self._last_report, target)
+            self._write_log(f"[green]Saved run report to[/] {saved}")
+            return
+        rep = self._last_report
+        self._write_log(
+            f"[bold]Last run ({rep.book_name}):[/] "
+            f"{rep.accepted_count} accepted, {rep.kept_original_count} kept original, "
+            f"{rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
+            f"({rep.usage.total_tokens:,} tokens / {rep.usage.requests:,} requests)."
+        )
 
     def _start_diff_preview(self, args: list[str]) -> None:
         if self._pipeline_running:
