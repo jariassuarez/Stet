@@ -272,3 +272,72 @@ class TestBookCorrectionPipeline:
         pipeline.run(empty_book)
         mock_correction = pipeline._correction
         mock_correction.correct.assert_not_called()
+
+    def test_run_emits_pipeline_events(self, mock_correction, mock_review, mock_repo, book):
+        from stet.models import FidelityCheck, ReviewVerdict
+        from stet.pipeline import PipelineEvent
+
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="Improve flow.",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+        events: list[PipelineEvent] = []
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir="/output",
+            on_event=events.append,
+        )
+
+        pipeline.run(book, initial=0, final=1)
+
+        stages = [e.stage for e in events]
+        assert "editing" in stages
+        assert "reviewing" in stages
+        assert "fidelity" in stages
+        assert "accepted" in stages
+        assert stages[-2:] == ["saving", "saved"]
+        accepted = [e for e in events if e.stage == "accepted"]
+        assert accepted[0].chapter_index == 0
+        assert accepted[0].completed == 1
+        assert accepted[0].total == 1
+
+    def test_run_cooperative_cancellation_skips_save(self, mock_correction, mock_review, mock_repo, book):
+        import threading
+
+        from stet.pipeline import PipelineCancelledError, PipelineEvent
+
+        cancel = threading.Event()
+        events: list[PipelineEvent] = []
+
+        def cancel_during_correct(chapter, *args):
+            chapter.corrected = chapter.paragraphs.copy()
+            cancel.set()
+
+        mock_correction.correct.side_effect = cancel_during_correct
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=False,
+            output_dir="/output",
+            on_event=events.append,
+            cancel_event=cancel,
+        )
+
+        with pytest.raises(PipelineCancelledError):
+            pipeline.run(book)
+
+        mock_repo.replace_chapters.assert_not_called()
+        assert any(e.stage == "cancelled" for e in events)

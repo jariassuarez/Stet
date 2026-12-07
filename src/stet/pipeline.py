@@ -1,8 +1,12 @@
 """Run chapter edits and checks in parallel, then commit the EPUB update."""
 
 import logging
+import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Literal
 
 from stet.domain import Book, Chapter
 from stet.repository import EpubRepository
@@ -10,6 +14,38 @@ from stet.services import CorrectionService, ReviewService
 from stet.utils import estimate_tokens
 
 logger = logging.getLogger(__name__)
+
+PipelineStage = Literal[
+    "editing",
+    "reviewing",
+    "fidelity",
+    "re_editing",
+    "accepted",
+    "kept_original",
+    "skipped",
+    "saving",
+    "saved",
+    "cancelled",
+]
+
+
+class PipelineCancelledError(Exception):
+    """Raised when a pipeline run is cooperatively cancelled."""
+
+
+@dataclass(frozen=True)
+class PipelineEvent:
+    """Structured progress update emitted by BookCorrectionPipeline."""
+
+    stage: PipelineStage
+    chapter_index: int | None = None
+    source_path: str = ""
+    attempt: int = 1
+    completed: int = 0
+    total: int = 0
+    elapsed: float = 0.0
+    tokens_per_sec: float = 0.0
+    message: str = ""
 
 
 class BookCorrectionPipeline:
@@ -26,6 +62,8 @@ class BookCorrectionPipeline:
         output_dir: str = "",
         *,
         fresh_copy: bool = False,
+        on_event: Callable[[PipelineEvent], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("Maximum workers must be at least 1")
@@ -37,6 +75,16 @@ class BookCorrectionPipeline:
         self._fidelity = fidelity
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
+        self._on_event = on_event
+        self._cancel_event = cancel_event
+
+    def _emit(self, event: PipelineEvent) -> None:
+        if self._on_event is not None:
+            self._on_event(event)
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise PipelineCancelledError("Processing cancelled")
 
     @staticmethod
     def chapter_range(book: Book, initial: int, final: int) -> range:
@@ -51,12 +99,22 @@ class BookCorrectionPipeline:
             raise ValueError("Final must be >= initial")
         return range(initial, stop)
 
-    def _feedback(self, chapter: Chapter) -> str | None:
+    def _feedback(self, chapter: Chapter, index: int, attempt: int, total: int) -> str | None:
+        self._check_cancelled()
         if not any(paragraph.strip() for paragraph in chapter.corrected):
             return "Return the chapter text with its original paragraphs."
         if len(chapter.corrected) != len(chapter.paragraphs):
             return "Return one result per input paragraph, using an empty string for a removed watermark."
         if self._opinion:
+            self._emit(
+                PipelineEvent(
+                    stage="reviewing",
+                    chapter_index=index,
+                    source_path=chapter.source_path,
+                    attempt=attempt,
+                    total=total,
+                )
+            )
             verdict = self._review.review(chapter)
             if verdict.better == "TEXT_A":
                 return (
@@ -65,55 +123,113 @@ class BookCorrectionPipeline:
                     or "Improve fluency while preserving the original meaning."
                 )
         if self._fidelity:
+            self._check_cancelled()
+            self._emit(
+                PipelineEvent(
+                    stage="fidelity",
+                    chapter_index=index,
+                    source_path=chapter.source_path,
+                    attempt=attempt,
+                    total=total,
+                )
+            )
             fidelity = self._review.check_fidelity(chapter)
             if fidelity.has_issues:
                 return fidelity.recommendation or fidelity.issues
         return None
 
-    def _correct_chapter(self, chapter: Chapter, index: int) -> None:
+    def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[PipelineStage, int]:
+        self._check_cancelled()
         chapter.corrected = []
         if not chapter.paragraphs:
-            return
+            return ("skipped", 0)
+        self._emit(
+            PipelineEvent(
+                stage="editing",
+                chapter_index=index,
+                source_path=chapter.source_path,
+                attempt=1,
+                total=total,
+            )
+        )
         self._correction.correct(chapter)
         for attempt in range(3):
-            feedback = self._feedback(chapter)
+            feedback = self._feedback(chapter, index, attempt + 1, total)
             if feedback is None:
-                return
+                return ("accepted", attempt + 1)
             if attempt < 2:
+                self._check_cancelled()
                 logger.info("Re-editing chapter %d after check %d", index, attempt + 1)
+                self._emit(
+                    PipelineEvent(
+                        stage="re_editing",
+                        chapter_index=index,
+                        source_path=chapter.source_path,
+                        attempt=attempt + 2,
+                        total=total,
+                        message=feedback,
+                    )
+                )
                 self._correction.correct_with_feedback(chapter, feedback)
         logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
         chapter.corrected = []
+        return ("kept_original", 3)
 
     def run(self, book: Book, initial: int = 0, final: int = 0) -> None:
         """Run correction on the specified range and save all selected chapters together."""
         indices = self.chapter_range(book, initial, final)
+        total = len(indices)
         if not indices:
             if self._fresh_copy:
+                self._emit(PipelineEvent(stage="saving", total=0))
                 self._repo.save_copy(book, self._output_dir)
+                self._emit(PipelineEvent(stage="saved", total=0))
             return
 
         start = time.perf_counter()
         completed_tokens = 0
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-            futures = {executor.submit(self._correct_chapter, book.chapters[i], i): i for i in indices}
+            futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in indices}
             try:
                 for completed, future in enumerate(as_completed(futures), start=1):
-                    future.result()
+                    outcome, attempts = future.result()
+                    self._check_cancelled()
                     index = futures[future]
                     completed_tokens += estimate_tokens("\n\n".join(book.chapters[index].paragraphs))
                     elapsed = time.perf_counter() - start
+                    tok_per_sec = completed_tokens / elapsed if elapsed else 0.0
                     logger.info(
                         "[%d/%d] Chapter %d | %.1fs elapsed | %.0f estimated input tok/s",
                         completed,
-                        len(indices),
+                        total,
                         index,
                         elapsed,
-                        completed_tokens / elapsed if elapsed else 0,
+                        tok_per_sec,
                     )
+                    self._emit(
+                        PipelineEvent(
+                            stage=outcome,
+                            chapter_index=index,
+                            source_path=book.chapters[index].source_path,
+                            attempt=attempts,
+                            completed=completed,
+                            total=total,
+                            elapsed=elapsed,
+                            tokens_per_sec=tok_per_sec,
+                        )
+                    )
+            except PipelineCancelledError:
+                for pending in futures:
+                    pending.cancel()
+                self._emit(PipelineEvent(stage="cancelled", total=total, elapsed=time.perf_counter() - start))
+                raise
             except BaseException:
                 for pending in futures:
                     pending.cancel()
                 raise
 
+        self._check_cancelled()
+        elapsed = time.perf_counter() - start
+        self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
         self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
+        self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=time.perf_counter() - start))

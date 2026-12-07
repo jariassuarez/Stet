@@ -1,0 +1,207 @@
+"""Session state and helpers for the Stet interactive console."""
+
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from stet.config import Config, save_config
+from stet.epub import EpubParser
+from stet.prompts import EditIntensity
+from stet.utils import natural_sort_key
+
+
+def mask_secret(secret: str) -> str:
+    """Return a masked representation of an API key safe for display."""
+    cleaned = secret.strip()
+    if not cleaned:
+        return "(unset)"
+    if len(cleaned) <= 6:
+        return "••••"
+    return f"{cleaned[:2]}••••{cleaned[-4:]}"
+
+
+def discover_epubs(directory: Path) -> list[Path]:
+    """Return naturally sorted .epub files inside a directory."""
+    if not directory.is_dir():
+        return []
+    return sorted(
+        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
+        key=lambda path: (natural_sort_key(path.name), path.name),
+    )
+
+
+def inspect_epub(path: Path) -> tuple[int, list[str]]:
+    """Parse an EPUB and return its chapter count and chapter archive paths."""
+    if not path.is_file() or path.suffix.lower() != ".epub":
+        raise ValueError(f"Not an EPUB file: {path}")
+    book = EpubParser().parse(str(path))
+    if not book.chapters:
+        raise ValueError(f"No editable HTML chapters in {path}")
+    return len(book.chapters), [chapter.source_path for chapter in book.chapters]
+
+
+@dataclass
+class SessionState:
+    """Mutable session configuration for the interactive console."""
+
+    editor_base_url: str
+    editor_api_key: str
+    editor_model: str
+    editor_temperature: float | None
+    reviewer_inherit: bool
+    reviewer_base_url: str
+    reviewer_api_key: str
+    reviewer_model: str
+    reviewer_temperature: float | None
+    fidelity_inherit: bool
+    fidelity_base_url: str
+    fidelity_api_key: str
+    fidelity_model: str
+    fidelity_temperature: float | None
+    target_language: str
+    edit_intensity: EditIntensity
+    max_workers: int
+    opinion: bool
+    fidelity: bool
+    books_dir: str
+    output_dir: str
+    book_path: Path | None = None
+    chapter_count: int = 0
+    chapter_paths: list[str] = field(default_factory=list)
+    initial: int = 0
+    final: int = 0
+    no_copy: bool = False
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Config,
+        *,
+        input_path: Path | None = None,
+        output_dir: Path | None = None,
+        initial: int = 0,
+        final: int = 0,
+        opinion: bool | None = None,
+        fidelity: bool | None = None,
+        no_copy: bool = False,
+    ) -> "SessionState":
+        """Create a SessionState from a resolved Config and optional CLI overrides."""
+        reviewer_inherit = (
+            config.reviewer_base_url == config.editor_base_url
+            and config.reviewer_api_key == config.editor_api_key
+            and config.reviewer_model == config.editor_model
+            and config.reviewer_temperature == config.editor_temperature
+        )
+        fidelity_inherit = (
+            config.fidelity_base_url == config.reviewer_base_url
+            and config.fidelity_api_key == config.reviewer_api_key
+            and config.fidelity_model == config.reviewer_model
+            and config.fidelity_temperature == config.reviewer_temperature
+        )
+        state = cls(
+            editor_base_url=config.editor_base_url,
+            editor_api_key=config.editor_api_key,
+            editor_model=config.editor_model,
+            editor_temperature=config.editor_temperature,
+            reviewer_inherit=reviewer_inherit,
+            reviewer_base_url=config.reviewer_base_url,
+            reviewer_api_key=config.reviewer_api_key,
+            reviewer_model=config.reviewer_model,
+            reviewer_temperature=config.reviewer_temperature,
+            fidelity_inherit=fidelity_inherit,
+            fidelity_base_url=config.fidelity_base_url,
+            fidelity_api_key=config.fidelity_api_key,
+            fidelity_model=config.fidelity_model,
+            fidelity_temperature=config.fidelity_temperature,
+            target_language=config.target_language,
+            edit_intensity=config.edit_intensity,
+            max_workers=config.default_max_workers,
+            opinion=config.opinion if opinion is None else opinion,
+            fidelity=config.fidelity if fidelity is None else fidelity,
+            books_dir=str(input_path) if input_path and input_path.is_dir() else config.input_path,
+            output_dir=str(output_dir) if output_dir is not None else config.output_path,
+            initial=initial,
+            final=final,
+            no_copy=no_copy,
+        )
+
+        candidate = input_path if input_path is not None else Path(config.input_path)
+        if candidate.is_file() and candidate.suffix.lower() == ".epub":
+            with suppress(Exception):
+                state.select_book(candidate)
+        elif candidate.is_dir():
+            epubs = discover_epubs(candidate)
+            if len(epubs) == 1:
+                with suppress(Exception):
+                    state.select_book(epubs[0])
+        return state
+
+    def select_book(self, path: Path) -> None:
+        """Select an EPUB file and populate its chapter metadata."""
+        count, chapter_paths = inspect_epub(path)
+        self.book_path = path
+        self.chapter_count = count
+        self.chapter_paths = chapter_paths
+        if self.initial > count:
+            self.initial = 0
+        if self.final > count:
+            self.final = 0
+
+    def effective_reviewer(self) -> tuple[str, str, str, float | None]:
+        """Return resolved (base_url, api_key, model, temperature) for the reviewer."""
+        if self.reviewer_inherit:
+            return (
+                self.editor_base_url,
+                self.editor_api_key,
+                self.editor_model,
+                self.editor_temperature,
+            )
+        return (
+            self.reviewer_base_url,
+            self.reviewer_api_key,
+            self.reviewer_model,
+            self.reviewer_temperature,
+        )
+
+    def effective_fidelity(self) -> tuple[str, str, str, float | None]:
+        """Return resolved (base_url, api_key, model, temperature) for the fidelity check."""
+        if self.fidelity_inherit:
+            return self.effective_reviewer()
+        return (
+            self.fidelity_base_url,
+            self.fidelity_api_key,
+            self.fidelity_model,
+            self.fidelity_temperature,
+        )
+
+    def to_stored_dict(self) -> dict[str, Any]:
+        """Serialize persistent user settings for ~/.config/stet/config.json."""
+        data: dict[str, Any] = {
+            "editor_base_url": self.editor_base_url,
+            "editor_api_key": self.editor_api_key,
+            "editor_model": self.editor_model,
+            "editor_temperature": self.editor_temperature,
+            "target_language": self.target_language,
+            "edit_intensity": self.edit_intensity,
+            "max_workers": self.max_workers,
+            "opinion": self.opinion,
+            "fidelity": self.fidelity,
+            "input_path": self.books_dir,
+            "output_path": self.output_dir,
+        }
+        if not self.reviewer_inherit:
+            data["reviewer_base_url"] = self.reviewer_base_url
+            data["reviewer_api_key"] = self.reviewer_api_key
+            data["reviewer_model"] = self.reviewer_model
+            data["reviewer_temperature"] = self.reviewer_temperature
+        if not self.fidelity_inherit:
+            data["fidelity_base_url"] = self.fidelity_base_url
+            data["fidelity_api_key"] = self.fidelity_api_key
+            data["fidelity_model"] = self.fidelity_model
+            data["fidelity_temperature"] = self.fidelity_temperature
+        return data
+
+    def save(self) -> Path:
+        """Persist current settings to ~/.config/stet/config.json."""
+        return save_config(self.to_stored_dict())

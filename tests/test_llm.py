@@ -281,3 +281,45 @@ class TestOpenAILLMClient:
 def test_retry_rejects_zero_attempts():
     with pytest.raises(ValueError, match="at least 1"):
         retry_api_call(max_retries=0)
+
+
+def test_openai_client_passes_temperature_only_when_set(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    mock_response = MagicMock()
+    mock_response.choices = [MagicMock()]
+    msg = MagicMock(refusal=None)
+    msg.parsed = CorrectedChapter(paragraphs=["ok"])
+    msg.content = None
+    mock_response.choices[0].message = msg
+    mock_openai.return_value.chat.completions.parse.return_value = mock_response
+
+    default_client = OpenAILLMClient("http://test", "key", "m")
+    default_client.correct("hello")
+    call_kwargs = mock_openai.return_value.chat.completions.parse.call_args.kwargs
+    assert "temperature" not in call_kwargs
+
+    temp_client = OpenAILLMClient("http://test", "key", "m", temperature=0.3, language="Spanish", intensity="light")
+    temp_client.correct("hello")
+    call_kwargs = mock_openai.return_value.chat.completions.parse.call_args.kwargs
+    assert call_kwargs["temperature"] == 0.3
+    assert "Spanish" in call_kwargs["messages"][0]["content"]
+
+
+def test_list_models_returns_sorted_unique_ids(mocker):
+    from stet.llm import list_models
+
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    model_a = MagicMock(id="gpt-4.1")
+    model_b = MagicMock(id="claude-3.7")
+    model_dup = MagicMock(id="gpt-4.1")
+    mock_page = MagicMock(data=[model_a, model_b, model_dup])
+    mock_openai.return_value.__enter__.return_value.models.list.return_value = mock_page
+
+    result = list_models("https://api.example/v1", "sk-test")
+    assert result == ["claude-3.7", "gpt-4.1"]
+    mock_openai.assert_called_once_with(
+        base_url="https://api.example/v1",
+        api_key="sk-test",
+        max_retries=0,
+        timeout=10.0,
+    )

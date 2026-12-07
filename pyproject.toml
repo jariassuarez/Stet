@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stet"
-version = "0.1.0"
+version = "0.2.0"
 description = "Edit translated EPUBs with OpenAI-compatible language models"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -20,7 +20,7 @@ dependencies = [
     "lxml>=6.0",
     "openai>=2.0,<3",
     "pydantic>=2.0",
-    "python-dotenv>=1.0",
+    "textual>=3.0",
 ]
 
 [project.urls]
@@ -34,11 +34,11 @@ stet = "stet.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["stet"]
+include = ["stet*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-stet = ["py.typed"]
+stet = ["py.typed", "tui/*.tcss"]
 
 [dependency-groups]
 dev = [

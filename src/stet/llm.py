@@ -2,6 +2,7 @@
 
 import functools
 import logging
+import math
 import time
 from collections.abc import Callable
 from types import TracebackType
@@ -12,7 +13,12 @@ from openai.types.chat import ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
 from stet.models import CorrectedChapter, FidelityCheck, ReviewVerdict
-from stet.prompts import FIDELITY_SYSTEM_PROMPT, REVIEW_SYSTEM_PROMPT, SYSTEM_PROMPT
+from stet.prompts import (
+    EditIntensity,
+    build_editor_prompt,
+    build_fidelity_prompt,
+    build_review_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,10 +94,25 @@ def _parse_reply[T: BaseModel](response: ParsedChatCompletion[T], schema: type[T
 class OpenAILLMClient:
     """OpenAI-compatible LLM client with retry logic."""
 
-    def __init__(self, base_url: str, api_key: str, model: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        *,
+        temperature: float | None = None,
+        language: str = "English",
+        intensity: EditIntensity = "balanced",
+    ) -> None:
         """Initialize the OpenAI client."""
+        if temperature is not None and (not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0)):
+            raise ValueError("Temperature must be between 0.0 and 2.0")
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._model = model
+        self._temperature = temperature
+        self._editor_prompt = build_editor_prompt(language=language, intensity=intensity)
+        self._review_prompt = build_review_prompt(language=language)
+        self._fidelity_prompt = build_fidelity_prompt(language=language)
 
     def __enter__(self) -> Self:
         return self
@@ -105,11 +126,19 @@ class OpenAILLMClient:
     def _request[T: BaseModel](self, system: str, prompt: str, schema: type[T], operation: str) -> T | None:
         logger.debug("Sending %s request (%d characters)", operation, len(prompt))
         try:
-            response = self._client.chat.completions.parse(
-                model=self._model,
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                response_format=schema,
-            )
+            if self._temperature is None:
+                response = self._client.chat.completions.parse(
+                    model=self._model,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                    response_format=schema,
+                )
+            else:
+                response = self._client.chat.completions.parse(
+                    model=self._model,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                    response_format=schema,
+                    temperature=self._temperature,
+                )
         except ValidationError as exc:
             raise RuntimeError(f"Failed to parse {operation} response") from exc
         return _parse_reply(response, schema, operation)
@@ -121,13 +150,13 @@ class OpenAILLMClient:
             "Use an empty string if removing a watermark leaves a paragraph blank.\n\n"
             f"{text}"
         )
-        parsed = self._request(SYSTEM_PROMPT, prompt, CorrectedChapter, "correction")
+        parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "correction")
         return parsed.paragraphs if parsed is not None else []
 
     def review(self, text_a: str, text_b: str) -> ReviewVerdict:
         """Send a review request comparing text A and text B."""
         prompt = f"=== TEXT A ===\n\n{text_a}\n\n=== TEXT B ===\n\n{text_b}\n\nCompare the two versions."
-        parsed = self._request(REVIEW_SYSTEM_PROMPT, prompt, ReviewVerdict, "review")
+        parsed = self._request(self._review_prompt, prompt, ReviewVerdict, "review")
         if parsed is None:
             raise RuntimeError("Review response contained no content")
         return parsed
@@ -138,7 +167,7 @@ class OpenAILLMClient:
             f"=== ORIGINAL ===\n\n{original}\n\n=== CORRECTED ===\n\n{corrected}\n\n"
             "Check whether the edit alters facts or omits story content."
         )
-        parsed = self._request(FIDELITY_SYSTEM_PROMPT, prompt, FidelityCheck, "fidelity check")
+        parsed = self._request(self._fidelity_prompt, prompt, FidelityCheck, "fidelity check")
         if parsed is None:
             raise RuntimeError("Fidelity check response contained no content")
         return parsed
@@ -151,5 +180,12 @@ class OpenAILLMClient:
             "Use an empty string if removing a watermark leaves a paragraph blank.\n\n"
             f"{text}"
         )
-        parsed = self._request(SYSTEM_PROMPT, prompt, CorrectedChapter, "re-correction")
+        parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "re-correction")
         return parsed.paragraphs if parsed is not None else []
+
+
+def list_models(base_url: str, api_key: str, *, timeout: float = 10.0) -> list[str]:
+    """Fetch available model IDs from an OpenAI-compatible endpoint."""
+    with OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=timeout) as client:
+        page = client.models.list()
+    return sorted({item.id for item in page.data if getattr(item, "id", None)})

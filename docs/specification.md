@@ -1,10 +1,10 @@
-# Stet v0.1.0 specification
+# Stet v0.2.0 specification
 
 ## Command and configuration
 
-The `stet` console script and `python -m stet` call `stet.cli.main`. Its status is `0` on success, `1` on handled processing errors, `2` on argument parsing errors, and `130` when interrupted. A directory with multiple EPUBs presents a naturally sorted selection list. An explicit EPUB path works without interactive input.
+The `stet` console script and `python -m stet` call `stet.cli.main`. Its status is `0` on success, `1` on handled processing errors, `2` on argument parsing errors, and `130` when interrupted. When invoked with no arguments on an interactive TTY (or with `--tui`), Stet launches its Textual interactive console (`stet.tui`). When invoked with CLI flags or `--no-tui` (or on a non-TTY), Stet runs headlessly; a directory with multiple EPUBs presents a naturally sorted selection list, and an explicit EPUB path works without interactive input.
 
-The CLI resolves one URL, API key, and model per role. For each value, Stet checks the role flag, the role environment variable, and the role fallback. The editor falls back to the legacy `LLM_*` environment variable and then its built-in default. The reviewer inherits resolved editor values, and fidelity inherits resolved reviewer values. Empty role values are treated as unset. Worker count must be positive.
+The CLI resolves one URL, API key, model, and optional sampling temperature (`0.0`–`2.0`) per role, plus target language (`English` by default) and edit intensity (`light`, `balanced`, `deep`). For each value, Stet checks the CLI flag, the process environment variable, `$XDG_CONFIG_HOME/stet/config.json` (default `~/.config/stet/config.json`, stored with `0700`/`0600` permissions on POSIX), and the role fallback. The editor falls back to legacy `LLM_*` environment variables and then built-in defaults. The reviewer inherits resolved editor values, and fidelity inherits resolved reviewer values. Empty role values are treated as unset. Worker count must be positive.
 
 ## EPUB parsing and rendering
 
@@ -16,7 +16,7 @@ The document parser reads XHTML as XML with external entity resolution disabled.
 
 Each selected chapter starts with the editor. An edit with an empty result or a different paragraph count receives corrective feedback. An empty string at one paragraph position can remove a watermark while preserving the document's element structure. Style review compares the original and the current edit. When enabled, fidelity checks an edit that passes the preceding checks. Each failed content attempt sends feedback to the editor along with the source chapter. After three rejected attempts, the source chapter is used in the output.
 
-All roles use structured Chat Completions. Each request uses a 300-second timeout setting and at most three API attempts, including the first, for transport failures, timeouts, rate limits, and HTTP 502, 503, or 504. Retries wait one or two seconds. Invalid response schemas, model refusals, and fatal API errors end the run. Application diagnostics omit provider error bodies and request text.
+All roles use structured Chat Completions. Each request uses a 300-second timeout setting and at most three API attempts, including the first, for transport failures, timeouts, rate limits, and HTTP 502, 503, or 504. Retries wait one or two seconds. Invalid response schemas, model refusals, and fatal API errors end the run. Application diagnostics omit provider error bodies and request text. When a sampling temperature (`0.0`–`2.0`) is configured for a role, it is passed to Chat Completions; otherwise the provider default is used. Endpoint model discovery (`list_models`) and the console's `/test` command query `<base_url>/models` with a 10-second timeout and no retries.
 
 ## Concurrency and persistence
 
@@ -28,7 +28,8 @@ The repository writes a temporary file beside the output and replaces the destin
 
 | Module | Responsibility |
 | --- | --- |
-| `stet.cli`, `stet.config` | Entry points, book selection, option validation, and role configuration |
+| `stet.cli`, `stet.config` | Entry points, TUI dispatch, book selection, option validation, and XDG/env/CLI configuration |
+| `stet.tui` | Interactive Textual console, modals, slash commands, and live progress display |
 | `stet.domain`, `stet.epub` | Book and chapter data, reading order, and document text mapping |
 | `stet.models`, `stet.prompts`, `stet.llm` | Structured responses, prompts, and API requests |
 | `stet.services`, `stet.pipeline` | Editing, review, fidelity, and chapter orchestration |

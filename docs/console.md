@@ -1,0 +1,97 @@
+# Stet Interactive Console Guide
+
+Running `stet` with no arguments in an interactive terminal opens a full-screen, keyboard-driven console for selecting EPUBs, configuring OpenAI-compatible providers, tuning translation/editing behavior, testing connectivity, and monitoring chapter progress live.
+
+```bash
+stet
+```
+
+You can also pre-populate the console from CLI flags with `stet --tui --input book.epub --language Spanish`, or bypass the console for scripts and CI with `stet --no-tui ...` (passing any flags without `--tui` already runs headlessly).
+
+## Workspace layout
+
+- **Top bar**: Displays the installed Stet version, active editor model, masked API key (`sk••••1234`), target language, edit intensity, and temperature.
+- **Session summary**: Shows the selected EPUB, chapter count, selected chapter range, output directory, and active pipeline checks/workers.
+- **Chapters pane**: Live table of chapters in the selected range showing status (`ready`, `queued`, `editing...`, `reviewing...`, `fidelity...`, `re-editing`, `accepted`, `kept original`, `skipped`) and attempt count.
+- **Console pane**: Scrollable activity log for command output, `/test` endpoint checks, run summaries, and errors (API keys and raw provider error bodies are never logged).
+- **Progress bar & metrics**: Real-time chapter progress, elapsed seconds, and estimated input tokens/second.
+- **Command bar (`>`)**: Type `/` slash commands with inline tab/suggestion autocomplete and press `Enter`.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+B` | Open **Book & Output** picker (directory scanner, EPUB path, output dir, chapter range, `--no-copy`) |
+| `Ctrl+K` | Open **Providers, API Keys & Models** modal (Editor, Reviewer, Fidelity tabs) |
+| `Ctrl+O` | Open **Editing & Translation Options** modal (language, intensity, temperature, workers, checks) |
+| `Ctrl+R` | Start processing the selected book |
+| `Ctrl+X` | Gracefully cancel an active run (preserves any existing output EPUB) |
+| `Ctrl+Q` | Quit Stet |
+| `Esc` | Close the active modal dialog |
+
+## Slash commands
+
+| Command | Description |
+| --- | --- |
+| `/book [path]` | Open the book picker modal, or select an `.epub` file directly |
+| `/model [name]` | Open the provider/API key modal, or set the editor model name directly |
+| `/options` | Open the editing & translation options modal |
+| `/language <lang>` | Set the target language (e.g., `English`, `Spanish`, `French`, `Japanese`) |
+| `/intensity <level>` | Set how heavily to edit prose: `light`, `balanced`, or `deep` |
+| `/temp <0.0-2.0\|default>` | Set the editor sampling temperature, or reset to provider default |
+| `/workers <N>` | Set maximum chapters processed concurrently (`>= 1`) |
+| `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
+| `/opinion <on\|off>` | Enable or disable the style-review pass |
+| `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
+| `/test` | Verify that each configured endpoint and API key works and check whether the configured model is listed |
+| `/save` | Persist current settings to `~/.config/stet/config.json` |
+| `/run` | Start processing the selected book |
+| `/cancel` | Cancel an in-progress run |
+| `/help` | Show the in-console command reference |
+| `/quit` | Exit Stet |
+
+## Configuring providers & fetching models (`Ctrl+K`)
+
+1. Press `Ctrl+K` (or run `/model`) to open **Providers, API Keys & Models**.
+2. Enter the OpenAI-compatible **Base URL** (for example `https://api.openai.com/v1` or `http://localhost:1234/v1`) and **API Key** (masked on screen).
+3. Press `Enter`, move focus (`Tab`), or click **Fetch models**. Stet queries `<base_url>/models` in the background and replaces the Model text input with a dropdown of available models. If the endpoint does not expose `/models` or is unreachable, the manual text input remains available.
+4. Click **Apply to all** to copy the active tab's Base URL, API key, model, and temperature to **Editor**, **Reviewer**, and **Fidelity** at once.
+5. Click **Apply (session)** to use the settings for the current session only, or **Save to config** to persist them.
+6. Run `/test` in the console to verify endpoint reachability, authentication, and model availability before starting a book run.
+
+## Edit intensity levels
+
+| Intensity | Behavior |
+| --- | --- |
+| `light` | Proofread only: fixes grammar, spelling, punctuation, capitalization, obvious typos, and intrusive watermarks while keeping original phrasing intact. |
+| `balanced` *(default)* | Produces natural, idiomatic prose in the target language, restructuring awkward sentences while preserving meaning, tone, and facts. |
+| `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
+
+## Persistent configuration (`~/.config/stet/config.json`)
+
+Stet stores saved settings in `$XDG_CONFIG_HOME/stet/config.json` (defaulting to `~/.config/stet/config.json`). On POSIX systems, the directory is created with mode `0700` and the file is written atomically with mode `0600` (owner read/write only).
+
+Settings are resolved in this precedence order:
+
+1. **CLI flags** (`--model`, `--language`, `--intensity`, `--temperature`, etc.)
+2. **Process environment variables** (`EDITOR_*`, `REVIEWER_*`, `FIDELITY_*`, `TARGET_LANGUAGE`, `EDIT_INTENSITY`, `MAX_WORKERS`, `INPUT_PATH`, `OUTPUT_PATH`)
+3. **Config file** (`~/.config/stet/config.json`)
+4. **Built-in defaults** (`http://localhost:1234/v1`, `lm-studio`, `local`, `English`, `balanced`, `4` workers)
+
+Example `config.json`:
+
+```json
+{
+  "edit_intensity": "balanced",
+  "editor_api_key": "sk-...",
+  "editor_base_url": "https://api.openai.com/v1",
+  "editor_model": "gpt-4.1",
+  "editor_temperature": 0.4,
+  "fidelity": true,
+  "input_path": "books",
+  "max_workers": 4,
+  "opinion": true,
+  "output_path": "output",
+  "target_language": "English"
+}
+```
