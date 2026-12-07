@@ -256,3 +256,26 @@ def test_named_profiles_save_list_load_precedence_and_delete(monkeypatch):
     assert delete_profile("jp-en") is True
     assert delete_profile("jp-en") is False
     assert list_profiles() == ["es-light"]
+
+
+def test_provider_presets_resolve_and_apply_in_load_config(monkeypatch):
+    from stet.config import PROVIDER_PRESETS, resolve_provider_preset
+
+    assert "ollama" in PROVIDER_PRESETS
+    assert "openai" in PROVIDER_PRESETS
+    preset = resolve_provider_preset("OLLAMA")
+    assert preset.base_url == "http://localhost:11434/v1"
+
+    with pytest.raises(ValueError, match="Unknown provider preset"):
+        resolve_provider_preset("does-not-exist")
+
+    cfg = load_config(preset="ollama")
+    assert cfg.editor_base_url == "http://localhost:11434/v1"
+    assert cfg.editor_api_key == "ollama"
+
+    # Explicit CLI base URL and env API key still win over preset
+    monkeypatch.setenv("EDITOR_API_KEY", "sk-live-secret")
+    cfg_cloud = load_config(preset="openai", editor=(None, None, "gpt-4.1"))
+    assert cfg_cloud.editor_base_url == "https://api.openai.com/v1"
+    assert cfg_cloud.editor_api_key == "sk-live-secret"
+    assert cfg_cloud.editor_model == "gpt-4.1"

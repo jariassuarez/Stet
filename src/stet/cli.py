@@ -13,7 +13,7 @@ from lxml.etree import LxmlError
 from openai import OpenAIError
 
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
-from stet.config import Config, load_config, load_style_guide
+from stet.config import PROVIDER_PRESETS, Config, load_config, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
@@ -101,6 +101,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--profile", help="Named configuration profile stored in config.json")
     parser.add_argument(
+        "--preset",
+        choices=sorted(PROVIDER_PRESETS),
+        help="Built-in OpenAI-compatible provider preset (sets base URL and default model)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Estimate chapters, chunks, tokens, and requests without calling any model or writing output",
@@ -119,6 +124,11 @@ def _parser() -> argparse.ArgumentParser:
         "--bilingual",
         action="store_true",
         help="Include the original source paragraph beneath each edited paragraph in the output EPUB",
+    )
+    parser.add_argument(
+        "--update-language",
+        action="store_true",
+        help="Update OPF <dc:language> metadata in the output EPUB to match --language",
     )
     parser.add_argument(
         "--tui",
@@ -189,6 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_chunk_tokens=args.max_chunk_tokens,
             style_guide=cli_style_guide,
             profile=args.profile,
+            preset=args.preset,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -301,6 +312,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     glossary=glossary_entries,
                     resume=args.resume,
                     bilingual=args.bilingual,
+                    target_language_metadata=config.target_language if args.update_language else None,
                 )
                 pipeline.run(book, args.initial, args.final)
                 clients = [editor]

@@ -22,6 +22,49 @@ DEFAULT_INTENSITY: EditIntensity = "balanced"
 
 
 @dataclass(frozen=True)
+class ProviderPreset:
+    """Built-in OpenAI-compatible provider endpoint preset."""
+
+    name: str
+    base_url: str
+    default_api_key: str
+    default_model: str
+    description: str
+
+
+PROVIDER_PRESETS: dict[str, ProviderPreset] = {
+    "lm-studio": ProviderPreset(
+        "lm-studio", DEFAULT_BASE_URL, DEFAULT_API_KEY, DEFAULT_MODEL, "Local LM Studio server"
+    ),
+    "ollama": ProviderPreset(
+        "ollama", "http://localhost:11434/v1", "ollama", "llama3.2", "Local Ollama OpenAI-compatible server"
+    ),
+    "vllm": ProviderPreset(
+        "vllm", "http://localhost:8000/v1", "vllm", "default", "Local vLLM OpenAI-compatible server"
+    ),
+    "openai": ProviderPreset("openai", "https://api.openai.com/v1", "", "gpt-4.1-mini", "OpenAI Chat Completions API"),
+    "openrouter": ProviderPreset(
+        "openrouter", "https://openrouter.ai/api/v1", "", "openai/gpt-4.1-mini", "OpenRouter model gateway"
+    ),
+    "deepseek": ProviderPreset(
+        "deepseek", "https://api.deepseek.com/v1", "", "deepseek-chat", "DeepSeek OpenAI-compatible API"
+    ),
+    "groq": ProviderPreset(
+        "groq", "https://api.groq.com/openai/v1", "", "llama-3.3-70b-versatile", "Groq fast inference API"
+    ),
+}
+
+
+def resolve_provider_preset(name: str) -> ProviderPreset:
+    """Look up a built-in provider preset by name (case-insensitive)."""
+    key = name.strip().lower()
+    if key not in PROVIDER_PRESETS:
+        allowed = ", ".join(sorted(PROVIDER_PRESETS))
+        raise ValueError(f"Unknown provider preset {name!r}; expected one of: {allowed}")
+    return PROVIDER_PRESETS[key]
+
+
+@dataclass(frozen=True)
 class Config:
     """Application settings."""
 
@@ -219,6 +262,7 @@ def load_config(
     max_chunk_tokens: int | None = None,
     style_guide: str | None = None,
     profile: str | None = None,
+    preset: str | None = None,
     config_file: Path | None = None,
 ) -> Config:
     """Resolve CLI values, process environment variables, stored config, and role defaults."""
@@ -232,8 +276,11 @@ def load_config(
     else:
         stored = base_stored
 
+    resolved_preset = resolve_provider_preset(preset) if preset else None
+
     editor_url = (
         editor[0]
+        or (resolved_preset.base_url if resolved_preset is not None else "")
         or _env("EDITOR_BASE_URL")
         or _env("LLM_BASE_URL")
         or _stored_str(stored, "editor_base_url")
@@ -244,10 +291,16 @@ def load_config(
         or _env("EDITOR_API_KEY")
         or _env("LLM_API_KEY")
         or _stored_str(stored, "editor_api_key")
+        or (resolved_preset.default_api_key if resolved_preset is not None else "")
         or DEFAULT_API_KEY
     )
     editor_model = (
-        editor[2] or _env("EDITOR_MODEL") or _env("LLM_MODEL") or _stored_str(stored, "editor_model") or DEFAULT_MODEL
+        editor[2]
+        or _env("EDITOR_MODEL")
+        or _env("LLM_MODEL")
+        or _stored_str(stored, "editor_model")
+        or (resolved_preset.default_model if resolved_preset is not None else "")
+        or DEFAULT_MODEL
     )
 
     reviewer_url = reviewer[0] or _env("REVIEWER_BASE_URL") or _stored_str(stored, "reviewer_base_url") or editor_url

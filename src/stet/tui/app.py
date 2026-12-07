@@ -18,7 +18,16 @@ from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
-from stet.config import config_path, delete_profile, list_profiles, load_config, load_style_guide, save_profile
+from stet.config import (
+    PROVIDER_PRESETS,
+    config_path,
+    delete_profile,
+    list_profiles,
+    load_config,
+    load_style_guide,
+    resolve_provider_preset,
+    save_profile,
+)
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
@@ -45,9 +54,11 @@ SLASH_COMMANDS = [
     "/glossary",
     "/style",
     "/profile",
+    "/preset",
     "/estimate",
     "/report",
     "/diff",
+    "/retry",
     "/test",
     "/run",
     "/cancel",
@@ -481,9 +492,11 @@ class StetApp(App[int]):
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
                     "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
                     "  [cyan]/profile[/] [list|use|save|rm] Manage named configuration profiles\n"
+                    "  [cyan]/preset[/] [list|<name>]  Apply a built-in provider preset (ollama, openai, ...)\n"
                     "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
                     "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
+                    "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
                     "  [cyan]/run[/]                   Start processing the selected book\n"
@@ -577,12 +590,16 @@ class StetApp(App[int]):
                 self._handle_style_command(args)
             elif cmd == "/profile":
                 self._handle_profile_command(args)
+            elif cmd == "/preset":
+                self._handle_preset_command(args)
             elif cmd == "/estimate":
                 self._handle_estimate_command()
             elif cmd == "/report":
                 self._handle_report_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
+            elif cmd == "/retry":
+                self._start_chapter_retry(args)
             elif cmd == "/save":
                 saved = self.state.save()
                 self._write_log(f"[green]Saved configuration to[/] {saved}")
@@ -698,6 +715,23 @@ class StetApp(App[int]):
         else:
             self._write_log("Usage: /profile [list | use <name> | save <name> | rm <name>]")
 
+    def _handle_preset_command(self, args: list[str]) -> None:
+        if not args or args[0].lower() == "list":
+            lines = [f"  [cyan]{p.name}[/] — {p.base_url} ({p.description})" for p in PROVIDER_PRESETS.values()]
+            self._write_log("[bold]Provider presets:[/]\n" + "\n".join(lines))
+            return
+        preset = resolve_provider_preset(args[0])
+        self.state.editor_base_url = preset.base_url
+        if preset.default_api_key:
+            self.state.editor_api_key = preset.default_api_key
+        if preset.default_model:
+            self.state.editor_model = preset.default_model
+        self._refresh_ui()
+        note = " Set your API key with ^K (/model)." if not preset.default_api_key else ""
+        self._write_log(
+            f"[green]Applied preset {preset.name}[/] ({preset.base_url}, model {preset.default_model}).{note}"
+        )
+
     def _handle_estimate_command(self) -> None:
         if self.state.book_path is None:
             self._write_log("[red]No book selected. Use /book or ^B first.[/]")
@@ -742,6 +776,68 @@ class StetApp(App[int]):
             raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
         self._write_log(f"[cyan]Generating diff preview for chapter {index:02d}...[/]")
         self._diff_preview_worker(index)
+
+    def _start_chapter_retry(self, args: list[str]) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot retry a chapter while a run is in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        if not args:
+            self._write_log("Usage: /retry <chapter_index> [custom feedback]")
+            return
+        index = int(args[0])
+        if not (0 <= index < self.state.chapter_count):
+            raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
+        feedback = " ".join(args[1:]).strip()
+        self._write_log(f"[cyan]Retrying chapter {index:02d}...[/]")
+        self._retry_chapter_worker(index, feedback)
+
+    @work(thread=True)
+    def _retry_chapter_worker(self, index: int, feedback: str) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            chapter = book.chapters[index]
+            with self._client_factory(
+                self.state.editor_base_url,
+                self.state.editor_api_key,
+                self.state.editor_model,
+                temperature=self.state.editor_temperature,
+                language=self.state.target_language,
+                intensity=self.state.edit_intensity,
+                glossary=self.state.glossary or None,
+                style_guide=self.state.style_guide or None,
+            ) as editor:
+                service = CorrectionService(
+                    editor,
+                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                )
+                if feedback:
+                    service.correct_with_feedback(chapter, feedback)
+                else:
+                    service.correct(chapter)
+            if len(chapter.corrected) != len(chapter.paragraphs):
+                self.call_from_thread(
+                    self._write_log,
+                    f"[yellow]Retry for chapter {index:02d} returned {len(chapter.corrected)}/{len(chapter.paragraphs)} "
+                    "paragraphs; output not updated.[/]",
+                )
+                return
+            repo = EpubRepository()
+            dest = repo.output_path(book, self.state.output_dir)
+            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
+            self.call_from_thread(self._write_log, f"[bold green]Updated chapter {index:02d} in {dest}[/]")
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]Chapter retry failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]Chapter retry error: {exc}[/]")
 
     @work(thread=True)
     def _diff_preview_worker(self, index: int) -> None:

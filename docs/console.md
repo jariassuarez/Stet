@@ -46,9 +46,11 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/glossary [add\|rm\|scan\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`) or scan the book for recurring proper nouns |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
+| `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`) |
 | `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and minimum model requests |
 | `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a Markdown/JSON file |
 | `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |
+| `/retry <chapter> [feedback]` | Re-edit a single chapter with optional custom feedback and update the output EPUB |
 | `/test` | Verify that each configured endpoint and API key works and check whether the configured model is listed |
 | `/save` | Persist current settings to `~/.config/stet/config.json` |
 | `/run` | Start processing the selected book |

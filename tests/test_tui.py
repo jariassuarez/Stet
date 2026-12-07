@@ -560,3 +560,30 @@ def test_tui_estimate_command_runs_without_calling_llm(tmp_path, minimal_epub_pa
             assert not (tmp_path / "out" / "minimal.epub").exists()
 
     asyncio.run(scenario())
+
+
+def test_tui_preset_and_retry_commands(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/preset ollama"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.editor_base_url == "http://localhost:11434/v1"
+
+            cmd.value = '/retry 0 "keep dialogue concise"'
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (out_dir / "minimal.epub").is_file()
+
+    asyncio.run(scenario())
