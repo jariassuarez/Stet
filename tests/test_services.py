@@ -120,3 +120,30 @@ def test_fidelity_preserves_detailed_issue(mocker):
     llm.check_fidelity.return_value = issue
 
     assert ReviewService(llm).check_fidelity(Chapter(["Original"])) is issue
+
+
+def test_review_service_randomized_order_swaps_and_flips_verdict(mocker):
+    import random
+
+    mock_reviewer = mocker.MagicMock()
+    mock_reviewer.review.return_value = ReviewVerdict(
+        better="TEXT_A",
+        reasoning="First text is smoother.",
+        text_a_quality="Good",
+        text_b_quality="Stiff",
+        comparison="A is better.",
+        recommendation="Fix B.",
+    )
+    rng = mocker.MagicMock(spec=random.Random)
+    rng.random.return_value = 0.1  # triggers swap: (edited, original)
+
+    service = ReviewService(mock_reviewer, randomize_order=True, rng=rng)
+    chapter = Chapter(["orig"], "ch.xhtml")
+    chapter.corrected = ["edited"]
+
+    verdict = service.review(chapter)
+
+    mock_reviewer.review.assert_called_once_with("edited", "orig")
+    assert verdict.better == "TEXT_B"
+    assert verdict.text_a_quality == "Stiff"
+    assert verdict.text_b_quality == "Good"

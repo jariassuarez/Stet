@@ -347,13 +347,15 @@ class StetApp(App[int]):
                     )
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(editor),
-                    ReviewService(reviewer, fidelity),
+                    ReviewService(reviewer, fidelity, randomize_order=True),
                     repository,
                     max_workers=self.state.max_workers,
                     opinion=self.state.opinion,
                     fidelity=self.state.fidelity,
                     output_dir=self.state.output_dir,
                     fresh_copy=not self.state.no_copy,
+                    intensity=self.state.edit_intensity,
+                    enable_guards=True,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
                     cancel_event=self._cancel_event,
                 )

@@ -209,13 +209,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             pipeline = BookCorrectionPipeline(
                 CorrectionService(editor),
-                ReviewService(reviewer, fidelity),
+                ReviewService(reviewer, fidelity, randomize_order=True),
                 repository,
                 max_workers=config.default_max_workers,
                 opinion=use_opinion,
                 fidelity=use_fidelity,
                 output_dir=output,
                 fresh_copy=not args.no_copy,
+                intensity=config.edit_intensity,
+                enable_guards=True,
             )
             pipeline.run(book, args.initial, args.final)
 

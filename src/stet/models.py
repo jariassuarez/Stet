@@ -17,6 +17,14 @@ class FidelityCheck(BaseModel):
     has_issues: bool = Field(
         description="Whether the corrected text has factual changes, omissions, or name alterations compared to the original"
     )
+    issue_type: Literal["none", "omission", "addition", "name_or_number", "concept_drift", "tone_shift"] = Field(
+        default="none",
+        description="Primary category of fidelity issue, or 'none' if has_issues is false.",
+    )
+    flagged_paragraphs: list[int] = Field(
+        default_factory=list,
+        description="Zero-based paragraph indices where fidelity issues occurred, or empty if none.",
+    )
     issues: str = Field(description="Terse description, max 15 words. No bullet points. Empty if has_issues is false.")
     recommendation: str = Field(
         description="Actionable advice for the editor on how to fix the problems. Max 20 words."

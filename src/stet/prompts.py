@@ -80,9 +80,11 @@ def build_fidelity_prompt(language: str = "English") -> str:
     """Build the fidelity-check system prompt for the requested target language."""
     target = validate_language(language)
     return (
-        f"Check if the edited {target} text deleted any relevant sentences or changed any names/numbers/facts from the original. "
+        f"Check if the edited {target} text deleted relevant sentences, invented new details, "
+        "changed names/numbers/facts, or drifted in core concepts or tone from the original. "
         "Editor notes and watermarks are not relevant to the story. "
-        "Return has_issues=false unless you find a concrete deletion or rename. "
+        "Return has_issues=false and issue_type='none' unless you find a concrete omission, addition, rename, or concept drift. "
+        "When has_issues=true, set issue_type and list the affected 0-based paragraph indices in flagged_paragraphs. "
         "The issues field must be empty or a single sentence under 12 words. No lists. "
         "The recommendation field must give actionable advice to the editor on how to fix the problem. Max 20 words."
     )

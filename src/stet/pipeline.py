@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from stet.domain import Book, Chapter
+from stet.guards import check_paragraph_guards
+from stet.prompts import EditIntensity
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import estimate_tokens
@@ -62,6 +64,9 @@ class BookCorrectionPipeline:
         output_dir: str = "",
         *,
         fresh_copy: bool = False,
+        intensity: EditIntensity = "balanced",
+        enable_guards: bool = False,
+        glossary: dict[str, str] | None = None,
         on_event: Callable[[PipelineEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> None:
@@ -75,6 +80,9 @@ class BookCorrectionPipeline:
         self._fidelity = fidelity
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
+        self._intensity = intensity
+        self._enable_guards = enable_guards
+        self._glossary = glossary
         self._on_event = on_event
         self._cancel_event = cancel_event
 
@@ -105,6 +113,15 @@ class BookCorrectionPipeline:
             return "Return the chapter text with its original paragraphs."
         if len(chapter.corrected) != len(chapter.paragraphs):
             return "Return one result per input paragraph, using an empty string for a removed watermark."
+        if self._enable_guards:
+            guard_feedback = check_paragraph_guards(
+                chapter.paragraphs,
+                chapter.corrected,
+                intensity=self._intensity,
+                glossary=self._glossary,
+            )
+            if guard_feedback is not None:
+                return guard_feedback
         if self._opinion:
             self._emit(
                 PipelineEvent(
@@ -135,7 +152,11 @@ class BookCorrectionPipeline:
             )
             fidelity = self._review.check_fidelity(chapter)
             if fidelity.has_issues:
-                return fidelity.recommendation or fidelity.issues
+                base = fidelity.recommendation or fidelity.issues
+                if fidelity.flagged_paragraphs:
+                    indices_str = ", ".join(str(i) for i in fidelity.flagged_paragraphs)
+                    return f"Focus on paragraph(s) {indices_str}: {base}"
+                return base
         return None
 
     def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> tuple[PipelineStage, int]:
