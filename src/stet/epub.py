@@ -248,19 +248,34 @@ class ChapterHtmlSerializer:
             if bilingual and replacement.strip() and original.strip() != replacement.strip():
                 bilingual_insertions.append((slots, original))
 
+        last_anchor: dict[etree._Element, etree._Element] = {}
         for slots, original in bilingual_insertions:
-            ChapterHtmlSerializer._insert_bilingual_source(slots, original)
+            ChapterHtmlSerializer._insert_bilingual_source(slots, original, last_anchor)
         return document.render()
 
     @staticmethod
-    def _insert_bilingual_source(slots: list[TextSlot], original: str) -> None:
+    def _insert_bilingual_source(
+        slots: list[TextSlot], original: str, last_anchor: dict[etree._Element, etree._Element]
+    ) -> None:
         anchor: etree._Element | None = slots[0].element
+        body_fallback: etree._Element | None = None
         while anchor is not None and isinstance(anchor.tag, str):
             local = etree.QName(anchor).localname.lower()
             if local in ChapterExtractor.BLOCK_TAGS and local not in {"body", "html"}:
                 break
+            if local == "body":
+                body_fallback = anchor
+                anchor = None
+                break
             anchor = anchor.getparent()
         if anchor is None:
+            if body_fallback is None:
+                return
+            ns = etree.QName(body_fallback).namespace if isinstance(body_fallback.tag, str) else None
+            tag = f"{{{ns}}}p" if ns else "p"
+            source_el = etree.Element(tag, {"class": "stet-source"})
+            source_el.text = original
+            body_fallback.append(source_el)
             return
         parent = anchor.getparent()
         if parent is None:
@@ -269,8 +284,10 @@ class ChapterHtmlSerializer:
         tag = f"{{{ns}}}p" if ns else "p"
         source_el = etree.Element(tag, {"class": "stet-source"})
         source_el.text = original
-        insert_at = list(parent).index(anchor) + 1
+        target = last_anchor.get(anchor, anchor)
+        insert_at = list(parent).index(target) + 1
         parent.insert(insert_at, source_el)
+        last_anchor[anchor] = source_el
 
     @staticmethod
     def _replace_slots(slots: list[TextSlot], text: str, replacement: str) -> None:
@@ -403,7 +420,9 @@ class EpubParser:
             if spine:
                 directory = posixpath.dirname(opf_path)
                 ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
-                return list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
+                resolved = list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
+                if resolved:
+                    return resolved
 
         logger.debug("No usable spine found, sorting HTML documents by filename")
         return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path))

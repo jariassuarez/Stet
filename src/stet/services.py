@@ -2,6 +2,7 @@
 
 import logging
 import random
+import re
 
 from stet.chunking import chunk_paragraph_ranges, format_chunk_with_context
 from stet.domain import Chapter
@@ -9,6 +10,19 @@ from stet.llm import LLMClient
 from stet.models import FidelityCheck, ReviewVerdict
 
 logger = logging.getLogger(__name__)
+
+_TEXT_LABEL_RE = re.compile(r"\b(TEXT)([ _])([AB])\b", re.IGNORECASE)
+
+
+def _swap_text_labels(text: str) -> str:
+    """Swap TEXT A / TEXT B references after reversing review input order."""
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix, sep, label = match.group(1), match.group(2), match.group(3)
+        swapped = ("B" if label == "A" else "A") if label.isupper() else ("b" if label == "a" else "a")
+        return f"{prefix}{sep}{swapped}"
+
+    return _TEXT_LABEL_RE.sub(_replace, text)
 
 
 class CorrectionService:
@@ -83,8 +97,13 @@ class CorrectionService:
             if can_target and not any(start <= idx < end for idx in flagged):
                 merged.extend(chapter.corrected[start:end])
             else:
+                local_flagged = sorted(idx - start for idx in flagged if start <= idx < end)
+                chunk_feedback = feedback
+                if start > 0 and (end - start) > 1 and local_flagged:
+                    local_str = ", ".join(str(i) for i in local_flagged)
+                    chunk_feedback = f"(In this chunk, focus on 0-based paragraph(s) {local_str}.) {feedback}"
                 merged.extend(
-                    self._llm.correct_with_feedback(self._format_chunk(chapter.paragraphs, start, end), feedback)
+                    self._llm.correct_with_feedback(self._format_chunk(chapter.paragraphs, start, end), chunk_feedback)
                 )
         chapter.corrected = merged
 
@@ -124,10 +143,10 @@ class ReviewService:
             return ReviewVerdict(
                 text_a_quality=verdict.text_b_quality,
                 text_b_quality=verdict.text_a_quality,
-                comparison=verdict.comparison,
+                comparison=_swap_text_labels(verdict.comparison),
                 better="TEXT_B" if verdict.better == "TEXT_A" else "TEXT_A",
-                reasoning=verdict.reasoning,
-                recommendation=verdict.recommendation,
+                reasoning=_swap_text_labels(verdict.reasoning),
+                recommendation=_swap_text_labels(verdict.recommendation),
             )
         return self._reviewer_llm.review(text_a, text_b)
 

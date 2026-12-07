@@ -1,5 +1,6 @@
 """Shared LLM client lifecycle and error formatting helpers for the Stet TUI."""
 
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ def open_editor_client(
         "temperature": state.editor_temperature,
         "language": state.target_language,
         "intensity": state.edit_intensity,
+        "structured_output": state.structured_output,
     }
     if include_editing_context:
         kwargs["glossary"] = state.glossary or None
@@ -57,7 +59,12 @@ def open_editor_client(
 
 
 @contextmanager
-def open_role_clients(client_factory: ClientFactory, state: SessionState) -> Iterator[RoleClients]:
+def open_role_clients(
+    client_factory: ClientFactory,
+    state: SessionState,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Iterator[RoleClients]:
     """Open editor, reviewer, and fidelity clients under a single ExitStack."""
     rev_url, rev_key, rev_model, rev_temp = state.effective_reviewer()
     fid_url, fid_key, fid_model, fid_temp = state.effective_fidelity()
@@ -66,7 +73,10 @@ def open_role_clients(client_factory: ClientFactory, state: SessionState) -> Ite
         "intensity": state.edit_intensity,
         "glossary": state.glossary or None,
         "style_guide": state.style_guide or None,
+        "structured_output": state.structured_output,
     }
+    if cancel_event is not None:
+        common_kwargs["cancel_event"] = cancel_event
     with ExitStack() as stack:
         editor = stack.enter_context(
             client_factory(

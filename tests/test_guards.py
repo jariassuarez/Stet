@@ -47,3 +47,25 @@ def test_guards_enforce_glossary_terms():
     feedback = check_paragraph_guards(orig, edited, intensity="balanced", glossary={"Kurogane": "Kurogane"})
     assert feedback is not None
     assert "Kurogane" in feedback
+
+
+def test_guards_accept_localized_numbers_word_boundary_glossary_and_latin_translation():
+    # Localized number formatting (1,000 -> 1.000, 3.5 -> 3,5)
+    assert (
+        check_paragraph_guards(["He paid 1,000 coins and 3.5 silver."], ["He paid 1.000 coins and 3,5 silver."]) is None
+    )
+
+    # Glossary term "Art" must not false-positive on "started"
+    assert (
+        check_paragraph_guards(
+            ["He started walking down the quiet road at dusk."],
+            ["He started walking down the quiet road at dusk."],
+            glossary={"Art": "Arte"},
+        )
+        is None
+    )
+
+    # Cross-language English -> Spanish translation should not trip Latin similarity floor
+    en = ["It was a dark and stormy night in 1924, and the wind howled through the trees."]
+    es = ["Fue una noche oscura y tormentosa en 1924, y el viento aullaba entre los árboles."]
+    assert check_paragraph_guards(en, es, intensity="light") is None

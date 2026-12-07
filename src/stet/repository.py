@@ -92,7 +92,7 @@ class EpubRepository:
             if current.namelist() != source.namelist():
                 raise ValueError("Output EPUB archive entries differ from the source EPUB")
 
-            opf_path = EpubParser.find_opf_archive_path(source) if lang_code else None
+            opf_path = EpubParser.find_opf_archive_path(source)
             mutable_paths = {chapter.source_path for chapter in book.chapters}
             if opf_path is not None:
                 mutable_paths.add(opf_path)
