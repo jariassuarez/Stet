@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from stet.chunking import DEFAULT_MAX_CHUNK_TOKENS
 from stet.prompts import EditIntensity, validate_intensity, validate_language
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
@@ -43,6 +44,7 @@ class Config:
     edit_intensity: EditIntensity = DEFAULT_INTENSITY
     opinion: bool = True
     fidelity: bool = True
+    max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS
 
 
 def config_dir() -> Path:
@@ -156,6 +158,7 @@ def load_config(
     fidelity_temperature: float | None = None,
     target_language: str | None = None,
     edit_intensity: str | None = None,
+    max_chunk_tokens: int | None = None,
     config_file: Path | None = None,
 ) -> Config:
     """Resolve CLI values, process environment variables, stored config, and role defaults."""
@@ -239,6 +242,23 @@ def load_config(
     input_path = _env("INPUT_PATH") or _stored_str(stored, "input_path") or DEFAULT_INPUT_PATH
     output_path = _env("OUTPUT_PATH") or _stored_str(stored, "output_path") or DEFAULT_OUTPUT_PATH
 
+    if max_chunk_tokens is None:
+        env_chunk = os.environ.get("MAX_CHUNK_TOKENS")
+        if env_chunk:
+            try:
+                max_chunk_tokens = int(env_chunk)
+            except ValueError as exc:
+                raise ValueError("MAX_CHUNK_TOKENS must be a non-negative integer") from exc
+        elif "max_chunk_tokens" in stored and stored["max_chunk_tokens"] is not None:
+            raw_chunk = stored["max_chunk_tokens"]
+            if isinstance(raw_chunk, bool) or not isinstance(raw_chunk, int):
+                raise ValueError("max_chunk_tokens in config must be a non-negative integer")
+            max_chunk_tokens = raw_chunk
+        else:
+            max_chunk_tokens = DEFAULT_MAX_CHUNK_TOKENS
+    if max_chunk_tokens < 0:
+        raise ValueError("Maximum chunk tokens must be 0 or greater")
+
     return Config(
         editor_base_url=editor_url,
         editor_api_key=editor_key,
@@ -259,4 +279,5 @@ def load_config(
         edit_intensity=resolved_intensity,
         opinion=_resolve_bool(stored, "opinion", True),
         fidelity=_resolve_bool(stored, "fidelity", True),
+        max_chunk_tokens=max_chunk_tokens,
     )

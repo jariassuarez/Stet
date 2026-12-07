@@ -66,6 +66,7 @@ class SessionState:
     fidelity: bool
     books_dir: str
     output_dir: str
+    max_chunk_tokens: int = 3000
     book_path: Path | None = None
     chapter_count: int = 0
     chapter_paths: list[str] = field(default_factory=list)
@@ -121,6 +122,7 @@ class SessionState:
             fidelity=config.fidelity if fidelity is None else fidelity,
             books_dir=str(input_path) if input_path and input_path.is_dir() else config.input_path,
             output_dir=str(output_dir) if output_dir is not None else config.output_path,
+            max_chunk_tokens=config.max_chunk_tokens,
             initial=initial,
             final=final,
             no_copy=no_copy,
@@ -189,6 +191,7 @@ class SessionState:
             "fidelity": self.fidelity,
             "input_path": self.books_dir,
             "output_path": self.output_dir,
+            "max_chunk_tokens": self.max_chunk_tokens,
         }
         if not self.reviewer_inherit:
             data["reviewer_base_url"] = self.reviewer_base_url

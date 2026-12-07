@@ -3,6 +3,7 @@
 import logging
 import random
 
+from stet.chunking import chunk_paragraphs
 from stet.domain import Chapter
 from stet.llm import LLMClient
 from stet.models import FidelityCheck, ReviewVerdict
@@ -13,20 +14,40 @@ logger = logging.getLogger(__name__)
 class CorrectionService:
     """Applies LLM correction to a chapter."""
 
-    def __init__(self, llm: LLMClient) -> None:
-        """Initialize with an LLM client."""
+    def __init__(self, llm: LLMClient, *, max_chunk_tokens: int | None = None) -> None:
+        """Initialize with an LLM client and optional token-based chapter chunking."""
         self._llm = llm
+        self._max_chunk_tokens = max_chunk_tokens
+
+    def _chunks(self, chapter: Chapter) -> list[list[str]]:
+        if self._max_chunk_tokens is None or not chapter.paragraphs:
+            return [chapter.paragraphs]
+        return chunk_paragraphs(chapter.paragraphs, max_tokens=self._max_chunk_tokens)
 
     def correct(self, chapter: Chapter) -> None:
         """Correct a chapter in-place using the LLM."""
         logger.debug("Correcting chapter %s (%d paragraphs)", chapter.source_path, len(chapter.paragraphs))
-        chapter.corrected = self._llm.correct("\n\n".join(chapter.paragraphs))
+        chunks = self._chunks(chapter)
+        if len(chunks) == 1:
+            chapter.corrected = self._llm.correct("\n\n".join(chunks[0]))
+        else:
+            merged: list[str] = []
+            for chunk in chunks:
+                merged.extend(self._llm.correct("\n\n".join(chunk)))
+            chapter.corrected = merged
         logger.debug("Correction produced %d paragraph(s)", len(chapter.corrected))
 
     def correct_with_feedback(self, chapter: Chapter, feedback: str) -> None:
         """Apply reviewer feedback using the editor model."""
-        original = "\n\n".join(chapter.paragraphs)
-        chapter.corrected = self._llm.correct_with_feedback(original, feedback)
+        chunks = self._chunks(chapter)
+        if len(chunks) == 1:
+            original = "\n\n".join(chunks[0])
+            chapter.corrected = self._llm.correct_with_feedback(original, feedback)
+        else:
+            merged: list[str] = []
+            for chunk in chunks:
+                merged.extend(self._llm.correct_with_feedback("\n\n".join(chunk), feedback))
+            chapter.corrected = merged
 
 
 class ReviewService:

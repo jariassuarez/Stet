@@ -71,6 +71,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--initial", type=int, default=0, help="First chapter index, inclusive (default: 0)")
     parser.add_argument("--final", type=int, default=0, help="Stop before this chapter index (0 = through the end)")
     parser.add_argument("--max-workers", type=int, help="Maximum parallel chapters")
+    parser.add_argument(
+        "--max-chunk-tokens",
+        type=int,
+        help="Maximum estimated input tokens per chapter chunk (0 disables chunking)",
+    )
     parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
     parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
@@ -139,6 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fidelity_temperature=args.fidelity_temperature,
             target_language=args.language,
             edit_intensity=args.intensity,
+            max_chunk_tokens=args.max_chunk_tokens,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -208,7 +214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 )
             pipeline = BookCorrectionPipeline(
-                CorrectionService(editor),
+                CorrectionService(editor, max_chunk_tokens=config.max_chunk_tokens or None),
                 ReviewService(reviewer, fidelity, randomize_order=True),
                 repository,
                 max_workers=config.default_max_workers,

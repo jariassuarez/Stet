@@ -346,7 +346,7 @@ class StetApp(App[int]):
                         )
                     )
                 pipeline = BookCorrectionPipeline(
-                    CorrectionService(editor),
+                    CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None),
                     ReviewService(reviewer, fidelity, randomize_order=True),
                     repository,
                     max_workers=self.state.max_workers,
