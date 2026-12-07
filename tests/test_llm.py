@@ -323,3 +323,98 @@ def test_list_models_returns_sorted_unique_ids(mocker):
         max_retries=0,
         timeout=10.0,
     )
+
+
+def test_openai_client_tracks_token_usage(mocker):
+    from stet.llm import TokenUsage
+
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp1 = MagicMock()
+    resp1.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["p1"]), content=None))
+    ]
+    resp1.usage = MagicMock(prompt_tokens=120, completion_tokens=80, total_tokens=200)
+
+    resp2 = MagicMock()
+    resp2.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["p2"]), content=None))
+    ]
+    resp2.usage = MagicMock(prompt_tokens=50, completion_tokens=40, total_tokens=90)
+
+    mock_openai.return_value.chat.completions.parse.side_effect = [resp1, resp2]
+
+    client = OpenAILLMClient("http://test", "key", "m")
+    client.correct("one")
+    client.correct("two")
+
+    snap = client.usage_snapshot()
+    assert snap == TokenUsage(prompt_tokens=170, completion_tokens=120, total_tokens=290, requests=2)
+    combined = TokenUsage.combine(
+        [snap, TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15, requests=1)]
+    )
+    assert combined == TokenUsage(prompt_tokens=180, completion_tokens=125, total_tokens=305, requests=3)
+
+
+def test_retry_api_call_honors_retry_after_header(mocker):
+    sleep_mock = mocker.patch("stet.llm.time.sleep")
+    response = MagicMock()
+    response.status_code = 429
+    response.headers = {"Retry-After": "7"}
+    rate_err = RateLimitError("rate limited", response=response, body=None)
+
+    calls = 0
+
+    @retry_api_call(max_retries=3)
+    def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise rate_err
+        return "ok"
+
+    assert flaky() == "ok"
+    sleep_mock.assert_called_once_with(7.0)
+
+
+def test_openai_client_unstructured_fallback_strips_code_fences(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [MagicMock(message=MagicMock(refusal=None, content='```json\n{"paragraphs": ["clean"]}\n```'))]
+    resp.usage = MagicMock(prompt_tokens=20, completion_tokens=10, total_tokens=30)
+    mock_openai.return_value.chat.completions.create.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", structured_output=False)
+    result = client.correct("raw")
+
+    assert result == ["clean"]
+    mock_openai.return_value.chat.completions.create.assert_called_once()
+    mock_openai.return_value.chat.completions.parse.assert_not_called()
+    assert client.usage_snapshot().total_tokens == 30
+
+
+def test_openai_client_extract_glossary(mocker):
+    from stet.models import GlossaryEntry, GlossaryExtraction
+
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                refusal=None,
+                parsed=GlossaryExtraction(
+                    entries=[
+                        GlossaryEntry(source="黒鉄", target="Kurogane"),
+                        GlossaryEntry(source="  ", target="Blank"),
+                        GlossaryEntry(source="Muramasa", target="Muramasa"),
+                    ]
+                ),
+                content=None,
+            )
+        )
+    ]
+    resp.usage = None
+    mock_openai.return_value.chat.completions.parse.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", language="English")
+    extracted = client.extract_glossary("黒鉄 drew Muramasa.")
+    assert extracted == {"黒鉄": "Kurogane", "Muramasa": "Muramasa"}

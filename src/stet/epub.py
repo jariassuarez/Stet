@@ -22,6 +22,70 @@ from stet.utils import natural_sort_key
 
 logger = logging.getLogger(__name__)
 
+_LANGUAGE_CODES: dict[str, str] = {
+    "arabic": "ar",
+    "chinese": "zh",
+    "czech": "cs",
+    "danish": "da",
+    "dutch": "nl",
+    "english": "en",
+    "finnish": "fi",
+    "french": "fr",
+    "german": "de",
+    "greek": "el",
+    "hebrew": "he",
+    "hindi": "hi",
+    "hungarian": "hu",
+    "indonesian": "id",
+    "italian": "it",
+    "japanese": "ja",
+    "korean": "ko",
+    "norwegian": "no",
+    "polish": "pl",
+    "portuguese": "pt",
+    "romanian": "ro",
+    "russian": "ru",
+    "spanish": "es",
+    "swedish": "sv",
+    "thai": "th",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "vietnamese": "vi",
+}
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+
+
+def language_to_bcp47(language: str) -> str | None:
+    """Map a common language name or 2-letter ISO code to a BCP-47 tag, or None if unknown."""
+    cleaned = language.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in _LANGUAGE_CODES:
+        return _LANGUAGE_CODES[cleaned]
+    if len(cleaned) == 2 and cleaned.isalpha():
+        return cleaned
+    return None
+
+
+def update_opf_language(opf_bytes: bytes, language_code: str) -> bytes:
+    """Update (or add) <dc:language> inside an OPF XML document."""
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    tree = etree.parse(BytesIO(opf_bytes), parser)
+    root = tree.getroot()
+    if root is None:
+        return opf_bytes
+    lang_el = root.find(f".//{{{_DC_NS}}}language")
+    if lang_el is not None:
+        lang_el.text = language_code
+    else:
+        metadata = root.find(".//{*}metadata")
+        if metadata is None:
+            return opf_bytes
+        created = etree.SubElement(metadata, f"{{{_DC_NS}}}language")
+        created.text = language_code
+    encoding = tree.docinfo.encoding or "UTF-8"
+    return cast(bytes, etree.tostring(tree, encoding=encoding, method="xml", xml_declaration=True))
+
 
 @dataclass(frozen=True)
 class TextSlot:
@@ -163,7 +227,7 @@ class ChapterHtmlSerializer:
         )
 
     @staticmethod
-    def update(content: bytes, chapter: Chapter) -> bytes:
+    def update(content: bytes, chapter: Chapter, *, bilingual: bool = False) -> bytes:
         """Replace editable text in an existing document, preserving its elements."""
         if not chapter.corrected or chapter.corrected == chapter.paragraphs:
             return content
@@ -173,6 +237,7 @@ class ChapterHtmlSerializer:
         if len(paragraphs) != len(chapter.corrected):
             raise ValueError(f"Correction has a different paragraph count for {chapter.source_path}")
 
+        bilingual_insertions: list[tuple[list[TextSlot], str]] = []
         for (original, slots), replacement in zip(paragraphs, chapter.corrected, strict=True):
             if original == replacement:
                 continue
@@ -180,7 +245,32 @@ class ChapterHtmlSerializer:
             leading = raw[: len(raw) - len(raw.lstrip())]
             trailing = raw[len(raw.rstrip()) :]
             ChapterHtmlSerializer._replace_slots(slots, raw, leading + replacement + trailing)
+            if bilingual and replacement.strip() and original.strip() != replacement.strip():
+                bilingual_insertions.append((slots, original))
+
+        for slots, original in bilingual_insertions:
+            ChapterHtmlSerializer._insert_bilingual_source(slots, original)
         return document.render()
+
+    @staticmethod
+    def _insert_bilingual_source(slots: list[TextSlot], original: str) -> None:
+        anchor: etree._Element | None = slots[0].element
+        while anchor is not None and isinstance(anchor.tag, str):
+            local = etree.QName(anchor).localname.lower()
+            if local in ChapterExtractor.BLOCK_TAGS and local not in {"body", "html"}:
+                break
+            anchor = anchor.getparent()
+        if anchor is None:
+            return
+        parent = anchor.getparent()
+        if parent is None:
+            return
+        ns = etree.QName(anchor).namespace if isinstance(anchor.tag, str) else None
+        tag = f"{{{ns}}}p" if ns else "p"
+        source_el = etree.Element(tag, {"class": "stet-source"})
+        source_el.text = original
+        insert_at = list(parent).index(anchor) + 1
+        parent.insert(insert_at, source_el)
 
     @staticmethod
     def _replace_slots(slots: list[TextSlot], text: str, replacement: str) -> None:
@@ -289,23 +379,31 @@ class EpubParser:
             return None
         return path
 
+    @classmethod
+    def find_opf_archive_path(cls, archive: zipfile.ZipFile) -> str | None:
+        """Locate the OPF package entry inside an open EPUB archive."""
+        entries = {item.filename for item in archive.infolist() if not item.is_dir()}
+        if "META-INF/container.xml" not in entries:
+            return None
+        with archive.open("META-INF/container.xml") as container:
+            rootfile = cls._find_opf_path(container)
+        opf_path = rootfile if rootfile is not None and rootfile in entries else cls._archive_path(rootfile or "")
+        return opf_path if opf_path is not None and opf_path in entries else None
+
     def _chapter_paths(self, archive: zipfile.ZipFile) -> list[str]:
         names = [item.filename for item in archive.infolist() if not item.is_dir()]
         entries = set(names)
         if len(entries) != len(names):
             raise ValueError("EPUB contains duplicate archive entries")
         candidates = {name for name in entries if name.lower().endswith((".html", ".htm", ".xhtml"))}
-        if "META-INF/container.xml" in entries:
-            with archive.open("META-INF/container.xml") as container:
-                rootfile = self._find_opf_path(container)
-            opf_path = rootfile if rootfile is not None and rootfile in entries else self._archive_path(rootfile or "")
-            if opf_path is not None and opf_path in entries:
-                with archive.open(opf_path) as opf:
-                    manifest, spine = self._parse_opf(opf)
-                if spine:
-                    directory = posixpath.dirname(opf_path)
-                    ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
-                    return list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
+        opf_path = self.find_opf_archive_path(archive)
+        if opf_path is not None:
+            with archive.open(opf_path) as opf:
+                manifest, spine = self._parse_opf(opf)
+            if spine:
+                directory = posixpath.dirname(opf_path)
+                ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
+                return list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
 
         logger.debug("No usable spine found, sorting HTML documents by filename")
         return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path))

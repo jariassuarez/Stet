@@ -123,3 +123,20 @@ def test_update_restores_rejected_chapter_and_retains_unselected_edit(tmp_path, 
         first, second = [chapter.source_path for chapter in book.chapters]
         assert archive.read(first) == source.read(first)
         assert archive.read(second) == previous_second
+
+
+def test_replace_chapters_updates_opf_language_metadata(tmp_path, minimal_epub_path):
+    from stet.epub import EpubParser
+
+    repository = EpubRepository()
+    book = EpubParser().parse(minimal_epub_path)
+    book.chapters[0].corrected = ["Editado.", *book.chapters[0].paragraphs[1:]]
+    output_dir = str(tmp_path / "out")
+
+    repository.replace_chapters(book, [0], output_dir, fresh_copy=True, target_language="Spanish")
+    dest = repository.output_path(book, output_dir)
+    with zipfile.ZipFile(dest) as archive:
+        opf_path = EpubParser.find_opf_archive_path(archive)
+        assert opf_path is not None
+        opf_text = archive.read(opf_path).decode("utf-8")
+        assert ">es<" in opf_text

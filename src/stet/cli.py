@@ -12,12 +12,14 @@ from pathlib import Path
 from lxml.etree import LxmlError
 from openai import OpenAIError
 
-from stet.config import Config, load_config
+from stet.chunking import DEFAULT_CHUNK_OVERLAP
+from stet.config import PROVIDER_PRESETS, Config, load_config, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import load_glossary
-from stet.llm import OpenAILLMClient
+from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES
+from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import natural_sort_key
@@ -25,13 +27,18 @@ from stet.utils import natural_sort_key
 logger = logging.getLogger(__name__)
 
 
-def _select_book(directory: Path) -> Path:
+def _discover_books(directory: Path) -> list[Path]:
     books = sorted(
         (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
         key=lambda path: (natural_sort_key(path.name), path.name),
     )
     if not books:
         raise ValueError(f"No EPUB files in {directory}")
+    return books
+
+
+def _select_book(directory: Path) -> Path:
+    books = _discover_books(directory)
     if len(books) == 1:
         return books[0]
 
@@ -88,6 +95,48 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--glossary", type=Path, help="JSON glossary file ({source: target}) for consistent terms")
     parser.add_argument(
+        "--style-guide",
+        type=Path,
+        help="Text or Markdown file with custom style rules for the editor and reviewers",
+    )
+    parser.add_argument("--profile", help="Named configuration profile stored in config.json")
+    parser.add_argument(
+        "--preset",
+        choices=sorted(PROVIDER_PRESETS),
+        help="Built-in OpenAI-compatible provider preset (sets base URL and default model)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Estimate chapters, chunks, tokens, and requests without calling any model or writing output",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="Write a post-run audit report to this path (.json for JSON, otherwise Markdown)",
+    )
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="Process all EPUB files in the input directory sequentially",
+    )
+    parser.add_argument(
+        "--bilingual",
+        action="store_true",
+        help="Include the original source paragraph beneath each edited paragraph in the output EPUB",
+    )
+    parser.add_argument(
+        "--update-language",
+        action="store_true",
+        help="Update OPF <dc:language> metadata in the output EPUB to match --language",
+    )
+    parser.add_argument(
+        "--structured-output",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use OpenAI JSON Schema structured outputs (pass --no-structured-output for plain JSON fallback)",
+    )
+    parser.add_argument(
         "--tui",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -142,6 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.getLogger(dependency).setLevel(logging.WARNING)
 
     try:
+        cli_style_guide = load_style_guide(args.style_guide) if args.style_guide is not None else None
         config = load_config(
             editor=(args.base_url, args.api_key, args.model),
             reviewer=(args.reviewer_base_url, args.reviewer_api_key, args.reviewer_model),
@@ -153,6 +203,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_language=args.language,
             edit_intensity=args.intensity,
             max_chunk_tokens=args.max_chunk_tokens,
+            style_guide=cli_style_guide,
+            profile=args.profile,
+            preset=args.preset,
         )
 
         if _should_launch_tui(raw_argv, args.tui):
@@ -169,79 +222,139 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
+        use_structured = config.structured_output if args.structured_output is None else args.structured_output
         glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path
-        if source.is_dir():
-            source = _select_book(source)
-        if not source.is_file() or source.suffix.lower() != ".epub":
-            raise ValueError(f"Input is not an EPUB file or directory: {source}")
-        book = EpubParser().parse(str(source))
-        if not book.chapters:
-            raise ValueError(f"No editable HTML chapters in {source}")
-        BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
+        if args.batch:
+            if not source.is_dir():
+                raise ValueError(f"--batch requires an input directory containing EPUB files: {source}")
+            sources = _discover_books(source)
+        else:
+            if source.is_dir():
+                source = _select_book(source)
+            if not source.is_file() or source.suffix.lower() != ".epub":
+                raise ValueError(f"Input is not an EPUB file or directory: {source}")
+            sources = [source]
 
         repository = EpubRepository()
-        destination = repository.output_path(book, output)
-        if args.no_copy and not destination.is_file():
-            raise FileNotFoundError(f"Output EPUB not found: {destination}")
+        style_guide = config.style_guide or None
+        chunk_limit = config.max_chunk_tokens or None
 
-        with ExitStack() as stack:
-            editor = stack.enter_context(
-                OpenAILLMClient(
-                    config.editor_base_url,
-                    config.editor_api_key,
-                    config.editor_model,
-                    temperature=config.editor_temperature,
-                    language=config.target_language,
+        for book_source in sources:
+            book = EpubParser().parse(str(book_source))
+            if not book.chapters:
+                raise ValueError(f"No editable HTML chapters in {book_source}")
+            BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
+
+            if args.dry_run:
+                estimate = estimate_book_run(
+                    book,
+                    args.initial,
+                    args.final,
+                    max_chunk_tokens=chunk_limit,
+                    opinion=use_opinion,
+                    fidelity=use_fidelity,
+                )
+                print(format_run_estimate(estimate))
+                continue
+
+            destination = repository.output_path(book, output)
+            if args.no_copy and not destination.is_file():
+                raise FileNotFoundError(f"Output EPUB not found: {destination}")
+
+            with ExitStack() as stack:
+                editor = stack.enter_context(
+                    OpenAILLMClient(
+                        config.editor_base_url,
+                        config.editor_api_key,
+                        config.editor_model,
+                        temperature=config.editor_temperature,
+                        language=config.target_language,
+                        intensity=config.edit_intensity,
+                        glossary=glossary_entries,
+                        style_guide=style_guide,
+                        structured_output=use_structured,
+                    )
+                )
+                reviewer = editor
+                fidelity = editor
+                if use_opinion:
+                    reviewer = stack.enter_context(
+                        OpenAILLMClient(
+                            config.reviewer_base_url,
+                            config.reviewer_api_key,
+                            config.reviewer_model,
+                            temperature=config.reviewer_temperature,
+                            language=config.target_language,
+                            intensity=config.edit_intensity,
+                            glossary=glossary_entries,
+                            style_guide=style_guide,
+                            structured_output=use_structured,
+                        )
+                    )
+                if use_fidelity:
+                    fidelity = stack.enter_context(
+                        OpenAILLMClient(
+                            config.fidelity_base_url,
+                            config.fidelity_api_key,
+                            config.fidelity_model,
+                            temperature=config.fidelity_temperature,
+                            language=config.target_language,
+                            intensity=config.edit_intensity,
+                            glossary=glossary_entries,
+                            style_guide=style_guide,
+                            structured_output=use_structured,
+                        )
+                    )
+                pipeline = BookCorrectionPipeline(
+                    CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
+                    ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
+                    repository,
+                    max_workers=config.default_max_workers,
+                    opinion=use_opinion,
+                    fidelity=use_fidelity,
+                    output_dir=output,
+                    fresh_copy=not args.no_copy,
                     intensity=config.edit_intensity,
+                    enable_guards=True,
                     glossary=glossary_entries,
+                    resume=args.resume,
+                    bilingual=args.bilingual,
+                    target_language_metadata=config.target_language if args.update_language else None,
                 )
-            )
-            reviewer = editor
-            fidelity = editor
-            if use_opinion:
-                reviewer = stack.enter_context(
-                    OpenAILLMClient(
-                        config.reviewer_base_url,
-                        config.reviewer_api_key,
-                        config.reviewer_model,
-                        temperature=config.reviewer_temperature,
-                        language=config.target_language,
-                        intensity=config.edit_intensity,
-                        glossary=glossary_entries,
-                    )
+                pipeline.run(book, args.initial, args.final)
+                clients = [editor]
+                if reviewer is not editor:
+                    clients.append(reviewer)
+                if fidelity is not editor and fidelity is not reviewer:
+                    clients.append(fidelity)
+                usage = TokenUsage.combine(
+                    client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
                 )
-            if use_fidelity:
-                fidelity = stack.enter_context(
-                    OpenAILLMClient(
-                        config.fidelity_base_url,
-                        config.fidelity_api_key,
-                        config.fidelity_model,
-                        temperature=config.fidelity_temperature,
-                        language=config.target_language,
-                        intensity=config.edit_intensity,
-                        glossary=glossary_entries,
-                    )
-                )
-            pipeline = BookCorrectionPipeline(
-                CorrectionService(editor, max_chunk_tokens=config.max_chunk_tokens or None),
-                ReviewService(reviewer, fidelity, randomize_order=True),
-                repository,
-                max_workers=config.default_max_workers,
-                opinion=use_opinion,
-                fidelity=use_fidelity,
-                output_dir=output,
-                fresh_copy=not args.no_copy,
-                intensity=config.edit_intensity,
-                enable_guards=True,
-                glossary=glossary_entries,
-                resume=args.resume,
-            )
-            pipeline.run(book, args.initial, args.final)
 
-        logger.info("Saved %s", destination)
+            if usage.requests or usage.total_tokens:
+                logger.info(
+                    "API usage: %d request(s), %d prompt + %d completion = %d total tokens",
+                    usage.requests,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
+                )
+            if args.report is not None and pipeline.last_report is not None:
+                report_target = (
+                    args.report / f"{book_source.stem}.md"
+                    if args.report.is_dir()
+                    else (
+                        args.report.with_name(f"{book_source.stem}-{args.report.name}")
+                        if len(sources) > 1
+                        else args.report
+                    )
+                )
+                saved_report = write_report(pipeline.last_report.with_usage(usage), report_target)
+                logger.info("Saved report %s", saved_report)
+            logger.info("Saved %s", destination)
         return 0
     except OpenAIError as exc:
         # Remote error bodies can contain request data or credentials.

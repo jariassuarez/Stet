@@ -43,3 +43,15 @@ def test_invalid_intensity_or_empty_language_rejected():
         build_editor_prompt(intensity="extreme")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="language"):
         build_editor_prompt(language="   ")
+
+
+def test_prompts_incorporate_style_guide():
+    guide = "Use British English spelling. Keep Japanese honorifics (-san, -kun)."
+    editor = build_editor_prompt(style_guide=guide)
+    review = build_review_prompt(style_guide=guide)
+    fidelity = build_fidelity_prompt(style_guide=guide)
+
+    assert guide in editor
+    assert guide in review
+    assert guide in fidelity
+    assert build_editor_prompt(style_guide="   ") == SYSTEM_PROMPT

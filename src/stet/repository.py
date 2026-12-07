@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from stet.domain import Book
-from stet.epub import ChapterHtmlSerializer
+from stet.epub import ChapterHtmlSerializer, EpubParser, language_to_bcp47, update_opf_language
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,14 @@ class EpubRepository:
         self.replace_chapters(book, [chapter_index], output_dir)
 
     def replace_chapters(
-        self, book: Book, chapter_indices: Iterable[int], output_dir: str, *, fresh_copy: bool = False
+        self,
+        book: Book,
+        chapter_indices: Iterable[int],
+        output_dir: str,
+        *,
+        fresh_copy: bool = False,
+        bilingual: bool = False,
+        target_language: str | None = None,
     ) -> None:
         """Apply selected chapter decisions together, including restoring rejected edits."""
         destination = self.output_path(book, output_dir)
@@ -70,6 +77,7 @@ class EpubRepository:
                 self.save_copy(book, output_dir)
             return
         destination.parent.mkdir(parents=True, exist_ok=True)
+        lang_code = language_to_bcp47(target_language) if target_language else None
 
         with (
             temporary_output(destination) as temporary,
@@ -84,21 +92,26 @@ class EpubRepository:
             if current.namelist() != source.namelist():
                 raise ValueError("Output EPUB archive entries differ from the source EPUB")
 
-            chapter_paths = {chapter.source_path for chapter in book.chapters}
+            opf_path = EpubParser.find_opf_archive_path(source) if lang_code else None
+            mutable_paths = {chapter.source_path for chapter in book.chapters}
+            if opf_path is not None:
+                mutable_paths.add(opf_path)
             for entry in current.infolist():
-                if entry.filename not in chapter_paths and entry.CRC != source.getinfo(entry.filename).CRC:
+                if entry.filename not in mutable_paths and entry.CRC != source.getinfo(entry.filename).CRC:
                     raise ValueError(f"Output EPUB contains changed book resources: {entry.filename}")
 
             updated.comment = current.comment
             for entry in current.infolist():
                 chapter = chapters.get(entry.filename)
-                if chapter is None:
+                if chapter is not None:
+                    content = ChapterHtmlSerializer.update(source.read(entry.filename), chapter, bilingual=bilingual)
+                    updated.writestr(copy(entry), content)
+                elif opf_path is not None and lang_code is not None and entry.filename == opf_path:
+                    updated.writestr(copy(entry), update_opf_language(source.read(entry.filename), lang_code))
+                else:
                     with (
                         current.open(entry) as original,
                         updated.open(copy(entry), "w", force_zip64=entry.file_size > zipfile.ZIP64_LIMIT) as new_entry,
                     ):
                         shutil.copyfileobj(original, new_entry)
-                else:
-                    content = ChapterHtmlSerializer.update(source.read(entry.filename), chapter)
-                    updated.writestr(copy(entry), content)
             shutil.copymode(baseline, temporary)

@@ -17,13 +17,24 @@ from textual.containers import Horizontal, Vertical
 from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
-from stet.config import config_path
+from stet.chunking import DEFAULT_CHUNK_OVERLAP
+from stet.config import (
+    PROVIDER_PRESETS,
+    config_path,
+    delete_profile,
+    list_profiles,
+    load_config,
+    load_style_guide,
+    resolve_provider_preset,
+    save_profile,
+)
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
 from stet.guards import check_paragraph_guards
-from stet.llm import OpenAILLMClient, list_models
+from stet.llm import OpenAILLMClient, TokenUsage, list_models
 from stet.pipeline import BookCorrectionPipeline, PipelineCancelledError, PipelineEvent
 from stet.prompts import validate_intensity, validate_language
+from stet.report import RunReport, estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.tui.modals import BookSelectModal, DiffPreviewModal, ModelConfigModal, ModelFetcher, OptionsModal
@@ -41,7 +52,13 @@ SLASH_COMMANDS = [
     "/opinion",
     "/fidelity",
     "/glossary",
+    "/style",
+    "/profile",
+    "/preset",
+    "/estimate",
+    "/report",
     "/diff",
+    "/retry",
     "/test",
     "/run",
     "/cancel",
@@ -88,6 +105,7 @@ class StetApp(App[int]):
         self._cancel_event: threading.Event | None = None
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
+        self._last_report: RunReport | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -315,6 +333,7 @@ class StetApp(App[int]):
             fid_url, fid_key, fid_model, fid_temp = self.state.effective_fidelity()
 
             with ExitStack() as stack:
+                style_guide = self.state.style_guide or None
                 editor = stack.enter_context(
                     self._client_factory(
                         self.state.editor_base_url,
@@ -324,6 +343,7 @@ class StetApp(App[int]):
                         language=self.state.target_language,
                         intensity=self.state.edit_intensity,
                         glossary=self.state.glossary or None,
+                        style_guide=style_guide,
                     )
                 )
                 reviewer = editor
@@ -338,6 +358,7 @@ class StetApp(App[int]):
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
                             glossary=self.state.glossary or None,
+                            style_guide=style_guide,
                         )
                     )
                 if self.state.fidelity:
@@ -350,11 +371,13 @@ class StetApp(App[int]):
                             language=self.state.target_language,
                             intensity=self.state.edit_intensity,
                             glossary=self.state.glossary or None,
+                            style_guide=style_guide,
                         )
                     )
+                chunk_limit = self.state.max_chunk_tokens or None
                 pipeline = BookCorrectionPipeline(
-                    CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None),
-                    ReviewService(reviewer, fidelity, randomize_order=True),
+                    CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
+                    ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
                     repository,
                     max_workers=self.state.max_workers,
                     opinion=self.state.opinion,
@@ -369,7 +392,22 @@ class StetApp(App[int]):
                     cancel_event=self._cancel_event,
                 )
                 pipeline.run(book, self.state.initial, self.state.final)
-            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]")
+                clients = [editor]
+                if reviewer is not editor:
+                    clients.append(reviewer)
+                if fidelity is not editor and fidelity is not reviewer:
+                    clients.append(fidelity)
+                usage = TokenUsage.combine(
+                    client.usage_snapshot() for client in clients if hasattr(client, "usage_snapshot")
+                )
+                if pipeline.last_report is not None:
+                    self._last_report = pipeline.last_report.with_usage(usage)
+            usage_suffix = (
+                f" ({usage.total_tokens:,} tokens across {usage.requests:,} request(s))"
+                if (usage.total_tokens or usage.requests)
+                else ""
+            )
+            self.call_from_thread(self._on_run_finished, f"[bold green]Saved {destination}[/]{usage_suffix}")
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
         except OpenAIError as exc:
@@ -452,7 +490,13 @@ class StetApp(App[int]):
                     "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
                     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
                     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
+                    "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
+                    "  [cyan]/profile[/] [list|use|save|rm] Manage named configuration profiles\n"
+                    "  [cyan]/preset[/] [list|<name>]  Apply a built-in provider preset (ollama, openai, ...)\n"
+                    "  [cyan]/estimate[/]              Estimate chunks, tokens, and requests (dry run)\n"
+                    "  [cyan]/report[/] [path]         Show last run summary or export to Markdown/JSON\n"
                     "  [cyan]/diff[/] [chapter]        Preview before/after edits for one chapter\n"
+                    "  [cyan]/retry[/] <chapter> [note] Re-edit one chapter with optional custom feedback\n"
                     "  [cyan]/test[/]                  Test configured endpoint(s) & API key(s)\n"
                     "  [cyan]/save[/]                  Save settings to ~/.config/stet/config.json\n"
                     "  [cyan]/run[/]                   Start processing the selected book\n"
@@ -542,8 +586,20 @@ class StetApp(App[int]):
                     self._write_log(f"[green]Fidelity check:[/] {'on' if self.state.fidelity else 'off'}")
             elif cmd == "/glossary":
                 self._handle_glossary_command(args)
+            elif cmd == "/style":
+                self._handle_style_command(args)
+            elif cmd == "/profile":
+                self._handle_profile_command(args)
+            elif cmd == "/preset":
+                self._handle_preset_command(args)
+            elif cmd == "/estimate":
+                self._handle_estimate_command()
+            elif cmd == "/report":
+                self._handle_report_command(args)
             elif cmd == "/diff":
                 self._start_diff_preview(args)
+            elif cmd == "/retry":
+                self._start_chapter_retry(args)
             elif cmd == "/save":
                 saved = self.state.save()
                 self._write_log(f"[green]Saved configuration to[/] {saved}")
@@ -597,6 +653,10 @@ class StetApp(App[int]):
             if self.state.book_path is None:
                 self._write_log("[red]Select a book first (/book).[/]")
                 return
+            if "--ai" in rest:
+                self._write_log("[cyan]Scanning book excerpt with AI for glossary terms...[/]")
+                self._ai_glossary_scan_worker()
+                return
             book = EpubParser().parse(str(self.state.book_path))
             all_paragraphs = [p for ch in book.chapters for p in ch.paragraphs]
             candidates = extract_glossary_candidates(all_paragraphs, min_count=2, limit=25)
@@ -605,7 +665,155 @@ class StetApp(App[int]):
             else:
                 self._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
         else:
-            self._write_log("Usage: /glossary [add Source=Target | rm Source | scan | clear]")
+            self._write_log("Usage: /glossary [add Source=Target | rm Source | scan [--ai] | clear]")
+
+    @work(thread=True)
+    def _ai_glossary_scan_worker(self) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            sample_parts: list[str] = []
+            char_budget = 12_000
+            used = 0
+            for ch in book.chapters:
+                for para in ch.paragraphs:
+                    if used + len(para) > char_budget and sample_parts:
+                        break
+                    sample_parts.append(para)
+                    used += len(para)
+                if used >= char_budget:
+                    break
+            if not sample_parts:
+                self.call_from_thread(self._write_log, "[dim]No text found to scan.[/]")
+                return
+            with self._client_factory(
+                self.state.editor_base_url,
+                self.state.editor_api_key,
+                self.state.editor_model,
+                temperature=self.state.editor_temperature,
+                language=self.state.target_language,
+                intensity=self.state.edit_intensity,
+            ) as client:
+                proposed = client.extract_glossary("\n\n".join(sample_parts))
+            added: list[str] = []
+            for src, dst in proposed.items():
+                if src not in self.state.glossary:
+                    self.state.glossary[src] = dst
+                    added.append(f"{src} -> {dst}")
+            if added:
+                self.state.save_book_glossary()
+                self.call_from_thread(self._write_log, "[green]AI glossary added:[/] " + ", ".join(added))
+            else:
+                self.call_from_thread(self._write_log, "[dim]AI scan found no new glossary terms.[/]")
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]AI glossary scan failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]AI glossary scan error: {exc}[/]")
+
+    def _handle_style_command(self, args: list[str]) -> None:
+        if not args:
+            if not self.state.style_guide:
+                self._write_log("[dim]No style guide set. Use /style <rules>, /style file <path>, or /style clear.[/]")
+            else:
+                self._write_log(f"[bold]Style guide:[/]\n{self.state.style_guide}")
+            return
+        action = args[0].lower()
+        if action == "clear":
+            self.state.style_guide = ""
+            self._write_log("[green]Style guide cleared.[/]")
+        elif action == "file" and len(args) >= 2:
+            path = Path(" ".join(args[1:]))
+            self.state.style_guide = load_style_guide(path)
+            self._write_log(f"[green]Loaded style guide from[/] {path}")
+        else:
+            self.state.style_guide = " ".join(args).strip()
+            self._write_log("[green]Style guide updated.[/]")
+
+    def _handle_profile_command(self, args: list[str]) -> None:
+        if not args or args[0].lower() == "list":
+            names = list_profiles()
+            if not names:
+                self._write_log("[dim]No saved profiles. Use /profile save <name> to create one.[/]")
+            else:
+                self._write_log("[bold]Profiles:[/] " + ", ".join(names))
+            return
+        action = args[0].lower()
+        name = " ".join(args[1:]).strip()
+        if action == "save" and name:
+            save_profile(name, self.state.to_stored_dict())
+            self._write_log(f"[green]Saved profile[/] {name}")
+        elif action == "use" and name:
+            cfg = load_config(profile=name)
+            self.state = SessionState.from_config(
+                cfg,
+                input_path=self.state.book_path,
+                output_dir=Path(self.state.output_dir),
+                initial=self.state.initial,
+                final=self.state.final,
+                no_copy=self.state.no_copy,
+            )
+            self._refresh_ui()
+            self._write_log(f"[green]Loaded profile[/] {name}")
+        elif action in ("rm", "delete", "del") and name:
+            if delete_profile(name):
+                self._write_log(f"[green]Deleted profile[/] {name}")
+            else:
+                self._write_log(f"[yellow]Profile not found:[/] {name}")
+        else:
+            self._write_log("Usage: /profile [list | use <name> | save <name> | rm <name>]")
+
+    def _handle_preset_command(self, args: list[str]) -> None:
+        if not args or args[0].lower() == "list":
+            lines = [f"  [cyan]{p.name}[/] — {p.base_url} ({p.description})" for p in PROVIDER_PRESETS.values()]
+            self._write_log("[bold]Provider presets:[/]\n" + "\n".join(lines))
+            return
+        preset = resolve_provider_preset(args[0])
+        self.state.editor_base_url = preset.base_url
+        if preset.default_api_key:
+            self.state.editor_api_key = preset.default_api_key
+        if preset.default_model:
+            self.state.editor_model = preset.default_model
+        self._refresh_ui()
+        note = " Set your API key with ^K (/model)." if not preset.default_api_key else ""
+        self._write_log(
+            f"[green]Applied preset {preset.name}[/] ({preset.base_url}, model {preset.default_model}).{note}"
+        )
+
+    def _handle_estimate_command(self) -> None:
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        book = EpubParser().parse(str(self.state.book_path))
+        estimate = estimate_book_run(
+            book,
+            self.state.initial,
+            self.state.final,
+            max_chunk_tokens=self.state.max_chunk_tokens or None,
+            opinion=self.state.opinion,
+            fidelity=self.state.fidelity,
+        )
+        self._write_log(f"[cyan]{format_run_estimate(estimate)}[/]")
+
+    def _handle_report_command(self, args: list[str]) -> None:
+        if self._last_report is None:
+            self._write_log("[dim]No completed run yet. Run /run first.[/]")
+            return
+        if args:
+            target = Path(" ".join(args))
+            saved = write_report(self._last_report, target)
+            self._write_log(f"[green]Saved run report to[/] {saved}")
+            return
+        rep = self._last_report
+        self._write_log(
+            f"[bold]Last run ({rep.book_name}):[/] "
+            f"{rep.accepted_count} accepted, {rep.kept_original_count} kept original, "
+            f"{rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
+            f"({rep.usage.total_tokens:,} tokens / {rep.usage.requests:,} requests)."
+        )
 
     def _start_diff_preview(self, args: list[str]) -> None:
         if self._pipeline_running:
@@ -619,6 +827,68 @@ class StetApp(App[int]):
             raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
         self._write_log(f"[cyan]Generating diff preview for chapter {index:02d}...[/]")
         self._diff_preview_worker(index)
+
+    def _start_chapter_retry(self, args: list[str]) -> None:
+        if self._pipeline_running:
+            self._write_log("[yellow]Cannot retry a chapter while a run is in progress.[/]")
+            return
+        if self.state.book_path is None:
+            self._write_log("[red]No book selected. Use /book or ^B first.[/]")
+            return
+        if not args:
+            self._write_log("Usage: /retry <chapter_index> [custom feedback]")
+            return
+        index = int(args[0])
+        if not (0 <= index < self.state.chapter_count):
+            raise ValueError(f"Chapter index must be between 0 and {self.state.chapter_count - 1}")
+        feedback = " ".join(args[1:]).strip()
+        self._write_log(f"[cyan]Retrying chapter {index:02d}...[/]")
+        self._retry_chapter_worker(index, feedback)
+
+    @work(thread=True)
+    def _retry_chapter_worker(self, index: int, feedback: str) -> None:
+        assert self.state.book_path is not None
+        try:
+            book = EpubParser().parse(str(self.state.book_path))
+            chapter = book.chapters[index]
+            with self._client_factory(
+                self.state.editor_base_url,
+                self.state.editor_api_key,
+                self.state.editor_model,
+                temperature=self.state.editor_temperature,
+                language=self.state.target_language,
+                intensity=self.state.edit_intensity,
+                glossary=self.state.glossary or None,
+                style_guide=self.state.style_guide or None,
+            ) as editor:
+                service = CorrectionService(
+                    editor,
+                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                )
+                if feedback:
+                    service.correct_with_feedback(chapter, feedback)
+                else:
+                    service.correct(chapter)
+            if len(chapter.corrected) != len(chapter.paragraphs):
+                self.call_from_thread(
+                    self._write_log,
+                    f"[yellow]Retry for chapter {index:02d} returned {len(chapter.corrected)}/{len(chapter.paragraphs)} "
+                    "paragraphs; output not updated.[/]",
+                )
+                return
+            repo = EpubRepository()
+            dest = repo.output_path(book, self.state.output_dir)
+            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=not dest.is_file())
+            self.call_from_thread(self._write_log, f"[bold green]Updated chapter {index:02d} in {dest}[/]")
+        except OpenAIError as exc:
+            status = getattr(exc, "status_code", "n/a")
+            self.call_from_thread(
+                self._write_log,
+                f"[bold red]Chapter retry failed ({type(exc).__name__}, HTTP status {status})[/]",
+            )
+        except Exception as exc:
+            self.call_from_thread(self._write_log, f"[bold red]Chapter retry error: {exc}[/]")
 
     @work(thread=True)
     def _diff_preview_worker(self, index: int) -> None:
@@ -634,8 +904,13 @@ class StetApp(App[int]):
                 language=self.state.target_language,
                 intensity=self.state.edit_intensity,
                 glossary=self.state.glossary or None,
+                style_guide=self.state.style_guide or None,
             ) as editor:
-                service = CorrectionService(editor, max_chunk_tokens=self.state.max_chunk_tokens or None)
+                service = CorrectionService(
+                    editor,
+                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                )
                 service.correct(chapter)
             guard_note = check_paragraph_guards(
                 chapter.paragraphs,

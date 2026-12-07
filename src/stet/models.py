@@ -42,3 +42,16 @@ class ReviewVerdict(BaseModel):
     recommendation: str = Field(
         description="Actionable advice for the editor on how to improve the losing version. Max 20 words."
     )
+
+
+class GlossaryEntry(BaseModel):
+    """Single source-to-target terminology mapping proposed for a book glossary."""
+
+    source: str = Field(description="Original name, place, or recurring term as written in the source text")
+    target: str = Field(description="Canonical spelling or translation to use consistently in the target language")
+
+
+class GlossaryExtraction(BaseModel):
+    """Structured list of recurring proper nouns and terminology for a book glossary."""
+
+    entries: list[GlossaryEntry] = Field(default_factory=list)

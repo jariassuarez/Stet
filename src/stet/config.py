@@ -22,6 +22,49 @@ DEFAULT_INTENSITY: EditIntensity = "balanced"
 
 
 @dataclass(frozen=True)
+class ProviderPreset:
+    """Built-in OpenAI-compatible provider endpoint preset."""
+
+    name: str
+    base_url: str
+    default_api_key: str
+    default_model: str
+    description: str
+
+
+PROVIDER_PRESETS: dict[str, ProviderPreset] = {
+    "lm-studio": ProviderPreset(
+        "lm-studio", DEFAULT_BASE_URL, DEFAULT_API_KEY, DEFAULT_MODEL, "Local LM Studio server"
+    ),
+    "ollama": ProviderPreset(
+        "ollama", "http://localhost:11434/v1", "ollama", "llama3.2", "Local Ollama OpenAI-compatible server"
+    ),
+    "vllm": ProviderPreset(
+        "vllm", "http://localhost:8000/v1", "vllm", "default", "Local vLLM OpenAI-compatible server"
+    ),
+    "openai": ProviderPreset("openai", "https://api.openai.com/v1", "", "gpt-4.1-mini", "OpenAI Chat Completions API"),
+    "openrouter": ProviderPreset(
+        "openrouter", "https://openrouter.ai/api/v1", "", "openai/gpt-4.1-mini", "OpenRouter model gateway"
+    ),
+    "deepseek": ProviderPreset(
+        "deepseek", "https://api.deepseek.com/v1", "", "deepseek-chat", "DeepSeek OpenAI-compatible API"
+    ),
+    "groq": ProviderPreset(
+        "groq", "https://api.groq.com/openai/v1", "", "llama-3.3-70b-versatile", "Groq fast inference API"
+    ),
+}
+
+
+def resolve_provider_preset(name: str) -> ProviderPreset:
+    """Look up a built-in provider preset by name (case-insensitive)."""
+    key = name.strip().lower()
+    if key not in PROVIDER_PRESETS:
+        allowed = ", ".join(sorted(PROVIDER_PRESETS))
+        raise ValueError(f"Unknown provider preset {name!r}; expected one of: {allowed}")
+    return PROVIDER_PRESETS[key]
+
+
+@dataclass(frozen=True)
 class Config:
     """Application settings."""
 
@@ -45,6 +88,15 @@ class Config:
     opinion: bool = True
     fidelity: bool = True
     max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS
+    style_guide: str = ""
+    structured_output: bool = True
+
+
+def load_style_guide(path: Path) -> str:
+    """Read custom style-guide instructions from a UTF-8 text or Markdown file."""
+    if not path.is_file():
+        raise ValueError(f"Style guide file not found: {path}")
+    return path.read_text(encoding="utf-8").strip()
 
 
 def config_dir() -> Path:
@@ -93,6 +145,56 @@ def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
         tmp_path.unlink(missing_ok=True)
         raise
     return target
+
+
+def _validate_profile_name(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("Profile name must not be empty")
+    return cleaned
+
+
+def _profiles_map(stored: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = stored.get("profiles")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("profiles in config must be a JSON object")
+    result: dict[str, dict[str, Any]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, dict):
+            result[key] = dict(val)
+    return result
+
+
+def list_profiles(path: Path | None = None) -> list[str]:
+    """Return sorted names of saved configuration profiles."""
+    stored = load_stored_config(path)
+    return sorted(_profiles_map(stored))
+
+
+def save_profile(name: str, profile_data: dict[str, Any], path: Path | None = None) -> Path:
+    """Save or overwrite a named profile inside Stet's persistent config.json."""
+    key = _validate_profile_name(name)
+    stored = load_stored_config(path)
+    profiles = _profiles_map(stored)
+    cleaned = {k: v for k, v in profile_data.items() if k != "profiles"}
+    profiles[key] = cleaned
+    stored["profiles"] = profiles
+    return save_config(stored, path)
+
+
+def delete_profile(name: str, path: Path | None = None) -> bool:
+    """Delete a named profile from config.json. Returns True if it existed."""
+    key = _validate_profile_name(name)
+    stored = load_stored_config(path)
+    profiles = _profiles_map(stored)
+    if key not in profiles:
+        return False
+    del profiles[key]
+    stored["profiles"] = profiles
+    save_config(stored, path)
+    return True
 
 
 def _env(key: str, fallback: str = "") -> str:
@@ -159,13 +261,27 @@ def load_config(
     target_language: str | None = None,
     edit_intensity: str | None = None,
     max_chunk_tokens: int | None = None,
+    style_guide: str | None = None,
+    profile: str | None = None,
+    preset: str | None = None,
     config_file: Path | None = None,
 ) -> Config:
     """Resolve CLI values, process environment variables, stored config, and role defaults."""
-    stored = load_stored_config(config_file)
+    base_stored = load_stored_config(config_file)
+    resolved_profile = (profile or _env("STET_PROFILE")).strip()
+    if resolved_profile:
+        profiles = _profiles_map(base_stored)
+        if resolved_profile not in profiles:
+            raise ValueError(f"Unknown profile: {resolved_profile!r}")
+        stored = {**base_stored, **profiles[resolved_profile]}
+    else:
+        stored = base_stored
+
+    resolved_preset = resolve_provider_preset(preset) if preset else None
 
     editor_url = (
         editor[0]
+        or (resolved_preset.base_url if resolved_preset is not None else "")
         or _env("EDITOR_BASE_URL")
         or _env("LLM_BASE_URL")
         or _stored_str(stored, "editor_base_url")
@@ -176,10 +292,16 @@ def load_config(
         or _env("EDITOR_API_KEY")
         or _env("LLM_API_KEY")
         or _stored_str(stored, "editor_api_key")
+        or (resolved_preset.default_api_key if resolved_preset is not None else "")
         or DEFAULT_API_KEY
     )
     editor_model = (
-        editor[2] or _env("EDITOR_MODEL") or _env("LLM_MODEL") or _stored_str(stored, "editor_model") or DEFAULT_MODEL
+        editor[2]
+        or _env("EDITOR_MODEL")
+        or _env("LLM_MODEL")
+        or _stored_str(stored, "editor_model")
+        or (resolved_preset.default_model if resolved_preset is not None else "")
+        or DEFAULT_MODEL
     )
 
     reviewer_url = reviewer[0] or _env("REVIEWER_BASE_URL") or _stored_str(stored, "reviewer_base_url") or editor_url
@@ -259,6 +381,12 @@ def load_config(
     if max_chunk_tokens < 0:
         raise ValueError("Maximum chunk tokens must be 0 or greater")
 
+    resolved_style_guide = (
+        style_guide.strip()
+        if style_guide is not None and style_guide.strip()
+        else _env("STYLE_GUIDE").strip() or _stored_str(stored, "style_guide")
+    )
+
     return Config(
         editor_base_url=editor_url,
         editor_api_key=editor_key,
@@ -280,4 +408,6 @@ def load_config(
         opinion=_resolve_bool(stored, "opinion", True),
         fidelity=_resolve_bool(stored, "fidelity", True),
         max_chunk_tokens=max_chunk_tokens,
+        style_guide=resolved_style_guide,
+        structured_output=_resolve_bool(stored, "structured_output", True),
     )

@@ -510,3 +510,80 @@ def test_tui_diff_preview_opens_modal_without_writing_epub(tmp_path, minimal_epu
             assert not (out_dir / "minimal.epub").exists()
 
     asyncio.run(scenario())
+
+
+def test_tui_style_command_sets_loads_and_clears_style_guide(tmp_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    guide_file = tmp_path / "style.txt"
+    guide_file.write_text("Use em-dashes without spaces.", encoding="utf-8")
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/style Keep Japanese honorifics"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.style_guide == "Keep Japanese honorifics"
+            assert app.state.to_stored_dict()["style_guide"] == "Keep Japanese honorifics"
+
+            cmd.value = f"/style file {guide_file}"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.style_guide == "Use em-dashes without spaces."
+
+            cmd.value = "/style clear"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.style_guide == ""
+
+    asyncio.run(scenario())
+
+
+def test_tui_estimate_command_runs_without_calling_llm(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/estimate"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not (tmp_path / "out" / "minimal.epub").exists()
+
+    asyncio.run(scenario())
+
+
+def test_tui_preset_and_retry_commands(tmp_path, minimal_epub_path):
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        cfg = load_config()
+        state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/preset ollama"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.editor_base_url == "http://localhost:11434/v1"
+
+            cmd.value = '/retry 0 "keep dialogue concise"'
+            await pilot.press("enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert (out_dir / "minimal.epub").is_file()
+
+    asyncio.run(scenario())

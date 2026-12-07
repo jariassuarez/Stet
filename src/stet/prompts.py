@@ -61,11 +61,21 @@ def _glossary_suffix(glossary: dict[str, str] | None) -> str:
     return "\n\nGlossary (use these exact spellings/translations consistently):\n" + "\n".join(lines)
 
 
+def _style_guide_suffix(style_guide: str | None) -> str:
+    if not style_guide:
+        return ""
+    cleaned = style_guide.strip()
+    if not cleaned:
+        return ""
+    return f"\n\nStyle guide (follow these rules consistently):\n{cleaned}"
+
+
 def build_editor_prompt(
     language: str = "English",
     intensity: EditIntensity = "balanced",
     *,
     glossary: dict[str, str] | None = None,
+    style_guide: str | None = None,
 ) -> str:
     """Build the editor system prompt for the requested target language and intensity."""
     target = validate_language(language)
@@ -88,12 +98,19 @@ def build_editor_prompt(
         "- Do not alter markup, formatting structure, or whitespace\n"
         "- Remove intrusive watermarks that do not belong to the story. Return one entry per input paragraph and use an empty string when removal leaves a paragraph blank.\n"
         "- Output clean prose only — no bolding, no annotations\n"
-        "- Do not remove quotation marks from short standalone lines — these may represent internal thought or narration conventions from the source text."
+        "- Do not remove quotation marks from short standalone lines — these may represent internal thought or narration conventions from the source text.\n"
+        "- If a [Previous context] block is included, use it only for continuity and do not include it in your output paragraphs."
         f"{_glossary_suffix(glossary)}"
+        f"{_style_guide_suffix(style_guide)}"
     )
 
 
-def build_fidelity_prompt(language: str = "English", *, glossary: dict[str, str] | None = None) -> str:
+def build_fidelity_prompt(
+    language: str = "English",
+    *,
+    glossary: dict[str, str] | None = None,
+    style_guide: str | None = None,
+) -> str:
     """Build the fidelity-check system prompt for the requested target language."""
     target = validate_language(language)
     return (
@@ -105,10 +122,11 @@ def build_fidelity_prompt(language: str = "English", *, glossary: dict[str, str]
         "The issues field must be empty or a single sentence under 12 words. No lists. "
         "The recommendation field must give actionable advice to the editor on how to fix the problem. Max 20 words."
         f"{_glossary_suffix(glossary)}"
+        f"{_style_guide_suffix(style_guide)}"
     )
 
 
-def build_review_prompt(language: str = "English") -> str:
+def build_review_prompt(language: str = "English", *, style_guide: str | None = None) -> str:
     """Build the style-review system prompt for the requested target language."""
     target = validate_language(language)
     return (
@@ -123,6 +141,18 @@ def build_review_prompt(language: str = "English") -> str:
         "The 'better' field MUST be consistent with your analyses: if TEXT B is more fluent, natural, "
         "and polished, 'better' must be 'TEXT_B'. "
         "Also provide a recommendation: actionable advice for the editor on how to improve the losing version. Max 20 words."
+        f"{_style_guide_suffix(style_guide)}"
+    )
+
+
+def build_glossary_prompt(language: str = "English") -> str:
+    """Build the system prompt for extracting canonical glossary terms from a book sample."""
+    target = validate_language(language)
+    return (
+        "You extract recurring character names, places, factions, titles, and unique fictional terms from prose "
+        f"so they remain consistent when edited or translated into {target}. "
+        "Return up to 25 high-value entries with exact source text and canonical target spelling/translation. "
+        "Skip ordinary words and common nouns."
     )
 
 

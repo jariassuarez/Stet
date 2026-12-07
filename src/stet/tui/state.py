@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from stet.config import Config, save_config
+from stet.config import Config, load_stored_config, save_config
 from stet.epub import EpubParser
 from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
@@ -75,6 +75,7 @@ class SessionState:
     final: int = 0
     no_copy: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
+    style_guide: str = ""
 
     @classmethod
     def from_config(
@@ -125,6 +126,7 @@ class SessionState:
             books_dir=str(input_path) if input_path and input_path.is_dir() else config.input_path,
             output_dir=str(output_dir) if output_dir is not None else config.output_path,
             max_chunk_tokens=config.max_chunk_tokens,
+            style_guide=config.style_guide,
             initial=initial,
             final=final,
             no_copy=no_copy,
@@ -203,6 +205,8 @@ class SessionState:
             "output_path": self.output_dir,
             "max_chunk_tokens": self.max_chunk_tokens,
         }
+        if self.style_guide.strip():
+            data["style_guide"] = self.style_guide.strip()
         if not self.reviewer_inherit:
             data["reviewer_base_url"] = self.reviewer_base_url
             data["reviewer_api_key"] = self.reviewer_api_key
@@ -216,5 +220,10 @@ class SessionState:
         return data
 
     def save(self) -> Path:
-        """Persist current settings to ~/.config/stet/config.json."""
-        return save_config(self.to_stored_dict())
+        """Persist current settings to ~/.config/stet/config.json, preserving saved profiles."""
+        data = self.to_stored_dict()
+        with suppress(Exception):
+            existing = load_stored_config()
+            if isinstance(existing.get("profiles"), dict):
+                data["profiles"] = existing["profiles"]
+        return save_config(data)

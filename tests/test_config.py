@@ -208,3 +208,74 @@ def test_rejects_nonpositive_or_malformed_worker_settings(monkeypatch):
         load_config()
     with pytest.raises(ValueError, match="at least 1"):
         load_config(max_workers=0)
+
+
+def test_style_guide_file_and_precedence(tmp_path, monkeypatch):
+    from stet.config import load_style_guide
+
+    guide_file = tmp_path / "style.md"
+    guide_file.write_text("  Use British English.\nKeep honorifics.  \n", encoding="utf-8")
+    assert load_style_guide(guide_file) == "Use British English.\nKeep honorifics."
+
+    with pytest.raises(ValueError, match="Style guide"):
+        load_style_guide(tmp_path / "missing.md")
+
+    save_config({"style_guide": "From config"})
+    assert load_config().style_guide == "From config"
+
+    monkeypatch.setenv("STYLE_GUIDE", "From env")
+    assert load_config().style_guide == "From env"
+
+    assert load_config(style_guide="From CLI").style_guide == "From CLI"
+
+
+def test_named_profiles_save_list_load_precedence_and_delete(monkeypatch):
+    from stet.config import delete_profile, list_profiles, save_profile
+
+    save_config({"editor_model": "base-model", "target_language": "English"})
+    save_profile("jp-en", {"editor_model": "gpt-4.1", "target_language": "English", "edit_intensity": "deep"})
+    save_profile("es-light", {"target_language": "Spanish", "edit_intensity": "light"})
+
+    assert list_profiles() == ["es-light", "jp-en"]
+
+    cfg = load_config(profile="jp-en")
+    assert cfg.editor_model == "gpt-4.1"
+    assert cfg.edit_intensity == "deep"
+
+    # Env and CLI still override profile
+    monkeypatch.setenv("STET_PROFILE", "es-light")
+    monkeypatch.setenv("TARGET_LANGUAGE", "French")
+    cfg_env = load_config()
+    assert cfg_env.target_language == "French"
+    assert cfg_env.edit_intensity == "light"
+    assert cfg_env.editor_model == "base-model"
+
+    with pytest.raises(ValueError, match="Unknown profile"):
+        load_config(profile="nonexistent")
+
+    assert delete_profile("jp-en") is True
+    assert delete_profile("jp-en") is False
+    assert list_profiles() == ["es-light"]
+
+
+def test_provider_presets_resolve_and_apply_in_load_config(monkeypatch):
+    from stet.config import PROVIDER_PRESETS, resolve_provider_preset
+
+    assert "ollama" in PROVIDER_PRESETS
+    assert "openai" in PROVIDER_PRESETS
+    preset = resolve_provider_preset("OLLAMA")
+    assert preset.base_url == "http://localhost:11434/v1"
+
+    with pytest.raises(ValueError, match="Unknown provider preset"):
+        resolve_provider_preset("does-not-exist")
+
+    cfg = load_config(preset="ollama")
+    assert cfg.editor_base_url == "http://localhost:11434/v1"
+    assert cfg.editor_api_key == "ollama"
+
+    # Explicit CLI base URL and env API key still win over preset
+    monkeypatch.setenv("EDITOR_API_KEY", "sk-live-secret")
+    cfg_cloud = load_config(preset="openai", editor=(None, None, "gpt-4.1"))
+    assert cfg_cloud.editor_base_url == "https://api.openai.com/v1"
+    assert cfg_cloud.editor_api_key == "sk-live-secret"
+    assert cfg_cloud.editor_model == "gpt-4.1"

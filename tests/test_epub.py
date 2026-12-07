@@ -230,3 +230,43 @@ def test_spine_resolves_escaped_paths_and_skips_duplicate_and_navigation_entries
 def test_empty_legacy_html_is_an_empty_chapter():
     chapter = ChapterExtractor.from_bytes(b"", "empty.html", "empty.html")
     assert chapter.paragraphs == []
+
+
+def test_bilingual_serializer_keeps_source_paragraph_after_edited_paragraph():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<p>Original first.</p><p>Unchanged second.</p>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    chapter.corrected = ["Edited first.", "Unchanged second."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True).decode("utf-8")
+    assert "Edited first." in rendered
+    assert 'class="stet-source"' in rendered
+    assert "Original first." in rendered
+    assert rendered.index("Edited first.") < rendered.index("Original first.")
+    # Unchanged paragraph should not be duplicated as a source block
+    assert rendered.count("Unchanged second.") == 1
+
+
+def test_language_to_bcp47_and_update_opf_language():
+    from stet.epub import language_to_bcp47, update_opf_language
+
+    assert language_to_bcp47("Spanish") == "es"
+    assert language_to_bcp47("English") == "en"
+    assert language_to_bcp47("ja") == "ja"
+    assert language_to_bcp47("Klingon-Custom-99") is None
+
+    opf = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+        b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        b"<dc:title>Book</dc:title>"
+        b"<dc:language>ja</dc:language>"
+        b"</metadata><manifest/><spine/></package>"
+    )
+    updated = update_opf_language(opf, "es").decode("utf-8")
+    assert ">es<" in updated
+    assert ">ja<" not in updated

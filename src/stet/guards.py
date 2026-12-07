@@ -36,20 +36,21 @@ def paragraph_similarity(original: str, edited: str) -> float:
     return difflib.SequenceMatcher(None, original, edited).ratio()
 
 
-def check_paragraph_guards(
+def find_paragraph_guard_issue(
     originals: list[str],
     edited: list[str],
     *,
     intensity: EditIntensity = "balanced",
     glossary: dict[str, str] | None = None,
     enforce_similarity: bool = True,
-) -> str | None:
+) -> tuple[int | None, str] | None:
     """Run fast deterministic drift checks across aligned paragraphs.
 
-    Returns actionable feedback naming the first offending paragraph, or None if valid.
+    Returns ``(paragraph_index, feedback)`` for the first offending paragraph (or ``(None, feedback)``
+    for a chapter-level count mismatch), or ``None`` if valid.
     """
     if len(originals) != len(edited):
-        return "Return one result per input paragraph, using an empty string for a removed watermark."
+        return (None, "Return one result per input paragraph, using an empty string for a removed watermark.")
 
     same_script = is_latin_dominant(" ".join(originals)) and is_latin_dominant(" ".join(edited))
     min_ratio, max_ratio = _LENGTH_BOUNDS[intensity] if same_script else _CROSS_SCRIPT_LENGTH_BOUNDS
@@ -68,7 +69,7 @@ def check_paragraph_guards(
             missing_nums = sorted(orig_numbers - new_numbers)
             if missing_nums:
                 listed = ", ".join(missing_nums[:4])
-                return f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers."
+                return (idx, f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.")
 
         if glossary:
             orig_lower = orig_clean.lower()
@@ -77,7 +78,7 @@ def check_paragraph_guards(
                 src = source_term.strip()
                 dst = target_term.strip()
                 if src and dst and src.lower() in orig_lower and dst.lower() not in new_lower:
-                    return f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary."
+                    return (idx, f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.")
 
         if len(orig_clean) < _MIN_CHECK_CHARS:
             continue
@@ -85,21 +86,46 @@ def check_paragraph_guards(
         length_ratio = len(new_clean) / len(orig_clean)
         if length_ratio < min_ratio:
             return (
+                idx,
                 f"Paragraph {idx} was shortened too much ({length_ratio:.0%} of original length); "
-                "do not summarize or omit details."
+                "do not summarize or omit details.",
             )
         if length_ratio > max_ratio:
             return (
+                idx,
                 f"Paragraph {idx} expanded too much ({length_ratio:.0%} of original length); "
-                "do not add new details or commentary."
+                "do not add new details or commentary.",
             )
 
         if sim_floor > 0.0:
             sim = paragraph_similarity(orig_clean, new_clean)
             if sim < sim_floor:
                 return (
+                    idx,
                     f"Paragraph {idx} was rewritten too heavily for {intensity} intensity "
-                    f"(similarity {sim:.0%}); stay closer to the original phrasing and structure."
+                    f"(similarity {sim:.0%}); stay closer to the original phrasing and structure.",
                 )
 
     return None
+
+
+def check_paragraph_guards(
+    originals: list[str],
+    edited: list[str],
+    *,
+    intensity: EditIntensity = "balanced",
+    glossary: dict[str, str] | None = None,
+    enforce_similarity: bool = True,
+) -> str | None:
+    """Run fast deterministic drift checks across aligned paragraphs.
+
+    Returns actionable feedback naming the first offending paragraph, or None if valid.
+    """
+    issue = find_paragraph_guard_issue(
+        originals,
+        edited,
+        intensity=intensity,
+        glossary=glossary,
+        enforce_similarity=enforce_similarity,
+    )
+    return issue[1] if issue is not None else None
