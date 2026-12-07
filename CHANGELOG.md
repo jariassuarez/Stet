@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.5.0
+
+- Add interactive **Manual Review** mode in the TUI (`Ctrl+O` -> Manual review, `/review on|off|<chapter>`, persisted in `config.json`) that runs Editor, Guards, Reviewer, and Fidelity on each worker batch, then pauses before editing the next batch until you review and commit.
+- Double-clicking (or pressing `Enter` on) any finished chapter in the Chapters table opens a scrollable, paragraph-by-paragraph side-by-side diff modal (`ParagraphReviewModal`) with Original on the left and Edited on the right, word-level diff highlights, full **Reviewer** and **Fidelity** verdicts (including `FLAGGED BY FIDELITY` paragraph badges), per-paragraph `Accepted ✓` / `Original ↺` toggles, `Escape` to return to the main screen without modifying the EPUB, and `Commit chapter` (or `/commit` for the batch).
+
 ## v0.4.0
 
 - Add read-only previous-chunk overlap context (`DEFAULT_CHUNK_OVERLAP = 2`) for continuity across chunk boundaries, chunk-aligned style review and fidelity checks with global paragraph index offsetting, and targeted chunk-only re-editing when deterministic guards or fidelity flag specific paragraphs.
