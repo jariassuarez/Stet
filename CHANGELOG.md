@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.1
+
+- Decompose the interactive TUI into focused modules (`stet.tui.commands`, `stet.tui.clients`, and `stet.tui.review`) while preserving all public imports and CLI/TUI behavior.
+- Route single-chapter manual review (`/review <chapter>` / double-click) through `BookCorrectionPipeline` instead of duplicating correction, guard, reviewer, and fidelity orchestration.
+- Unify chapter commit handling across `/commit` and `ParagraphReviewModal` so `--no-copy` is consistently honored, and reuse canonical `parse_temperature` validation across config, modals, and `/temp`.
+- Simplify `BookCorrectionPipeline` by replacing the nested tuple feedback return with `_EvaluationResult`, deduplicating review/fidelity execution, and splitting `run()` into focused phase helpers.
+
 ## v0.5.0
 
 - Add interactive **Manual Review** mode in the TUI (`Ctrl+O` -> Manual review, `/review on|off|<chapter>`, persisted in `config.json`) that runs Editor, Guards, Reviewer, and Fidelity on each worker batch, then pauses before editing the next batch until you review and commit.
