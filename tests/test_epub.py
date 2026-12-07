@@ -270,3 +270,52 @@ def test_language_to_bcp47_and_update_opf_language():
     updated = update_opf_language(opf, "es").decode("utf-8")
     assert ">es<" in updated
     assert ">ja<" not in updated
+
+
+def test_bilingual_preserves_order_for_br_separated_and_bare_body_paragraphs():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>'
+        b"<body><div>First line.<br/>Second line.</div></body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    chapter.corrected = ["Edited first.", "Edited second."]
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True).decode("utf-8")
+    assert rendered.index("First line.") < rendered.index("Second line.")
+
+    bare_raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head>'
+        b"<body>Bare original.</body></html>"
+    )
+    bare_ch = ChapterExtractor.from_bytes(bare_raw, "bare.xhtml", "bare.xhtml")
+    bare_ch.corrected = ["Bare edited."]
+    bare_rendered = ChapterHtmlSerializer.update(bare_raw, bare_ch, bilingual=True).decode("utf-8")
+    assert 'class="stet-source"' in bare_rendered
+    assert "Bare original." in bare_rendered
+
+
+def test_parser_falls_back_to_filename_sort_when_spine_matches_no_html(tmp_path):
+    import zipfile
+
+    epub = tmp_path / "broken_spine.epub"
+    with zipfile.ZipFile(epub, "w") as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            "</container>",
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<manifest><item id="nav" href="nav.xhtml" properties="nav"/></manifest>'
+            '<spine><itemref idref="missing-id"/></spine></package>',
+        )
+        zf.writestr(
+            "OEBPS/ch1.xhtml",
+            '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello.</p></body></html>',
+        )
+    book = EpubParser().parse(str(epub))
+    assert len(book.chapters) == 1
+    assert book.chapters[0].paragraphs == ["Hello."]

@@ -6,7 +6,7 @@ import sys
 import zipfile
 from collections.abc import Sequence
 from contextlib import ExitStack
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from lxml.etree import LxmlError
@@ -58,9 +58,16 @@ def _select_book(directory: Path) -> Path:
         print("Invalid selection. Please try again.")
 
 
+def _stet_version() -> str:
+    try:
+        return version("stet")
+    except PackageNotFoundError:
+        return "dev"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Edit or translate EPUBs with language models")
-    parser.add_argument("--version", action="version", version=f"stet {version('stet')}")
+    parser.add_argument("--version", action="version", version=f"stet {_stet_version()}")
     parser.add_argument("--input", type=Path, help="EPUB file or directory containing EPUBs")
     parser.add_argument("--output", type=Path, help="Output directory")
     for role, prefix in [("editor", ""), ("reviewer", "reviewer-"), ("fidelity", "fidelity-")]:
@@ -164,6 +171,8 @@ def _launch_tui(
     opinion: bool | None,
     fidelity: bool | None,
     no_copy: bool,
+    structured_output: bool | None = None,
+    glossary: dict[str, str] | None = None,
 ) -> int:
     from stet.tui import run_tui
 
@@ -176,6 +185,8 @@ def _launch_tui(
         opinion=opinion,
         fidelity=fidelity,
         no_copy=no_copy,
+        structured_output=structured_output,
+        glossary=glossary,
     )
 
 
@@ -208,6 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             preset=args.preset,
         )
 
+        glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
+
         if _should_launch_tui(raw_argv, args.tui):
             return _launch_tui(
                 config=config,
@@ -218,12 +231,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 opinion=args.opinion,
                 fidelity=args.fidelity,
                 no_copy=args.no_copy,
+                structured_output=args.structured_output,
+                glossary=glossary_entries,
             )
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
         use_structured = config.structured_output if args.structured_output is None else args.structured_output
-        glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         source = args.input if args.input is not None else Path(config.input_path)
         output = str(args.output) if args.output is not None else config.output_path

@@ -279,3 +279,16 @@ def test_provider_presets_resolve_and_apply_in_load_config(monkeypatch):
     assert cfg_cloud.editor_base_url == "https://api.openai.com/v1"
     assert cfg_cloud.editor_api_key == "sk-live-secret"
     assert cfg_cloud.editor_model == "gpt-4.1"
+
+
+def test_provider_preset_overrides_stored_config_and_does_not_leak_local_key():
+    save_config({"editor_base_url": "http://localhost:1234/v1", "editor_api_key": "lm-studio", "editor_model": "local"})
+    cfg = load_config(preset="ollama")
+    assert cfg.editor_base_url == "http://localhost:11434/v1"
+    assert cfg.editor_model == "llama3.2"
+    assert cfg.editor_api_key == "ollama"
+
+    save_config({})
+    cfg_openai = load_config(preset="openai")
+    assert cfg_openai.editor_base_url == "https://api.openai.com/v1"
+    assert cfg_openai.editor_api_key == ""

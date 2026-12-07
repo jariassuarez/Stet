@@ -23,12 +23,13 @@ class _FakeLLMClient:
         return [f"Edited: {p}" for p in text.split("\n\n")]
 
     def review(self, text_a: str, text_b: str) -> ReviewVerdict:
+        edited_is_a = text_a.startswith("Edited:")
         return ReviewVerdict(
-            text_a_quality="ok",
-            text_b_quality="better",
-            comparison="B is better.",
-            better="TEXT_B",
-            reasoning="B is smoother.",
+            text_a_quality="better" if edited_is_a else "ok",
+            text_b_quality="ok" if edited_is_a else "better",
+            comparison="TEXT A is better." if edited_is_a else "TEXT B is better.",
+            better="TEXT_A" if edited_is_a else "TEXT_B",
+            reasoning="TEXT A is smoother." if edited_is_a else "TEXT B is smoother.",
             recommendation="",
         )
 
@@ -726,5 +727,24 @@ def test_tui_single_chapter_review_command_and_invalid_temp(tmp_path, minimal_ep
             await pilot.pause()
             assert (out_dir / "minimal.epub").is_file()
             assert 0 in app._committed_chapters
+
+            # Out-of-bounds /range must be rejected and not deadlock /run
+            cmd.focus()
+            cmd.value = "/range 0 99"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.final == 0
+
+            # Invalid /opinion value must not silently toggle off
+            assert app.state.opinion is True
+            cmd.value = "/opinion maybe"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.opinion is True
+
+            # structured_output=False must survive SessionState.from_config and /save
+            app.state.structured_output = False
+            app.state.save()
+            assert load_config().structured_output is False
 
     asyncio.run(scenario())

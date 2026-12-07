@@ -291,20 +291,28 @@ def load_config(
         or _stored_str(stored, "editor_base_url")
         or DEFAULT_BASE_URL
     )
-    editor_key = (
-        editor[1]
-        or _env("EDITOR_API_KEY")
-        or _env("LLM_API_KEY")
-        or _stored_str(stored, "editor_api_key")
-        or (resolved_preset.default_api_key if resolved_preset is not None else "")
-        or DEFAULT_API_KEY
-    )
+    if resolved_preset is not None:
+        editor_key = (
+            editor[1]
+            or _env("EDITOR_API_KEY")
+            or _env("LLM_API_KEY")
+            or resolved_preset.default_api_key
+            or _stored_str(stored, "editor_api_key")
+        )
+    else:
+        editor_key = (
+            editor[1]
+            or _env("EDITOR_API_KEY")
+            or _env("LLM_API_KEY")
+            or _stored_str(stored, "editor_api_key")
+            or DEFAULT_API_KEY
+        )
     editor_model = (
         editor[2]
         or _env("EDITOR_MODEL")
         or _env("LLM_MODEL")
-        or _stored_str(stored, "editor_model")
         or (resolved_preset.default_model if resolved_preset is not None else "")
+        or _stored_str(stored, "editor_model")
         or DEFAULT_MODEL
     )
 

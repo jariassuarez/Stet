@@ -76,6 +76,7 @@ class SessionState:
     no_copy: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
     style_guide: str = ""
+    structured_output: bool = True
     manual_review: bool = False
 
     @classmethod
@@ -90,6 +91,8 @@ class SessionState:
         opinion: bool | None = None,
         fidelity: bool | None = None,
         no_copy: bool = False,
+        structured_output: bool | None = None,
+        glossary: dict[str, str] | None = None,
     ) -> "SessionState":
         """Create a SessionState from a resolved Config and optional CLI overrides."""
         reviewer_inherit = (
@@ -128,6 +131,7 @@ class SessionState:
             output_dir=str(output_dir) if output_dir is not None else config.output_path,
             max_chunk_tokens=config.max_chunk_tokens,
             style_guide=config.style_guide,
+            structured_output=config.structured_output if structured_output is None else structured_output,
             manual_review=config.manual_review,
             initial=initial,
             final=final,
@@ -143,6 +147,8 @@ class SessionState:
             if len(epubs) == 1:
                 with suppress(Exception):
                     state.select_book(epubs[0])
+        if glossary is not None:
+            state.glossary = dict(glossary)
         return state
 
     def select_book(self, path: Path) -> None:
@@ -206,6 +212,7 @@ class SessionState:
             "input_path": self.books_dir,
             "output_path": self.output_dir,
             "max_chunk_tokens": self.max_chunk_tokens,
+            "structured_output": self.structured_output,
             "manual_review": self.manual_review,
         }
         if self.style_guide.strip():
