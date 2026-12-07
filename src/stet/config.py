@@ -210,8 +210,11 @@ def _stored_str(stored: dict[str, Any], key: str) -> str:
     return ""
 
 
-def _parse_temperature(value: Any, label: str) -> float | None:
-    if value is None or value == "":
+def parse_temperature(value: Any, label: str = "Temperature") -> float | None:
+    """Validate and parse an optional model temperature in [0.0, 2.0]."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
         return None
     if isinstance(value, bool):
         raise ValueError(f"{label} temperature must be a number between 0.0 and 2.0")
@@ -233,13 +236,13 @@ def _resolve_temperature(
     label: str,
 ) -> float | None:
     if cli_val is not None:
-        return _parse_temperature(cli_val, label)
+        return parse_temperature(cli_val, label)
     for key in env_keys:
         raw = os.environ.get(key)
         if raw is not None and raw.strip():
-            return _parse_temperature(raw, label)
+            return parse_temperature(raw, label)
     if stored_key in stored and stored[stored_key] is not None and stored[stored_key] != "":
-        return _parse_temperature(stored[stored_key], label)
+        return parse_temperature(stored[stored_key], label)
     return fallback
 
 

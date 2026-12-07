@@ -457,3 +457,51 @@ class TestBookCorrectionPipeline:
             pipeline.run(book)
 
         mock_repo.replace_chapters.assert_not_called()
+
+    def test_manual_review_populates_missing_fidelity_verdict_after_three_rejected_attempts(
+        self, mock_correction, mock_review, mock_repo
+    ):
+        from stet.models import FidelityCheck, ReviewVerdict
+
+        chapter = Chapter(["Original paragraph."], "ch0.xhtml")
+        book = Book()
+        book.chapters = [chapter]
+
+        def edit(ch, *_args, **_kwargs):
+            ch.corrected = ["Candidate edit."]
+
+        rejected_verdict = ReviewVerdict(
+            better="TEXT_A",
+            reasoning="Original is better.",
+            text_a_quality="Good",
+            text_b_quality="Awkward",
+            comparison="A wins.",
+            recommendation="Keep it natural.",
+        )
+        fidelity = FidelityCheck(has_issues=False, issues="", recommendation="")
+        mock_correction.correct.side_effect = edit
+        mock_correction.correct_with_feedback.side_effect = edit
+        mock_review.review.return_value = rejected_verdict
+        mock_review.check_fidelity.return_value = fidelity
+
+        waited_batches: list[list[int]] = []
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            output_dir="/output",
+            defer_save=True,
+            on_batch_wait=lambda batch: waited_batches.append(batch) or True,
+        )
+        pipeline.run(book)
+
+        assert waited_batches == [[0]]
+        ctx = pipeline.chapter_reviews[0]
+        assert ctx.auto_outcome == "kept_original"
+        assert ctx.review_verdict == rejected_verdict
+        assert ctx.fidelity_check == fidelity
+        mock_review.check_fidelity.assert_called_once()
+        mock_repo.replace_chapters.assert_not_called()
