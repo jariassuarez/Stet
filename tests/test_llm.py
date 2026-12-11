@@ -418,3 +418,40 @@ def test_openai_client_extract_glossary(mocker):
     client = OpenAILLMClient("http://test", "key", "m", language="English")
     extracted = client.extract_glossary("黒鉄 drew Muramasa.")
     assert extracted == {"黒鉄": "Kurogane", "Muramasa": "Muramasa"}
+
+
+def test_strip_json_fences_handles_leading_prose(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                refusal=None,
+                content='Here is the edited output:\n```json\n{"paragraphs": ["clean"]}\n```\nHope this helps!',
+            )
+        )
+    ]
+    resp.usage = None
+    mock_openai.return_value.chat.completions.create.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", structured_output=False)
+    assert client.correct("raw") == ["clean"]
+
+
+def test_retry_api_call_raises_request_cancelled_error_when_cancelled_during_backoff():
+    import threading
+
+    from stet.llm import RequestCancelledError
+
+    cancel = threading.Event()
+    cancel.set()
+
+    class Dummy:
+        _cancel_event = cancel
+
+        @retry_api_call(max_retries=3)
+        def call(self):
+            raise APIConnectionError(request=MagicMock())
+
+    with pytest.raises(RequestCancelledError):
+        Dummy().call()
