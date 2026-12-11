@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
+from rich.markup import escape as escape_markup
 from textual import work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -87,10 +88,10 @@ class BookSelectModal(ModalScreen[bool]):
         list_view.clear()
         self._epubs = discover_epubs(directory)
         if not self._epubs:
-            list_view.append(ListItem(Label(f"(No .epub files in {directory})")))
+            list_view.append(ListItem(Label(f"(No .epub files in {escape_markup(str(directory))})")))
             return
         for epub in self._epubs:
-            list_view.append(ListItem(Label(epub.name)))
+            list_view.append(ListItem(Label(escape_markup(epub.name))))
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         index = event.list_view.index
@@ -131,7 +132,7 @@ class BookSelectModal(ModalScreen[bool]):
             self._state.final = final
             self._state.no_copy = self.query_one("#no-copy-switch", Switch).value
         except Exception as exc:
-            error.update(str(exc))
+            error.update(escape_markup(str(exc)))
             return
         self.dismiss(True)
 
@@ -319,7 +320,7 @@ class ModelConfigModal(ModalScreen[bool]):
         self.query_one(f"#{role}-model", Input).display = True
         self.query_one(f"#{role}-model-select", Select).display = False
         self.query_one("#model-error", Static).update(
-            f"Could not fetch models ({error_type}); enter a model name manually."
+            f"Could not fetch models ({escape_markup(error_type)}); enter a model name manually."
         )
 
     def action_cancel(self) -> None:
@@ -368,7 +369,7 @@ class ModelConfigModal(ModalScreen[bool]):
             error.update("")
             self.notify("Applied provider settings to Editor, Reviewer, and Fidelity")
         except Exception as exc:
-            error.update(str(exc))
+            error.update(escape_markup(str(exc)))
 
     def _apply(self, *, persist: bool) -> None:
         error = self.query_one("#model-error", Static)
@@ -381,24 +382,28 @@ class ModelConfigModal(ModalScreen[bool]):
             editor_temp = parse_temperature(self.query_one("#editor-temp", Input).value, "Editor")
 
             rev_inherit = self.query_one("#reviewer-inherit", Switch).value
-            rev_url = self.query_one("#reviewer-url", Input).value.strip() or editor_url
-            rev_key = self.query_one("#reviewer-key", Input).value.strip() or editor_key
-            rev_model = self.query_one("#reviewer-model", Input).value.strip() or editor_model
-            rev_temp = (
-                editor_temp
-                if rev_inherit
-                else parse_temperature(self.query_one("#reviewer-temp", Input).value, "Reviewer")
-            )
+            if rev_inherit:
+                rev_url = editor_url
+                rev_key = editor_key
+                rev_model = editor_model
+                rev_temp = editor_temp
+            else:
+                rev_url = self.query_one("#reviewer-url", Input).value.strip() or editor_url
+                rev_key = self.query_one("#reviewer-key", Input).value.strip() or editor_key
+                rev_model = self.query_one("#reviewer-model", Input).value.strip() or editor_model
+                rev_temp = parse_temperature(self.query_one("#reviewer-temp", Input).value, "Reviewer")
 
             fid_inherit = self.query_one("#fidelity-inherit", Switch).value
-            fid_url = self.query_one("#fidelity-url", Input).value.strip() or rev_url
-            fid_key = self.query_one("#fidelity-key", Input).value.strip() or rev_key
-            fid_model = self.query_one("#fidelity-model", Input).value.strip() or rev_model
-            fid_temp = (
-                rev_temp
-                if fid_inherit
-                else parse_temperature(self.query_one("#fidelity-temp", Input).value, "Fidelity")
-            )
+            if fid_inherit:
+                fid_url = rev_url
+                fid_key = rev_key
+                fid_model = rev_model
+                fid_temp = rev_temp
+            else:
+                fid_url = self.query_one("#fidelity-url", Input).value.strip() or rev_url
+                fid_key = self.query_one("#fidelity-key", Input).value.strip() or rev_key
+                fid_model = self.query_one("#fidelity-model", Input).value.strip() or rev_model
+                fid_temp = parse_temperature(self.query_one("#fidelity-temp", Input).value, "Fidelity")
 
             self._state.editor_base_url = editor_url
             self._state.editor_api_key = editor_key
@@ -418,7 +423,7 @@ class ModelConfigModal(ModalScreen[bool]):
             if persist:
                 self._state.save()
         except Exception as exc:
-            error.update(str(exc))
+            error.update(escape_markup(str(exc)))
             return
         self.dismiss(True)
 
@@ -512,6 +517,6 @@ class OptionsModal(ModalScreen[bool]):
             if persist:
                 self._state.save()
         except Exception as exc:
-            error.update(str(exc))
+            error.update(escape_markup(str(exc)))
             return
         self.dismiss(True)

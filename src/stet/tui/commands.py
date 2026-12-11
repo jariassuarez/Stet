@@ -118,6 +118,7 @@ def _cmd_book(app: "StetApp", args: list[str]) -> None:
     if not _require_idle(app, "change book"):
         return
     app.state.select_book(Path(" ".join(args)))
+    app.reset_run_state()
     app._refresh_ui()
     app._write_log(f"[green]Selected[/] {escape_markup(str(app.state.book_path))} ({app.state.chapter_count} chapters)")
 
@@ -333,14 +334,19 @@ def _cmd_profile(app: "StetApp", args: list[str]) -> None:
     elif action == "use" and name:
         if not _require_idle(app, "switch profile"):
             return
+        previous = app.state
         cfg = load_config(profile=name)
         app.state = SessionState.from_config(
             cfg,
-            input_path=app.state.book_path,
-            initial=app.state.initial,
-            final=app.state.final,
-            no_copy=app.state.no_copy,
+            input_path=previous.book_path,
+            initial=previous.initial,
+            final=previous.final,
+            no_copy=previous.no_copy,
+            bilingual=previous.bilingual,
+            update_language=previous.update_language,
+            resume=previous.resume,
         )
+        app.reset_run_state()
         app._refresh_ui()
         app._write_log(f"[green]Loaded profile[/] {escape_markup(name)}")
     elif action in ("rm", "delete", "del") and name:
@@ -383,7 +389,7 @@ def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
         opinion=app.state.opinion,
         fidelity=app.state.fidelity,
     )
-    app._write_log(f"[cyan]{format_run_estimate(estimate)}[/]")
+    app._write_log(f"[cyan]{escape_markup(format_run_estimate(estimate))}[/]")
 
 
 def _cmd_report(app: "StetApp", args: list[str]) -> None:
@@ -393,11 +399,11 @@ def _cmd_report(app: "StetApp", args: list[str]) -> None:
     if args:
         target = Path(" ".join(args))
         saved = write_report(app._last_report, target)
-        app._write_log(f"[green]Saved run report to[/] {saved}")
+        app._write_log(f"[green]Saved run report to[/] {escape_markup(str(saved))}")
         return
     rep = app._last_report
     app._write_log(
-        f"[bold]Last run ({rep.book_name}):[/] "
+        f"[bold]Last run ({escape_markup(rep.book_name)}):[/] "
         f"{rep.accepted_count} accepted, {rep.kept_original_count} kept original, "
         f"{rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
         f"({rep.usage.total_tokens:,} tokens / {rep.usage.requests:,} requests)."
@@ -465,7 +471,7 @@ def _cmd_commit(app: "StetApp", _args: list[str]) -> None:
 
 def _cmd_save(app: "StetApp", _args: list[str]) -> None:
     saved = app.state.save()
-    app._write_log(f"[green]Saved configuration to[/] {saved}")
+    app._write_log(f"[green]Saved configuration to[/] {escape_markup(str(saved))}")
 
 
 def _cmd_test(app: "StetApp", _args: list[str]) -> None:
@@ -518,14 +524,14 @@ def execute_command(app: "StetApp", raw: str) -> None:
     try:
         parts = shlex.split(raw)
     except ValueError as exc:
-        app._write_log(f"[red]Invalid command syntax: {exc}[/]")
+        app._write_log(f"[red]Invalid command syntax: {escape_markup(str(exc))}[/]")
         return
     if not parts:
         return
     cmd = parts[0].lower()
     handler = _COMMAND_HANDLERS.get(cmd)
     if handler is None:
-        app._write_log(f"[yellow]Unknown command:[/] {cmd}. Type [bold]/help[/] for available commands.")
+        app._write_log(f"[yellow]Unknown command:[/] {escape_markup(cmd)}. Type [bold]/help[/] for available commands.")
         return
     try:
         handler(app, parts[1:])

@@ -170,6 +170,7 @@ class SessionState:
             self.initial = 0
         if self.final > count or (self.final and self.final < self.initial):
             self.final = 0
+        self.glossary = {}
         with suppress(Exception):
             self.glossary = load_glossary(glossary_path(path)).entries
 
