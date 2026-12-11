@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.0
+
+- Filter manual review to changed paragraphs, jump between fidelity flags, and revise proposed text before committing.
+- Resume interrupted manual reviews with their original diagnostics and confirmed choices. Automatic and manual resume check that the run settings still match.
+- Show EPUB 2 and EPUB 3 navigation titles in the chapter list. Exclude individual sections with `/skip` or the repeatable `--skip-chapter` flag.
+
 ## v0.6.1
 
 - **EPUB bilingual output:** insert `<p class="stet-source">` inside list, table, and description containers, before loose block tail text, after top-level inline runs, and from comments, entities, or processing instructions without dropping the XHTML namespace or reversing paragraph order.

@@ -12,6 +12,7 @@ from pathlib import Path
 from lxml.etree import LxmlError
 from openai import OpenAIError
 
+from stet.checkpoint import settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import PROVIDER_PRESETS, Config, load_config, load_style_guide
 from stet.epub import EpubParser
@@ -22,7 +23,7 @@ from stet.prompts import VALID_INTENSITIES
 from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.utils import discover_epubs, stet_version
+from stet.utils import discover_epubs, select_chapters, stet_version
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--initial", type=int, default=0, help="First chapter index, inclusive (default: 0)")
     parser.add_argument("--final", type=int, default=0, help="Stop before this chapter index (0 = through the end)")
+    parser.add_argument(
+        "--skip-chapter", action="append", type=int, default=[], help="Exclude chapter index (zero-based, repeatable)"
+    )
     parser.add_argument("--max-workers", type=int, help="Maximum parallel chapters")
     parser.add_argument(
         "--max-chunk-tokens",
@@ -166,6 +170,7 @@ def _launch_tui(
     bilingual: bool = False,
     update_language: bool = False,
     resume: bool = True,
+    excluded: tuple[int, ...] = (),
 ) -> int:
     from stet.tui import run_tui
 
@@ -183,6 +188,7 @@ def _launch_tui(
         bilingual=bilingual,
         update_language=update_language,
         resume=resume,
+        excluded=excluded,
     )
 
 
@@ -247,6 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bilingual=args.bilingual,
                 update_language=args.update_language,
                 resume=args.resume,
+                excluded=tuple(args.skip_chapter),
             )
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
@@ -269,12 +276,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         repository = EpubRepository()
         style_guide = config.style_guide or None
         chunk_limit = config.max_chunk_tokens or None
+        checkpoint_settings = settings_fingerprint(
+            language=config.target_language,
+            intensity=config.edit_intensity,
+            chunk_limit=chunk_limit,
+            glossary=glossary_entries or {},
+            style_guide=style_guide,
+            structured_output=use_structured,
+            editor=(config.editor_base_url, config.editor_model, config.editor_temperature),
+            reviewer=(config.reviewer_base_url, config.reviewer_model, config.reviewer_temperature)
+            if use_opinion
+            else None,
+            fidelity=(config.fidelity_base_url, config.fidelity_model, config.fidelity_temperature)
+            if use_fidelity
+            else None,
+        )
 
         for book_source in sources:
             book = EpubParser().parse(str(book_source))
             if not book.chapters:
                 raise ValueError(f"No editable HTML chapters in {book_source}")
-            BookCorrectionPipeline.chapter_range(book, args.initial, args.final)
+            select_chapters(len(book.chapters), args.initial, args.final, args.skip_chapter)
 
             if args.dry_run:
                 estimate = estimate_book_run(
@@ -284,6 +306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_chunk_tokens=chunk_limit,
                     opinion=use_opinion,
                     fidelity=use_fidelity,
+                    excluded=args.skip_chapter,
                 )
                 print(format_run_estimate(estimate))
                 continue
@@ -364,12 +387,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     enable_guards=True,
                     glossary=glossary_entries,
                     resume=args.resume,
+                    settings_hash=checkpoint_settings,
                     bilingual=args.bilingual,
                     target_language_metadata=config.target_language if args.update_language else None,
                     cancel_event=cancel_event,
                 )
                 try:
-                    pipeline.run(book, args.initial, args.final)
+                    pipeline.run(book, args.initial, args.final, excluded=args.skip_chapter)
                 except KeyboardInterrupt:
                     cancel_event.set()
                     raise

@@ -8,7 +8,7 @@ from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, RichLog, Static
+from textual.widgets import Button, RichLog, Static, TextArea
 
 from stet.guards import paragraph_similarity
 from stet.pipeline import ChapterReviewContext
@@ -117,6 +117,30 @@ class DiffPreviewModal(ModalScreen[None]):
             self.dismiss(None)
 
 
+class ParagraphEditModal(ModalScreen[str | None]):
+    """Edit a single paragraph before choosing whether to commit it."""
+
+    BINDINGS = [("escape", "cancel", "Back")]
+
+    def __init__(self, paragraph: str) -> None:
+        super().__init__()
+        self._paragraph = paragraph
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card diff-card"):
+            yield Static("Edit paragraph", classes="modal-title")
+            yield TextArea(self._paragraph)
+            with Horizontal(classes="modal-actions"):
+                yield Button("Apply", variant="primary", id="apply-paragraph")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "apply-paragraph":
+            self.dismiss(self.query_one(TextArea).text.strip())
+
+
 class ParagraphReviewModal(ModalScreen[list[str] | None]):
     """Scrollable side-by-side paragraph diff viewer/reviewer with reviewer & fidelity verdicts."""
 
@@ -124,6 +148,8 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         ("escape", "cancel", "Back"),
         ("A", "accept_all", "Accept all"),
         ("K", "keep_all", "Keep all"),
+        ("c", "toggle_changed", "Changed only"),
+        ("f", "next_flagged", "Next flag"),
     ]
 
     def __init__(self, ctx: ChapterReviewContext) -> None:
@@ -131,15 +157,19 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         self._ctx = ctx
         default_accept = ctx.auto_outcome == "accepted"
         self._accepted: list[bool] = [default_accept for _ in ctx.originals]
+        self._edited = list(ctx.edited)
+        self._changed_only = False
+        self._flag_cursor = -1
+        fidelity = ctx.fidelity_check
+        self._flagged = (
+            sorted({index for index in fidelity.flagged_paragraphs if 0 <= index < len(ctx.originals)})
+            if fidelity is not None and fidelity.has_issues
+            else []
+        )
 
     def compose(self) -> ComposeResult:
         total = len(self._ctx.originals)
         name = escape_markup(Path(self._ctx.source_path).name or self._ctx.source_path)
-        flagged_set = (
-            set(self._ctx.fidelity_check.flagged_paragraphs)
-            if self._ctx.fidelity_check is not None and self._ctx.fidelity_check.has_issues
-            else set()
-        )
         with Vertical(classes="modal-card review-card"):
             yield Static(
                 f"Chapter {self._ctx.chapter_index:02d} ({name}) — {total} paragraph(s)  [dim](Esc to return)[/]",
@@ -153,11 +183,11 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
             with VerticalScroll(id="review-scroll"):
                 if total == 0:
                     yield Static("[dim]Empty chapter[/]")
-                for idx, (orig, edited) in enumerate(zip(self._ctx.originals, self._ctx.edited, strict=True)):
+                for idx, (orig, edited) in enumerate(zip(self._ctx.originals, self._edited, strict=True)):
                     left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
                     sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
-                    flag_badge = " · [bold red]FLAGGED BY FIDELITY[/]" if idx in flagged_set else ""
-                    with Vertical(classes="para-block"):
+                    flag_badge = " · [bold red]FLAGGED BY FIDELITY[/]" if idx in self._flagged else ""
+                    with Vertical(classes="para-block", id=f"paragraph-{idx}"):
                         with Horizontal(classes="para-header"):
                             yield Static(
                                 f"[bold]#{idx}[/] · similarity {sim:.0%}{flag_badge}",
@@ -169,9 +199,10 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
                                 id=f"toggle-{idx}",
                                 classes="para-toggle",
                             )
+                            yield Button("Edit", id=f"edit-{idx}", classes="para-toggle")
                         with Horizontal(classes="para-split"):
-                            yield Static(left_markup, classes="para-left")
-                            yield Static(right_markup, classes="para-right")
+                            yield Static(left_markup, id=f"original-{idx}", classes="para-left")
+                            yield Static(right_markup, id=f"edited-{idx}", classes="para-right")
             yield Static(self._status_markup(), id="review-status")
             with Horizontal(classes="modal-actions"):
                 yield Button("Accept all (A)", id="accept-all-btn")
@@ -190,7 +221,7 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         accepted_count = sum(1 for flag in self._accepted if flag)
         return (
             f"{accepted_count}/{total} paragraphs accepted · Scroll with wheel/arrows · "
-            "Click any paragraph badge to toggle"
+            f"{'C shows all' if self._changed_only else 'C shows changes only'} · F jumps to next flag"
         )
 
     def _verdicts_markup(self) -> str:
@@ -240,10 +271,44 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         self._accepted = [False for _ in self._ctx.originals]
         self._sync_toggles()
 
+    def action_toggle_changed(self) -> None:
+        self._changed_only = not self._changed_only
+        self._update_filter()
+
+    def _update_filter(self) -> None:
+        for idx, (original, edited) in enumerate(zip(self._ctx.originals, self._edited, strict=True)):
+            self.query_one(f"#paragraph-{idx}").display = not self._changed_only or original != edited
+        self.query_one("#review-status", Static).update(self._status_markup())
+
+    def action_next_flagged(self) -> None:
+        if not self._flagged:
+            return
+        self._flag_cursor = (self._flag_cursor + 1) % len(self._flagged)
+        idx = self._flagged[self._flag_cursor]
+        self._update_filter()
+        self.query_one(f"#paragraph-{idx}").display = True
+        self.query_one(f"#toggle-{idx}", Button).focus()
+
+    def _edit_paragraph(self, idx: int) -> None:
+        initial = self._edited[idx] if self._accepted[idx] else self._ctx.originals[idx]
+
+        def apply(edited: str | None) -> None:
+            if edited is None:
+                return
+            self._edited[idx] = edited
+            self._accepted[idx] = True
+            left, right = highlight_side_by_side_diff(self._ctx.originals[idx], edited)
+            self.query_one(f"#original-{idx}", Static).update(left)
+            self.query_one(f"#edited-{idx}", Static).update(right)
+            self._sync_toggles()
+            self._update_filter()
+
+        self.app.push_screen(ParagraphEditModal(initial), apply)
+
     def action_commit(self) -> None:
         chosen = [
             edited if keep_edited else orig
-            for orig, edited, keep_edited in zip(self._ctx.originals, self._ctx.edited, self._accepted, strict=True)
+            for orig, edited, keep_edited in zip(self._ctx.originals, self._edited, self._accepted, strict=True)
         ]
         self.dismiss(chosen)
 
@@ -252,6 +317,9 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         btn_id = event.button.id or ""
+        if btn_id.startswith("edit-"):
+            self._edit_paragraph(int(btn_id.split("-", 1)[1]))
+            return
         if btn_id.startswith("toggle-"):
             idx = int(btn_id.split("-", 1)[1])
             self._accepted[idx] = not self._accepted[idx]

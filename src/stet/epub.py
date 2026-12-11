@@ -406,17 +406,17 @@ class EpubParser:
         return None
 
     @staticmethod
-    def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str]]:
+    def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str], tuple[str, str]]:
         """Parse the OPF manifest and spine."""
         try:
             parser = etree.XMLParser(resolve_entities=False, no_network=True)
             tree = etree.parse(opf_path, parser)
         except (etree.XMLSyntaxError, OSError):
             logger.debug("Failed to parse OPF: %s", opf_path)
-            return {}, []
+            return {}, [], ("", "")
         root = tree.getroot()
         if root is None:
-            return {}, []
+            return {}, [], ("", "")
         ns = {"opf": "http://www.idpf.org/2007/opf"}
 
         manifest = root.find("opf:manifest", ns)
@@ -424,6 +424,7 @@ class EpubParser:
             manifest = root.find("manifest")
 
         manifest_map: dict[str, str] = {}
+        nav_href = ""
         if manifest is not None:
             items = manifest.findall("opf:item", ns)
             if not items:
@@ -431,7 +432,9 @@ class EpubParser:
             for item in items:
                 item_id = item.get("id")
                 href = item.get("href")
-                if item_id and href and "nav" not in item.get("properties", "").split():
+                if href and "nav" in item.get("properties", "").split():
+                    nav_href = nav_href or href
+                elif item_id and href:
                     manifest_map[item_id] = href
 
         spine = root.find("opf:spine", ns)
@@ -449,7 +452,8 @@ class EpubParser:
                     spine_refs.append(idref)
 
         logger.debug("OPF parsed: %d manifest item(s), %d spine ref(s)", len(manifest_map), len(spine_refs))
-        return manifest_map, spine_refs
+        ncx_href = manifest_map.get(spine.get("toc", ""), "") if spine is not None else ""
+        return manifest_map, spine_refs, (nav_href, ncx_href)
 
     @staticmethod
     def _archive_path(href: str, directory: str = "") -> str | None:
@@ -475,32 +479,69 @@ class EpubParser:
         opf_path = rootfile if rootfile is not None and rootfile in entries else cls._archive_path(rootfile or "")
         return opf_path if opf_path is not None and opf_path in entries else None
 
-    def _chapter_paths(self, archive: zipfile.ZipFile) -> list[str]:
+    def _navigation_titles(self, archive: zipfile.ZipFile, path: str) -> dict[str, str]:
+        try:
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            with archive.open(path) as member:
+                root = etree.parse(member, parser)
+        except (KeyError, etree.XMLSyntaxError):
+            return {}
+        titles: dict[str, str] = {}
+        directory = posixpath.dirname(path)
+        nav_type = "{http://www.idpf.org/2007/ops}type"
+        for nav in root.iter("{*}nav"):
+            if "toc" not in nav.get(nav_type, "").split():
+                continue
+            for link in nav.iter("{*}a"):
+                target = self._archive_path(link.get("href", ""), directory)
+                title = " ".join("".join(text for text in link.itertext() if isinstance(text, str)).split())
+                if target and title:
+                    titles.setdefault(target, title)
+        for point in root.iter("{*}navPoint"):
+            content = point.find("{*}content")
+            label = point.find("{*}navLabel/{*}text")
+            if content is not None and label is not None:
+                target = self._archive_path(content.get("src", ""), directory)
+                title = " ".join("".join(text for text in label.itertext() if isinstance(text, str)).split())
+                if target and title:
+                    titles.setdefault(target, title)
+        return titles
+
+    def _chapter_paths(self, archive: zipfile.ZipFile) -> tuple[list[str], dict[str, str]]:
         names = [item.filename for item in archive.infolist() if not item.is_dir()]
         entries = set(names)
         if len(entries) != len(names):
             raise ValueError("EPUB contains duplicate archive entries")
         candidates = {name for name in entries if name.lower().endswith((".html", ".htm", ".xhtml"))}
         opf_path = self.find_opf_archive_path(archive)
+        titles: dict[str, str] = {}
         if opf_path is not None:
             with archive.open(opf_path) as opf:
-                manifest, spine = self._parse_opf(opf)
+                manifest, spine, navigation = self._parse_opf(opf)
+            directory = posixpath.dirname(opf_path)
+            for href in reversed(navigation):
+                nav_path = self._archive_path(href, directory)
+                if nav_path is not None:
+                    titles.update(self._navigation_titles(archive, nav_path))
+                    candidates.discard(nav_path)
             if spine:
-                directory = posixpath.dirname(opf_path)
                 ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
                 resolved = list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
                 if resolved:
-                    return resolved
+                    return resolved, titles
 
         logger.debug("No usable spine found, sorting HTML documents by filename")
-        return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path))
+        return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path)), titles
 
     def parse(self, epub_file: str) -> Book:
         """Read chapter documents from an EPUB archive in reading order."""
         book = Book()
         book.source_epub = epub_file
         with zipfile.ZipFile(epub_file) as archive:
-            for path in self._chapter_paths(archive):
-                book.chapters.append(ChapterExtractor.from_bytes(archive.read(path), path, path))
+            paths, titles = self._chapter_paths(archive)
+            for path in paths:
+                chapter = ChapterExtractor.from_bytes(archive.read(path), path, path)
+                chapter.title = titles.get(path, "")
+                book.chapters.append(chapter)
         logger.debug("Parsed %s with %d chapter(s)", epub_file, len(book.chapters))
         return book

@@ -8,6 +8,7 @@ class Chapter:
         self.paragraphs: list[str] = [p for p in paragraphs if p]
         self.corrected: list[str] = []
         self.source_path: str = source_path
+        self.title: str = ""
 
 
 class Book:
