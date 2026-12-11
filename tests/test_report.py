@@ -97,3 +97,28 @@ def test_render_and_write_markdown_and_json_reports(tmp_path):
     json_path = write_report(report, tmp_path / "audit.json")
     assert md_path.read_text(encoding="utf-8") == md
     assert json.loads(json_path.read_text(encoding="utf-8")) == js
+
+
+def test_render_markdown_report_escapes_table_cells_and_flattens_feedback():
+    report = RunReport(
+        book_name="sample|novel`name.epub",
+        elapsed_seconds=1.0,
+        chapters=(
+            ChapterReport(
+                chapter_index=0,
+                source_path="ch|0`x.xhtml",
+                status="kept_original",
+                attempts=2,
+                paragraphs=3,
+                changed_paragraphs=1,
+                feedback_history=("Paragraph 1 dropped number 42.\nSecond line here.", "Note\rmore"),
+            ),
+        ),
+    )
+
+    md = render_markdown_report(report)
+
+    assert "# Stet Run Report: sample\\|novel&#96;name.epub" in md
+    assert r"| 0 | `ch\|0&#96;x.xhtml` | kept_original | 2 | 1 / 3 |" in md
+    assert "1. Paragraph 1 dropped number 42. Second line here." in md
+    assert "2. Note more" in md

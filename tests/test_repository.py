@@ -1,5 +1,6 @@
 import os
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -66,6 +67,20 @@ class TestEpubRepository:
 
         with pytest.raises(FileNotFoundError):
             repo.replace_chapter_html(sample_book, 0, output_dir)
+
+    def test_replace_chapters_rejects_negative_and_out_of_range_indices(self, repo, sample_book, tmp_path):
+        output_dir = str(tmp_path / "output")
+        output = Path(repo.save_copy(sample_book, output_dir))
+        previous = output.read_bytes()
+
+        with pytest.raises(IndexError, match="-1"):
+            repo.replace_chapters(sample_book, [-1], output_dir)
+        with pytest.raises(IndexError):
+            repo.replace_chapters(sample_book, [1], output_dir)
+        with pytest.raises(IndexError, match="-1"):
+            repo.replace_chapters(sample_book, (index for index in [-1]), output_dir)
+
+        assert output.read_bytes() == previous
 
     def test_replace_preserves_other_files(self, repo, sample_book, tmp_path):
         # Add another file to the source EPUB

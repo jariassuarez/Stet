@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,8 +21,12 @@ __all__ = [
     "save_glossary",
 ]
 
-# Mid-sentence capitalized words (at least 3 letters) that are not preceded by sentence-ending punctuation.
-_MID_SENTENCE_PROPER_RE = re.compile(r"(?<![.!?\n\"'“‘]\s)(?<!^)\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?)\b")
+# Unicode-aware words of at least three letters; capitalization is checked in Python
+# because the stdlib re module has no Unicode uppercase property class.
+_WORD_RE = re.compile(r"[^\W\d_]{3,}")
+_SENTENCE_END = frozenset(".!?")
+_DIALOGUE_OPENERS = frozenset("\"'“‘")
+
 _STOPWORDS = frozenset(
     {
         "The",
@@ -104,10 +109,44 @@ def extract_glossary_candidates(paragraphs: list[str], *, min_count: int = 3, li
     """Extract recurring mid-sentence proper nouns/terms to help seed a glossary."""
     counts: Counter[str] = Counter()
     for paragraph in paragraphs:
-        for match in _MID_SENTENCE_PROPER_RE.finditer(paragraph):
-            term = match.group(1).strip()
+        for term in _iter_mid_sentence_terms(paragraph):
             if term in _STOPWORDS:
                 continue
             counts[term] += 1
     ranked = [term for term, count in counts.most_common() if count >= min_count]
     return ranked[:limit]
+
+
+def _is_capitalized_word(word: str) -> bool:
+    """Return True for a title-case word such as Kurogane, Élodie, or François."""
+    return word[:1].isupper() and word[1:].islower()
+
+
+def _follows_sentence_boundary(paragraph: str, start: int) -> bool:
+    """Return True when the text before start opens a sentence, dialogue, or new line."""
+    preceding = paragraph[:start]
+    trimmed = preceding.rstrip()
+    if not trimmed or trimmed[-1] in _SENTENCE_END or trimmed[-1] in _DIALOGUE_OPENERS:
+        return True
+    return preceding.rstrip(" \t").endswith(("\n", "\r"))
+
+
+def _iter_mid_sentence_terms(paragraph: str) -> Iterator[str]:
+    """Yield capitalized words, pairing adjacent title-case words into one term."""
+    words = list(_WORD_RE.finditer(paragraph))
+    position = 0
+    while position < len(words):
+        first = words[position]
+        if not _is_capitalized_word(first.group()) or _follows_sentence_boundary(paragraph, first.start()):
+            position += 1
+            continue
+        term = first.group()
+        next_position = position + 1
+        if next_position < len(words):
+            second = words[next_position]
+            gap = paragraph[first.end() : second.start()]
+            if not gap.strip(" \t") and _is_capitalized_word(second.group()):
+                term = f"{term} {second.group()}"
+                next_position += 1
+        yield term
+        position = next_position
