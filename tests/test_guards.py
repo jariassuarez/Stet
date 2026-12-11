@@ -69,3 +69,44 @@ def test_guards_accept_localized_numbers_word_boundary_glossary_and_latin_transl
     en = ["It was a dark and stormy night in 1924, and the wind howled through the trees."]
     es = ["Fue una noche oscura y tormentosa en 1924, y el viento aullaba entre los árboles."]
     assert check_paragraph_guards(en, es, intensity="light") is None
+
+
+def test_guards_cjk_glossary_enforced_without_word_boundaries():
+    orig = ["他悟出了天道的奥秘，随后踏上了漫长的旅途。"]
+    bad = ["He grasped the secret of the sky path and set out on a long journey."]
+    good = ["He grasped the secret of the Heavenly Dao and set out on a long journey."]
+    glossary = {"天道": "Heavenly Dao"}
+
+    feedback = check_paragraph_guards(orig, bad, intensity="balanced", glossary=glossary)
+    assert feedback is not None
+    assert "Heavenly Dao" in feedback
+    assert check_paragraph_guards(orig, good, intensity="balanced", glossary=glossary) is None
+
+
+def test_guards_cross_language_latin_non_english_and_unlisted_languages():
+    # Spanish -> French
+    es = ["Fue una noche oscura y tormentosa en 1924, pero el viento aullaba entre los árboles."]
+    fr = ["C'était une nuit sombre et orageuse en 1924, mais le vent hurlait dans les arbres."]
+    assert check_paragraph_guards(es, fr, intensity="light") is None
+
+    # English -> Dutch
+    en = ["It was a dark and stormy night in 1924, and the wind howled through the trees."]
+    nl = ["Het was een donkere en stormachtige nacht in 1924, en de wind huilde door de bomen."]
+    assert check_paragraph_guards(en, nl, intensity="light") is None
+
+
+def test_guards_decimal_number_normalization_and_mass_blanking():
+    # 1.5 must NOT match 15
+    feedback = check_paragraph_guards(["She drank 1.5 liters of water."], ["She drank 15 liters of water."])
+    assert feedback is not None
+    assert "1.5" in feedback
+
+    # 1.50 matches 1.5
+    assert check_paragraph_guards(["She drank 1.50 liters of water."], ["She drank 1.5 liters of water."]) is None
+
+    # Mass blanking of a multi-paragraph chapter must be rejected
+    orig = ["Paragraph one.", "Paragraph two.", "Paragraph three.", "Paragraph four."]
+    blanked = ["", "", "", "Paragraph four."]
+    mass_fb = check_paragraph_guards(orig, blanked)
+    assert mass_fb is not None
+    assert "blanked" in mass_fb.lower()

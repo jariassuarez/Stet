@@ -1,8 +1,6 @@
 """Dry-run estimation and post-run audit reports."""
 
 import json
-import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -10,7 +8,7 @@ from typing import Literal
 from stet.chunking import chunk_paragraph_ranges
 from stet.domain import Book
 from stet.llm import TokenUsage
-from stet.utils import estimate_tokens
+from stet.utils import atomic_write_text, estimate_tokens, validate_chapter_range
 
 ChapterOutcome = Literal["accepted", "kept_original", "skipped"]
 
@@ -82,22 +80,14 @@ def estimate_book_run(
     fidelity: bool = True,
 ) -> RunEstimate:
     """Estimate chapters, chunks, input tokens, and minimum API requests without calling models."""
-    count = len(book.chapters)
-    if not 0 <= initial <= count:
-        raise ValueError("Initial chapter out of range")
-    if not 0 <= final <= count:
-        raise ValueError("Final chapter out of range")
-    stop = final or count
-    if stop < initial:
-        raise ValueError("Final must be >= initial")
-
+    indices = validate_chapter_range(len(book.chapters), initial, final)
     editable_chapters = 0
     paragraphs = 0
     chunks = 0
     estimated_input_tokens = 0
-    roles_per_chunk = 1 + int(opinion) + int(fidelity)
+    editor_and_fidelity = 1 + int(fidelity)
 
-    for idx in range(initial, stop):
+    for idx in indices:
         chapter = book.chapters[idx]
         if not chapter.paragraphs:
             continue
@@ -109,15 +99,17 @@ def estimate_book_run(
         else:
             chunks += len(chunk_paragraph_ranges(chapter.paragraphs, max_tokens=max_chunk_tokens))
 
+    min_requests = chunks * editor_and_fidelity + (paragraphs if opinion else 0)
+
     book_name = Path(book.source_epub).name if book.source_epub else "(unnamed book)"
     return RunEstimate(
         book_name=book_name,
-        selected_chapters=stop - initial,
+        selected_chapters=len(indices),
         editable_chapters=editable_chapters,
         paragraphs=paragraphs,
         chunks=chunks,
         estimated_input_tokens=estimated_input_tokens,
-        min_requests=chunks * roles_per_chunk,
+        min_requests=min_requests,
     )
 
 
@@ -208,15 +200,5 @@ def render_json_report(report: RunReport) -> str:
 
 def write_report(report: RunReport, path: Path) -> Path:
     """Atomically write a RunReport as JSON (.json) or Markdown (all other extensions)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     content = render_json_report(report) if path.suffix.lower() == ".json" else render_markdown_report(report)
-    fd, tmp_name = tempfile.mkstemp(prefix=".report-", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return path
+    return atomic_write_text(path, content, prefix=".report-")

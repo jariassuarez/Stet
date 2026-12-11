@@ -33,13 +33,13 @@ def test_estimate_book_run_counts_chunks_tokens_and_requests():
     assert estimate.editable_chapters == 2
     assert estimate.paragraphs == 5
     assert estimate.chunks == 4  # 1 chunk for ch0 + 3 chunks for ch1
-    assert estimate.min_requests == 12  # 4 chunks * (editor + review + fidelity)
+    assert estimate.min_requests == 13  # 4 chunks * (editor + fidelity) + 5 paragraph reviews
     assert estimate.estimated_input_tokens > 0
 
     text = format_run_estimate(estimate)
     assert "sample-novel.epub" in text
     assert "4 chunk" in text
-    assert "12" in text
+    assert "13" in text
 
 
 def test_estimate_book_run_respects_range_and_disabled_checks():
