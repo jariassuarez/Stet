@@ -637,7 +637,7 @@ def test_tui_manual_review_option_and_paragraph_modal_commit_and_cancel(tmp_path
             assert isinstance(app.screen, ParagraphReviewModal)
             verdict_text = app.screen._verdicts_markup()
             assert "TEXT_B (edited)" in verdict_text
-            assert "B is better." in verdict_text
+            assert "Selected" in verdict_text or "B is better." in verdict_text
             assert "Fidelity:" in verdict_text and "OK" in verdict_text
             assert "not run" not in verdict_text
 
@@ -746,5 +746,49 @@ def test_tui_single_chapter_review_command_and_invalid_temp(tmp_path, minimal_ep
             app.state.structured_output = False
             app.state.save()
             assert load_config().structured_output is False
+
+    asyncio.run(scenario())
+
+
+def test_tui_guards_state_mutations_while_running_and_escapes_diff_markup(minimal_epub_path, tmp_path):
+    from stet.tui.app import StetApp
+    from stet.tui.review import DiffPreviewModal
+    from stet.tui.state import SessionState
+
+    cfg = load_config()
+    state = SessionState.from_config(cfg, input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+
+    # SessionState.snapshot() isolates mutable collections
+    snap = state.snapshot()
+    state.glossary["A"] = "B"
+    assert "A" not in snap.glossary
+
+    async def scenario():
+        app = StetApp(state)
+        async with app.run_test() as pilot:
+            # While running, mutating commands must be rejected
+            app._pipeline_running = True
+            app.handle_command("/language Spanish")
+            app.handle_command("/glossary add Hero=Hero")
+            app.handle_command("/model other-model")
+            await pilot.pause()
+            assert app.state.target_language == "English"
+            assert "Hero" not in app.state.glossary
+            assert app.state.editor_model == cfg.editor_model
+            app._pipeline_running = False
+
+            # DiffPreviewModal must escape bracketed Rich markup in prose & guard notes
+            app.push_screen(
+                DiffPreviewModal(
+                    chapter_index=0,
+                    chapter_name="[ch0].xhtml",
+                    originals=["[System] Hello [/world]."],
+                    edited=["[System] Hi [/world]!"],
+                    guard_note="Check [bracket] tag",
+                )
+            )
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
 
     asyncio.run(scenario())

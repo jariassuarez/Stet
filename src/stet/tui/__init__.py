@@ -19,6 +19,9 @@ def run_tui(
     no_copy: bool = False,
     structured_output: bool | None = None,
     glossary: dict[str, str] | None = None,
+    bilingual: bool = False,
+    update_language: bool = False,
+    resume: bool = True,
 ) -> int:
     """Launch Stet's interactive console and return its exit code."""
     state = SessionState.from_config(
@@ -32,6 +35,9 @@ def run_tui(
         no_copy=no_copy,
         structured_output=structured_output,
         glossary=glossary,
+        bilingual=bilingual,
+        update_language=update_language,
+        resume=resume,
     )
     app = StetApp(state)
     result = app.run()

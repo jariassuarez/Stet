@@ -6,7 +6,6 @@ import sys
 import zipfile
 from collections.abc import Sequence
 from contextlib import ExitStack
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from lxml.etree import LxmlError
@@ -22,16 +21,13 @@ from stet.prompts import VALID_INTENSITIES
 from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.utils import natural_sort_key
+from stet.utils import discover_epubs, stet_version
 
 logger = logging.getLogger(__name__)
 
 
 def _discover_books(directory: Path) -> list[Path]:
-    books = sorted(
-        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
-        key=lambda path: (natural_sort_key(path.name), path.name),
-    )
+    books = discover_epubs(directory)
     if not books:
         raise ValueError(f"No EPUB files in {directory}")
     return books
@@ -58,16 +54,9 @@ def _select_book(directory: Path) -> Path:
         print("Invalid selection. Please try again.")
 
 
-def _stet_version() -> str:
-    try:
-        return version("stet")
-    except PackageNotFoundError:
-        return "dev"
-
-
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Edit or translate EPUBs with language models")
-    parser.add_argument("--version", action="version", version=f"stet {_stet_version()}")
+    parser.add_argument("--version", action="version", version=f"stet {stet_version()}")
     parser.add_argument("--input", type=Path, help="EPUB file or directory containing EPUBs")
     parser.add_argument("--output", type=Path, help="Output directory")
     for role, prefix in [("editor", ""), ("reviewer", "reviewer-"), ("fidelity", "fidelity-")]:
@@ -173,6 +162,9 @@ def _launch_tui(
     no_copy: bool,
     structured_output: bool | None = None,
     glossary: dict[str, str] | None = None,
+    bilingual: bool = False,
+    update_language: bool = False,
+    resume: bool = True,
 ) -> int:
     from stet.tui import run_tui
 
@@ -187,6 +179,9 @@ def _launch_tui(
         no_copy=no_copy,
         structured_output=structured_output,
         glossary=glossary,
+        bilingual=bilingual,
+        update_language=update_language,
+        resume=resume,
     )
 
 
@@ -222,6 +217,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
 
         if _should_launch_tui(raw_argv, args.tui):
+            ignored_flags = [
+                flag
+                for flag, active in (
+                    ("--batch", args.batch),
+                    ("--dry-run", args.dry_run),
+                    ("--report", args.report is not None),
+                )
+                if active
+            ]
+            if ignored_flags:
+                logger.warning("Ignoring headless-only flag(s) in TUI mode: %s", ", ".join(ignored_flags))
             return _launch_tui(
                 config=config,
                 input_path=args.input,
@@ -233,6 +239,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 no_copy=args.no_copy,
                 structured_output=args.structured_output,
                 glossary=glossary_entries,
+                bilingual=args.bilingual,
+                update_language=args.update_language,
+                resume=args.resume,
             )
 
         use_opinion = config.opinion if args.opinion is None else args.opinion
