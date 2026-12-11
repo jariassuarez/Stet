@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 
 from stet.utils import atomic_write_text
@@ -18,9 +19,12 @@ def file_sha256(path: Path) -> str:
     if not path.is_file():
         return ""
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
     return digest.hexdigest()
 
 
@@ -40,9 +44,9 @@ class CheckpointStore:
             return cls(path, source_hash)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return cls(path, source_hash)
-        if not isinstance(raw, dict) or raw.get("source_sha256") != source_hash:
+        if not isinstance(raw, dict) or not source_hash or raw.get("source_sha256") != source_hash:
             return cls(path, source_hash)
         raw_chapters = raw.get("chapters")
         if not isinstance(raw_chapters, dict):
@@ -51,7 +55,8 @@ class CheckpointStore:
         for key, value in raw_chapters.items():
             if (
                 isinstance(key, str)
-                and key.isdigit()
+                and key.isascii()
+                and key.isdecimal()
                 and isinstance(value, list)
                 and all(isinstance(p, str) for p in value)
             ):
@@ -74,8 +79,15 @@ class CheckpointStore:
         )
         atomic_write_text(self.path, payload, prefix=".checkpoint-")
 
-    def clear(self) -> None:
-        """Remove the checkpoint file after a completed run."""
+    def clear(self, indices: Iterable[int] | None = None) -> None:
+        """Remove checkpointed chapters for *indices*, or every chapter when None."""
         with self._lock:
-            self.chapters.clear()
-            self.path.unlink(missing_ok=True)
+            if indices is None:
+                self.chapters.clear()
+            else:
+                for index in indices:
+                    self.chapters.pop(index, None)
+            if self.chapters:
+                self._write_locked()
+            else:
+                self.path.unlink(missing_ok=True)

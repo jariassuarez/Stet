@@ -1,3 +1,6 @@
+import threading
+from pathlib import Path
+
 import pytest
 
 from stet.domain import Book, Chapter
@@ -22,7 +25,7 @@ class TestBookCorrectionPipeline:
 
     @pytest.fixture
     def mock_repo(self, mocker):
-        return mocker.MagicMock(spec=["save_copy", "replace_chapters"])
+        return mocker.MagicMock(spec=["save_copy", "output_path", "replace_chapters"])
 
     @pytest.fixture
     def pipeline(self, mock_correction, mock_review, mock_repo):
@@ -557,3 +560,192 @@ class TestBookCorrectionPipeline:
         assert ctx.guard_note is not None
         assert ctx.review_verdict is None
         assert ctx.fidelity_check is None
+
+    def test_cancellation_does_not_wait_for_blocked_worker(self, mock_correction, mock_review, mock_repo):
+        from stet.pipeline import PipelineCancelledError
+
+        book = Book()
+        book.chapters = [Chapter(["Original one."], "ch0.xhtml")]
+        started = threading.Event()
+        release = threading.Event()
+        cancel = threading.Event()
+        errors: list[BaseException] = []
+
+        def block(chapter, *_args, **_kwargs):
+            started.set()
+            release.wait(timeout=30)
+            chapter.corrected = chapter.paragraphs.copy()
+
+        mock_correction.correct.side_effect = block
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=False,
+            fidelity=False,
+            output_dir="/output",
+            cancel_event=cancel,
+        )
+
+        def run_pipeline():
+            try:
+                pipeline.run(book)
+            except BaseException as exc:  # pragma: no cover - inspected below
+                errors.append(exc)
+
+        thread = threading.Thread(target=run_pipeline)
+        thread.start()
+        try:
+            assert started.wait(timeout=5), "worker did not start"
+            cancel.set()
+            thread.join(timeout=3)
+            assert not thread.is_alive(), "pipeline waited for the blocked worker to finish"
+        finally:
+            release.set()
+            thread.join(timeout=5)
+
+        assert len(errors) == 1
+        assert isinstance(errors[0], PipelineCancelledError)
+        mock_repo.replace_chapters.assert_not_called()
+
+    def test_review_is_not_called_when_cancelled(self, mock_correction, mock_review, mock_repo):
+        from stet.pipeline import PipelineCancelledError, PipelineEvent
+
+        cancel = threading.Event()
+        cancel.set()
+        events: list[PipelineEvent] = []
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=False,
+            output_dir="/output",
+            on_event=events.append,
+            cancel_event=cancel,
+        )
+
+        with pytest.raises(PipelineCancelledError):
+            pipeline._run_review(Chapter(["Original one."], "ch0.xhtml"), 0, 1, 1)
+
+        mock_review.review.assert_not_called()
+        assert events == []
+
+    def test_manual_review_backfill_is_not_started_when_cancelled(self, mock_correction, mock_review, mock_repo):
+        from stet.pipeline import PipelineCancelledError
+
+        cancel = threading.Event()
+        cancel.set()
+        chapter = Chapter(["Original one."], "ch0.xhtml")
+        chapter.corrected = ["Edited one."]
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=False,
+            output_dir="/output",
+            on_batch_wait=lambda batch: True,
+            cancel_event=cancel,
+        )
+
+        with pytest.raises(PipelineCancelledError):
+            pipeline._populate_missing_verdicts_for_manual_review(chapter, 0, 1, None, None)
+
+        mock_review.review.assert_not_called()
+
+    def test_partial_range_preserves_checkpointed_chapters_outside_range(
+        self, tmp_path, mock_correction, mock_review, mock_repo, minimal_epub_path
+    ):
+        from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256
+
+        book = Book()
+        book.source_epub = minimal_epub_path
+        book.chapters = [
+            Chapter(["ch0 p1"], "OEBPS/chapter1.xhtml"),
+            Chapter(["ch1 p1"], "OEBPS/chapter2.xhtml"),
+            Chapter(["ch2 p1"], "OEBPS/chapter3.xhtml"),
+        ]
+        dest = tmp_path / "out" / "minimal.epub"
+        mock_repo.output_path.return_value = dest
+        source_hash = file_sha256(Path(minimal_epub_path))
+        cp_file = checkpoint_path(dest)
+        seed = CheckpointStore.load(cp_file, source_hash)
+        seed.record(0, ["Checkpointed ch0"])
+
+        mock_correction.correct.side_effect = lambda chapter: setattr(
+            chapter, "corrected", [f"Edited {p}" for p in chapter.paragraphs]
+        )
+
+        def build_pipeline() -> BookCorrectionPipeline:
+            return BookCorrectionPipeline(
+                correction_service=mock_correction,
+                review_service=mock_review,
+                repository=mock_repo,
+                max_workers=1,
+                opinion=False,
+                fidelity=False,
+                output_dir=str(tmp_path / "out"),
+                resume=True,
+            )
+
+        build_pipeline().run(book, initial=1, final=2)
+
+        assert cp_file.is_file()
+        assert CheckpointStore.load(cp_file, source_hash).chapters == {0: ["Checkpointed ch0"]}
+
+        build_pipeline().run(book)
+
+        assert not cp_file.exists()
+
+    def test_manual_review_context_candidate_reflects_backfilled_review_selection(
+        self, mock_correction, mock_review, mock_repo
+    ):
+        from stet.models import ReviewVerdict
+
+        chapter = Chapter(["The expedition departed on May 14, 1892 with 42 horses."], "ch0.xhtml")
+        book = Book()
+        book.chapters = [chapter]
+
+        def edit(ch, *_args, **_kwargs):
+            ch.corrected = ["The expedition departed in May with many horses."]
+
+        verdict = ReviewVerdict(
+            better="TEXT_A",
+            reasoning="Original is better.",
+            text_a_quality="Good",
+            text_b_quality="Awkward",
+            comparison="A wins.",
+            recommendation="",
+        )
+
+        def review_selects_originals(ch):
+            ch.corrected = list(ch.paragraphs)
+            return verdict
+
+        mock_correction.correct.side_effect = edit
+        mock_correction.correct_with_feedback.side_effect = edit
+        mock_review.review.side_effect = review_selects_originals
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=False,
+            enable_guards=True,
+            output_dir="/output",
+            defer_save=True,
+            on_batch_wait=lambda batch: True,
+        )
+        pipeline.run(book)
+
+        ctx = pipeline.chapter_reviews[0]
+        assert ctx.auto_outcome == "kept_original"
+        assert ctx.review_verdict == verdict
+        assert ctx.edited == tuple(chapter.paragraphs)
+        mock_review.review.assert_called_once()
