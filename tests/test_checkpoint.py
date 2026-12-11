@@ -1,3 +1,4 @@
+import json
 import threading
 from pathlib import Path
 
@@ -93,3 +94,60 @@ def test_pipeline_resumes_from_checkpoint_after_cancellation(tmp_path, mocker, m
     assert book.chapters[1].corrected == ["Edited2 ch1 p1"]
     assert not cp_file.exists()
     assert file_sha256(Path(minimal_epub_path))
+
+
+def test_load_returns_empty_store_for_invalid_utf8(tmp_path):
+    cp_file = tmp_path / "book.epub.stet-checkpoint.json"
+    cp_file.write_bytes(b'{"source_sha256": "abc123", "chapters": {"0": ["\xff"]}}')
+
+    store = CheckpointStore.load(cp_file, source_hash="abc123")
+
+    assert store.chapters == {}
+
+
+def test_load_skips_non_ascii_decimal_digit_keys(tmp_path):
+    cp_file = tmp_path / "book.epub.stet-checkpoint.json"
+    cp_file.write_text(
+        json.dumps({"source_sha256": "abc123", "chapters": {"0": ["Edited"], "\u00b2": ["Invalid"]}}),
+        encoding="utf-8",
+    )
+
+    store = CheckpointStore.load(cp_file, source_hash="abc123")
+
+    assert store.chapters == {0: ["Edited"]}
+
+
+def test_file_sha256_returns_empty_string_for_unreadable_file(tmp_path, mocker):
+    target = tmp_path / "book.epub"
+    target.write_bytes(b"content")
+    mocker.patch.object(Path, "open", side_effect=PermissionError("denied"))
+
+    assert file_sha256(target) == ""
+
+
+def test_load_ignores_checkpoint_when_source_hash_is_empty(tmp_path):
+    cp_file = tmp_path / "book.epub.stet-checkpoint.json"
+    cp_file.write_text(
+        json.dumps({"source_sha256": "", "chapters": {"0": ["Stale"]}}),
+        encoding="utf-8",
+    )
+
+    store = CheckpointStore.load(cp_file, source_hash="")
+
+    assert store.chapters == {}
+
+
+def test_clear_selected_indices_preserves_other_chapters(tmp_path):
+    cp_file = tmp_path / "book.epub.stet-checkpoint.json"
+    store = CheckpointStore.load(cp_file, source_hash="abc123")
+    store.record(0, ["keep"])
+    store.record(1, ["drop"])
+
+    store.clear([1])
+
+    assert cp_file.is_file()
+    assert CheckpointStore.load(cp_file, "abc123").chapters == {0: ["keep"]}
+
+    store.clear([0])
+
+    assert not cp_file.exists()

@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sys
+import threading
 import zipfile
 from collections.abc import Sequence
 from contextlib import ExitStack
@@ -214,7 +215,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             preset=args.preset,
         )
 
-        glossary_entries = load_glossary(args.glossary).entries if args.glossary is not None else None
+        glossary_entries = None
+        if args.glossary is not None:
+            if not args.glossary.is_file():
+                raise ValueError(f"Glossary file not found: {args.glossary}")
+            glossary_entries = load_glossary(args.glossary).entries
 
         if _should_launch_tui(raw_argv, args.tui):
             ignored_flags = [
@@ -283,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(format_run_estimate(estimate))
                 continue
 
+            cancel_event = threading.Event()
             destination = repository.output_path(book, output)
             if args.no_copy and not destination.is_file():
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
@@ -299,6 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         glossary=glossary_entries,
                         style_guide=style_guide,
                         structured_output=use_structured,
+                        cancel_event=cancel_event,
                     )
                 )
                 reviewer = editor
@@ -315,6 +322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             glossary=glossary_entries,
                             style_guide=style_guide,
                             structured_output=use_structured,
+                            cancel_event=cancel_event,
                         )
                     )
                 if use_fidelity:
@@ -329,11 +337,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                             glossary=glossary_entries,
                             style_guide=style_guide,
                             structured_output=use_structured,
+                            cancel_event=cancel_event,
                         )
                     )
                 pipeline = BookCorrectionPipeline(
-                    CorrectionService(editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP),
-                    ReviewService(reviewer, fidelity, randomize_order=True, max_chunk_tokens=chunk_limit),
+                    CorrectionService(
+                        editor,
+                        max_chunk_tokens=chunk_limit,
+                        chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                        cancel_event=cancel_event,
+                    ),
+                    ReviewService(
+                        reviewer,
+                        fidelity,
+                        randomize_order=True,
+                        max_chunk_tokens=chunk_limit,
+                        cancel_event=cancel_event,
+                    ),
                     repository,
                     max_workers=config.default_max_workers,
                     opinion=use_opinion,
@@ -346,8 +366,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     resume=args.resume,
                     bilingual=args.bilingual,
                     target_language_metadata=config.target_language if args.update_language else None,
+                    cancel_event=cancel_event,
                 )
-                pipeline.run(book, args.initial, args.final)
+                try:
+                    pipeline.run(book, args.initial, args.final)
+                except KeyboardInterrupt:
+                    cancel_event.set()
+                    raise
                 clients = [editor]
                 if reviewer is not editor:
                     clients.append(reviewer)

@@ -120,8 +120,9 @@ class StetApp(App[int]):
         temp_label = "default" if self.state.editor_temperature is None else f"{self.state.editor_temperature:g}"
         topbar = (
             f"stet v{stet_version()}   │   "
-            f"model: {self.state.editor_model} ({mask_secret(self.state.editor_api_key)})   │   "
-            f"lang: {self.state.target_language}   │   "
+            f"model: {escape_markup(self.state.editor_model)} "
+            f"({escape_markup(mask_secret(self.state.editor_api_key))})   │   "
+            f"lang: {escape_markup(self.state.target_language)}   │   "
             f"intensity: {self.state.edit_intensity}   │   "
             f"temp: {temp_label}"
         )
@@ -130,20 +131,21 @@ class StetApp(App[int]):
         if self.state.book_path is not None:
             stop = self.state.final or self.state.chapter_count
             book_line = (
-                f"[bold]Book:[/]     {self.state.book_path} "
-                f"({self.state.chapter_count} chapters, range {self.state.initial}..{stop} -> {self.state.output_dir}/)"
+                f"[bold]Book:[/]     {escape_markup(str(self.state.book_path))} "
+                f"({self.state.chapter_count} chapters, range {self.state.initial}..{stop} "
+                f"-> {escape_markup(self.state.output_dir)}/)"
             )
         else:
             book_line = "[bold]Book:[/]     [yellow](none selected — press ^B or run /book)[/]"
 
         _, _, rev_model, _ = self.state.effective_reviewer()
         _, _, fid_model, _ = self.state.effective_fidelity()
-        rev_desc = f"on ({rev_model})" if self.state.opinion else "off"
-        fid_desc = f"on ({fid_model})" if self.state.fidelity else "off"
+        rev_desc = f"on ({escape_markup(rev_model)})" if self.state.opinion else "off"
+        fid_desc = f"on ({escape_markup(fid_model)})" if self.state.fidelity else "off"
         mode_desc = "update (--no-copy)" if self.state.no_copy else "fresh copy"
         manual_suffix = " · [cyan]Manual review: on[/]" if self.state.manual_review else ""
         pipeline_line = (
-            f"[bold]Pipeline:[/] Editor [{self.state.editor_base_url}] · "
+            f"[bold]Pipeline:[/] Editor [{escape_markup(self.state.editor_base_url)}] · "
             f"Review [{rev_desc}] · Fidelity [{fid_desc}] · "
             f"Workers: {self.state.max_workers} · Output: {mode_desc}{manual_suffix}"
         )
@@ -164,13 +166,21 @@ class StetApp(App[int]):
             self._row_keys[idx] = key
             table.add_row(f"{idx:02d}", Path(self.state.chapter_paths[idx]).name, "ready", "-", key=key)
 
+    def _modal_is_open(self) -> bool:
+        return len(self.screen_stack) > 1
+
     def action_open_book_modal(self) -> None:
+        if self._modal_is_open():
+            return
         if self._pipeline_running:
             self._write_log("[yellow]Cannot change book while a run is in progress.[/]")
             return
-        self.push_screen(BookSelectModal(self.state), self._on_modal_closed("Book selection updated."))
+        previous_book = self.state.book_path
+        self.push_screen(BookSelectModal(self.state), self._on_book_modal_closed(previous_book))
 
     def action_open_model_modal(self) -> None:
+        if self._modal_is_open():
+            return
         if self._pipeline_running:
             self._write_log("[yellow]Cannot change model settings while a run is in progress.[/]")
             return
@@ -180,6 +190,8 @@ class StetApp(App[int]):
         )
 
     def action_open_options_modal(self) -> None:
+        if self._modal_is_open():
+            return
         if self._pipeline_running:
             self._write_log("[yellow]Cannot change options while a run is in progress.[/]")
             return
@@ -190,6 +202,17 @@ class StetApp(App[int]):
             if changed:
                 self._refresh_ui()
                 self._write_log(f"[green]{success_message}[/]")
+            self.query_one("#command-input", Input).focus()
+
+        return callback
+
+    def _on_book_modal_closed(self, previous_book: Path | None) -> Callable[[bool | None], None]:
+        def callback(changed: bool | None) -> None:
+            if changed:
+                if self.state.book_path != previous_book:
+                    self.reset_run_state()
+                self._refresh_ui()
+                self._write_log("[green]Book selection updated.[/]")
             self.query_one("#command-input", Input).focus()
 
         return callback
@@ -208,6 +231,8 @@ class StetApp(App[int]):
         self.exit(0)
 
     def action_cancel_run(self) -> None:
+        if self._modal_is_open():
+            return
         if not self._pipeline_running or self._cancel_event is None:
             self._write_log("[dim]No active run to cancel.[/]")
             return
@@ -217,6 +242,8 @@ class StetApp(App[int]):
         self._write_log("[yellow]Cancellation requested — waiting for active requests to stop...[/]")
 
     def action_start_run(self) -> None:
+        if self._modal_is_open():
+            return
         if self._pipeline_running:
             self._write_log("[yellow]A run is already in progress.[/]")
             return
@@ -265,28 +292,31 @@ class StetApp(App[int]):
     def _test_endpoints_worker(self, targets: list[tuple[list[str], str, str, str]]) -> None:
         for roles, url, key, model in targets:
             label = "/".join(roles)
+            safe_url = escape_markup(url)
+            safe_model = escape_markup(model)
             start = time.perf_counter()
             try:
                 models = self._model_fetcher(url, key)
                 elapsed = time.perf_counter() - start
                 if not models:
-                    msg = f"[yellow]![/] {label} ({url}): reachable, but returned no models [{elapsed:.2f}s]"
+                    msg = f"[yellow]![/] {label} ({safe_url}): reachable, but returned no models [{elapsed:.2f}s]"
                 elif model in models:
                     msg = (
-                        f"[green]✓[/] {label} ({url}): OK — {len(models)} models; '{model}' available [{elapsed:.2f}s]"
+                        f"[green]✓[/] {label} ({safe_url}): OK — {len(models)} models; "
+                        f"'{safe_model}' available [{elapsed:.2f}s]"
                     )
                 else:
                     msg = (
-                        f"[yellow]![/] {label} ({url}): reachable ({len(models)} models), "
-                        f"but '{model}' not listed [{elapsed:.2f}s]"
+                        f"[yellow]![/] {label} ({safe_url}): reachable ({len(models)} models), "
+                        f"but '{safe_model}' not listed [{elapsed:.2f}s]"
                     )
             except OpenAIError as exc:
                 elapsed = time.perf_counter() - start
                 status = getattr(exc, "status_code", "n/a")
-                msg = f"[red]✗[/] {label} ({url}): failed ({type(exc).__name__}, HTTP status {status}) [{elapsed:.2f}s]"
+                msg = f"[red]✗[/] {label} ({safe_url}): failed ({type(exc).__name__}, HTTP status {status}) [{elapsed:.2f}s]"
             except Exception as exc:
                 elapsed = time.perf_counter() - start
-                msg = f"[red]✗[/] {label} ({url}): failed ({type(exc).__name__}) [{elapsed:.2f}s]"
+                msg = f"[red]✗[/] {label} ({safe_url}): failed ({type(exc).__name__}) [{elapsed:.2f}s]"
             self.call_from_thread(self._write_log, msg)
 
     def _populate_for_run(self) -> None:
@@ -303,10 +333,20 @@ class StetApp(App[int]):
         progress.update(total=max(len(selected), 1), progress=0)
         self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
         self._write_log(
-            f"[cyan]Starting run:[/] {self.state.book_path} "
-            f"(chapters {self.state.initial}..{stop}, lang={self.state.target_language}, "
+            f"[cyan]Starting run:[/] {escape_markup(str(self.state.book_path))} "
+            f"(chapters {self.state.initial}..{stop}, lang={escape_markup(self.state.target_language)}, "
             f"intensity={self.state.edit_intensity})"
         )
+
+    def reset_run_state(self) -> None:
+        """Forget all per-book run state after the selected book changes."""
+        self._last_book = None
+        self._chapter_reviews.clear()
+        self._committed_chapters.clear()
+        self._fresh_commit_pending = False
+        self._pending_batch.clear()
+        self._batch_continue_event = None
+        self._last_report = None
 
     def _set_active_book(self, book: Book) -> None:
         self._last_book = book
@@ -337,10 +377,17 @@ class StetApp(App[int]):
             with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
-                        clients.editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
+                        clients.editor,
+                        max_chunk_tokens=chunk_limit,
+                        chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                        cancel_event=cancel_event,
                     ),
                     ReviewService(
-                        clients.reviewer, clients.fidelity, randomize_order=True, max_chunk_tokens=chunk_limit
+                        clients.reviewer,
+                        clients.fidelity,
+                        randomize_order=True,
+                        max_chunk_tokens=chunk_limit,
+                        cancel_event=cancel_event,
                     ),
                     repository,
                     max_workers=snap.max_workers,
@@ -440,7 +487,7 @@ class StetApp(App[int]):
         for src, dst in proposed.items():
             if src not in self.state.glossary:
                 self.state.glossary[src] = dst
-                added.append(f"{src} -> {dst}")
+                added.append(f"{escape_markup(src)} -> {escape_markup(dst)}")
         if added:
             self.state.save_book_glossary()
             self._write_log("[green]AI glossary added:[/] " + ", ".join(added))
@@ -517,6 +564,7 @@ class StetApp(App[int]):
                     editor,
                     max_chunk_tokens=snap.max_chunk_tokens or None,
                     chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                    cancel_event=cancel_event,
                 )
                 if feedback:
                     service.correct_with_feedback(chapter, feedback)
@@ -565,6 +613,7 @@ class StetApp(App[int]):
                     editor,
                     max_chunk_tokens=snap.max_chunk_tokens or None,
                     chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                    cancel_event=cancel_event,
                 )
                 service.correct(chapter)
             guard_note = check_paragraph_guards(
@@ -628,6 +677,11 @@ class StetApp(App[int]):
                 return False
         return not (self._cancel_event is not None and self._cancel_event.is_set())
 
+    def _review_modal_allowed(self, index: int) -> bool:
+        if not self._pipeline_running:
+            return True
+        return index in self._pending_batch and self._batch_continue_event is not None
+
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id != "chapters":
             return
@@ -637,7 +691,10 @@ class StetApp(App[int]):
         index = int(raw_key)
         ctx = self._chapter_reviews.get(index)
         if ctx is not None and self._last_book is not None:
-            self._open_single_chapter_review_modal(self._last_book, index, ctx)
+            if self._review_modal_allowed(index):
+                self._open_single_chapter_review_modal(self._last_book, index, ctx)
+            else:
+                self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
             return
         if not self._pipeline_running and self.state.book_path is not None:
             self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
@@ -697,10 +754,17 @@ class StetApp(App[int]):
             with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
-                        clients.editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
+                        clients.editor,
+                        max_chunk_tokens=chunk_limit,
+                        chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                        cancel_event=cancel_event,
                     ),
                     ReviewService(
-                        clients.reviewer, clients.fidelity, randomize_order=True, max_chunk_tokens=chunk_limit
+                        clients.reviewer,
+                        clients.fidelity,
+                        randomize_order=True,
+                        max_chunk_tokens=chunk_limit,
+                        cancel_event=cancel_event,
                     ),
                     EpubRepository(),
                     max_workers=1,
@@ -740,6 +804,9 @@ class StetApp(App[int]):
         self._open_single_chapter_review_modal(target_book, index, ctx)
 
     def _open_single_chapter_review_modal(self, book: Book, index: int, ctx: ChapterReviewContext) -> None:
+        if not self._review_modal_allowed(index):
+            self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
+            return
         self._last_book = book
         self._chapter_reviews[index] = ctx
 

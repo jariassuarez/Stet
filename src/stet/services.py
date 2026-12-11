@@ -3,10 +3,11 @@
 import logging
 import random
 import re
+import threading
 
 from stet.chunking import chunk_paragraph_ranges, format_chunk_with_context
 from stet.domain import Chapter
-from stet.llm import LLMClient
+from stet.llm import LLMClient, RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 
 logger = logging.getLogger(__name__)
@@ -14,6 +15,12 @@ logger = logging.getLogger(__name__)
 _TEXT_LABEL_RE = re.compile(r"\b(TEXT)([ _])([AB])\b", re.IGNORECASE)
 _GLOBAL_PARA_PREFIX_RE = re.compile(r"^Focus on paragraph\(s\)\s+[0-9,\s]+:\s*", re.IGNORECASE)
 _GLOBAL_PARA_REF_RE = re.compile(r"\b(paragraph)\s+(\d+)\b", re.IGNORECASE)
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    """Raise when a cooperative cancellation has been requested."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCancelledError("Processing cancelled")
 
 
 def _swap_text_labels(text: str) -> str:
@@ -29,8 +36,6 @@ def _swap_text_labels(text: str) -> str:
 
 def _localize_chunk_feedback(feedback: str, start: int, end: int, local_flagged: list[int]) -> str:
     """Rewrite chapter-global paragraph indices in *feedback* into chunk-local indices."""
-    if start == 0:
-        return feedback
     cleaned = _GLOBAL_PARA_PREFIX_RE.sub("", feedback)
     rewrote = False
 
@@ -40,7 +45,7 @@ def _localize_chunk_feedback(feedback: str, start: int, end: int, local_flagged:
         if start <= num < end:
             rewrote = True
             return f"{word} {num - start}"
-        return match.group(0)
+        return f"{word} outside this chunk"
 
     localized = _GLOBAL_PARA_REF_RE.sub(_replace_para, cleaned)
     if local_flagged and not rewrote:
@@ -58,6 +63,7 @@ class CorrectionService:
         *,
         max_chunk_tokens: int | None = None,
         chunk_overlap: int = 0,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize with an LLM client and optional token-based chapter chunking."""
         if chunk_overlap < 0:
@@ -65,6 +71,7 @@ class CorrectionService:
         self._llm = llm
         self._max_chunk_tokens = max_chunk_tokens
         self._chunk_overlap = chunk_overlap
+        self._cancel_event = cancel_event
 
     def _chunk_ranges(self, chapter: Chapter) -> list[tuple[int, int]]:
         if not chapter.paragraphs:
@@ -82,6 +89,7 @@ class CorrectionService:
 
     def correct(self, chapter: Chapter) -> None:
         """Correct a chapter in-place using the LLM."""
+        _raise_if_cancelled(self._cancel_event)
         logger.debug("Correcting chapter %s (%d paragraphs)", chapter.source_path, len(chapter.paragraphs))
         ranges = self._chunk_ranges(chapter)
         if not ranges:
@@ -92,6 +100,7 @@ class CorrectionService:
         else:
             merged: list[str] = []
             for start, end in ranges:
+                _raise_if_cancelled(self._cancel_event)
                 merged.extend(self._llm.correct(self._format_chunk(chapter.paragraphs, start, end)))
             chapter.corrected = merged
         logger.debug("Correction produced %d paragraph(s)", len(chapter.corrected))
@@ -104,6 +113,7 @@ class CorrectionService:
         flagged_paragraphs: list[int] | None = None,
     ) -> None:
         """Apply reviewer feedback using the editor model, re-editing only flagged chunks when possible."""
+        _raise_if_cancelled(self._cancel_event)
         ranges = self._chunk_ranges(chapter)
         if not ranges:
             chapter.corrected = self._llm.correct_with_feedback("", feedback)
@@ -114,7 +124,7 @@ class CorrectionService:
             chapter.corrected = self._llm.correct_with_feedback(original, feedback)
             return
 
-        flagged = set(flagged_paragraphs) if flagged_paragraphs else set()
+        flagged = {idx for idx in flagged_paragraphs or [] if 0 <= idx < len(chapter.paragraphs)}
         can_target = bool(flagged) and len(chapter.corrected) == len(chapter.paragraphs)
         merged: list[str] = []
         for start, end in ranges:
@@ -123,6 +133,7 @@ class CorrectionService:
             else:
                 local_flagged = sorted(idx - start for idx in flagged if start <= idx < end)
                 chunk_feedback = _localize_chunk_feedback(feedback, start, end, local_flagged)
+                _raise_if_cancelled(self._cancel_event)
                 merged.extend(
                     self._llm.correct_with_feedback(self._format_chunk(chapter.paragraphs, start, end), chunk_feedback)
                 )
@@ -140,6 +151,7 @@ class ReviewService:
         randomize_order: bool = False,
         rng: random.Random | None = None,
         max_chunk_tokens: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize with separate LLM clients for review and fidelity."""
         self._reviewer_llm = reviewer_llm
@@ -147,6 +159,7 @@ class ReviewService:
         self._randomize_order = randomize_order
         self._rng = rng or random.Random()
         self._max_chunk_tokens = max_chunk_tokens
+        self._cancel_event = cancel_event
 
     def _chunk_ranges(self, chapter: Chapter) -> list[tuple[int, int]] | None:
         if (
@@ -176,6 +189,7 @@ class ReviewService:
 
         TEXT_A is the original paragraph and TEXT_B is the edited paragraph.
         """
+        _raise_if_cancelled(self._cancel_event)
         logger.debug("Reviewing chapter %s paragraph by paragraph", chapter.source_path)
         if not chapter.paragraphs or len(chapter.paragraphs) != len(chapter.corrected):
             return self._review_pair("\n\n".join(chapter.paragraphs), "\n\n".join(chapter.corrected))
@@ -189,6 +203,7 @@ class ReviewService:
             if orig == edited or not edited.strip():
                 selected.append(edited)
                 continue
+            _raise_if_cancelled(self._cancel_event)
             verdict = self._review_pair(orig, edited)
             verdicts.append(verdict)
             if verdict.better == "TEXT_B":
@@ -230,6 +245,7 @@ class ReviewService:
 
     def check_fidelity(self, chapter: Chapter) -> FidelityCheck:
         """Check a corrected chapter for factual fidelity against the original, aggregating across chunks."""
+        _raise_if_cancelled(self._cancel_event)
         logger.debug("Checking fidelity for chapter %s", chapter.source_path)
         ranges = self._chunk_ranges(chapter)
         if ranges is None:
@@ -242,6 +258,7 @@ class ReviewService:
         recommendations: list[str] = []
 
         for start, end in ranges:
+            _raise_if_cancelled(self._cancel_event)
             chunk_len = end - start
             result = self._fidelity_llm.check_fidelity(
                 "\n\n".join(chapter.paragraphs[start:end]),

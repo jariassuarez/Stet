@@ -134,7 +134,7 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
 
     def compose(self) -> ComposeResult:
         total = len(self._ctx.originals)
-        name = Path(self._ctx.source_path).name or self._ctx.source_path
+        name = escape_markup(Path(self._ctx.source_path).name or self._ctx.source_path)
         flagged_set = (
             set(self._ctx.fidelity_check.flagged_paragraphs)
             if self._ctx.fidelity_check is not None and self._ctx.fidelity_check.has_issues

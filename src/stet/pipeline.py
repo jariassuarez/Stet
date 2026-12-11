@@ -4,7 +4,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -155,6 +155,7 @@ class BookCorrectionPipeline:
         return validate_chapter_range(len(book.chapters), initial, final)
 
     def _run_review(self, chapter: Chapter, index: int, attempt: int, total: int) -> ReviewVerdict:
+        self._check_cancelled()
         self._emit(
             PipelineEvent(
                 stage="reviewing",
@@ -238,6 +239,7 @@ class BookCorrectionPipeline:
             and any(p.strip() for p in chapter.corrected)
         ):
             return last_verdict, last_fidelity
+        self._check_cancelled()
         if self._opinion and last_verdict is None:
             last_verdict = self._run_review(chapter, index, 3, total)
         if self._fidelity and last_fidelity is None:
@@ -299,10 +301,10 @@ class BookCorrectionPipeline:
                 else:
                     self._correction.correct_with_feedback(chapter, evaluation.feedback)
         logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
-        last_candidate = tuple(chapter.corrected)
         last_verdict, last_fidelity = self._populate_missing_verdicts_for_manual_review(
             chapter, index, total, last_verdict, last_fidelity
         )
+        last_candidate = tuple(chapter.corrected)
         chapter.corrected = []
         return _ChapterAttemptOutcome(
             outcome="kept_original",
@@ -422,10 +424,15 @@ class BookCorrectionPipeline:
         attempt_outcomes: dict[int, _ChapterAttemptOutcome],
     ) -> tuple[int, int]:
         self._check_cancelled()
-        with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
-            futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in batch}
-            try:
-                for future in as_completed(futures):
+        executor = ThreadPoolExecutor(max_workers=self._max_workers)
+        futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in batch}
+        pending = set(futures)
+        try:
+            while pending:
+                done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                for future in futures:
+                    if future not in done:
+                        continue
                     res = future.result()
                     index = futures[future]
                     chapter = book.chapters[index]
@@ -436,7 +443,6 @@ class BookCorrectionPipeline:
                     self._record_review_context(book, index, res)
                     if store is not None:
                         store.record(index, chapter.corrected)
-                    self._check_cancelled()
                     completed += 1
                     completed_tokens += estimate_tokens("\n\n".join(chapter.paragraphs))
                     elapsed = time.perf_counter() - start
@@ -461,17 +467,21 @@ class BookCorrectionPipeline:
                             tokens_per_sec=tok_per_sec,
                         )
                     )
-            except RequestCancelledError as exc:
-                for pending in futures:
-                    pending.cancel()
-                self._emit(PipelineEvent(stage="cancelled", total=total, elapsed=time.perf_counter() - start))
-                if isinstance(exc, PipelineCancelledError):
-                    raise
-                raise PipelineCancelledError("Processing cancelled") from exc
-            except BaseException:
-                for pending in futures:
-                    pending.cancel()
+                self._check_cancelled()
+            executor.shutdown(wait=True)
+        except RequestCancelledError as exc:
+            for future in futures:
+                future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            self._emit(PipelineEvent(stage="cancelled", total=total, elapsed=time.perf_counter() - start))
+            if isinstance(exc, PipelineCancelledError):
                 raise
+            raise PipelineCancelledError("Processing cancelled") from exc
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
         return completed, completed_tokens
 
     def _apply_manual_reviews(
@@ -529,7 +539,7 @@ class BookCorrectionPipeline:
         else:
             self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
         if store is not None:
-            store.clear()
+            store.clear(indices)
 
     def run(self, book: Book, initial: int = 0, final: int = 0) -> None:
         """Run correction on the specified range and save all selected chapters together."""

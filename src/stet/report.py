@@ -124,10 +124,16 @@ def format_run_estimate(estimate: RunEstimate) -> str:
     )
 
 
+def _escape_markdown_inline(value: str) -> str:
+    """Flatten text to one line and neutralize delimiters that break tables or code spans."""
+    text = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "&#96;")
+
+
 def render_markdown_report(report: RunReport) -> str:
     """Render a RunReport as a GitHub-flavored Markdown audit document."""
     lines = [
-        f"# Stet Run Report: {report.book_name}",
+        f"# Stet Run Report: {_escape_markdown_inline(report.book_name)}",
         "",
         f"- **Elapsed:** {report.elapsed_seconds:.1f}s",
         f"- **Chapters:** {len(report.chapters)} total "
@@ -149,7 +155,8 @@ def render_markdown_report(report: RunReport) -> str:
     )
     for ch in report.chapters:
         lines.append(
-            f"| {ch.chapter_index} | `{ch.source_path}` | {ch.status} | {ch.attempts} "
+            f"| {ch.chapter_index} | `{_escape_markdown_inline(ch.source_path)}` "
+            f"| {_escape_markdown_inline(ch.status)} | {ch.attempts} "
             f"| {ch.changed_paragraphs} / {ch.paragraphs} |"
         )
 
@@ -157,9 +164,12 @@ def render_markdown_report(report: RunReport) -> str:
     if flagged:
         lines.extend(["", "## Retry Feedback", ""])
         for ch in flagged:
-            lines.append(f"### Chapter {ch.chapter_index} (`{ch.source_path}` — {ch.status})")
+            lines.append(
+                f"### Chapter {ch.chapter_index} "
+                f"(`{_escape_markdown_inline(ch.source_path)}` — {_escape_markdown_inline(ch.status)})"
+            )
             for idx, note in enumerate(ch.feedback_history, start=1):
-                lines.append(f"{idx}. {note}")
+                lines.append(f"{idx}. {_escape_markdown_inline(note)}")
             lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
