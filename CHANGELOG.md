@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.1
+
+- **EPUB bilingual output:** insert `<p class="stet-source">` inside list, table, and description containers, before loose block tail text, after top-level inline runs, and from comments, entities, or processing instructions without dropping the XHTML namespace or reversing paragraph order.
+- **Cancellation and checkpoints:** check cooperative cancellation before every model request and at review/chunk boundaries, stop waiting for in-flight workers on cancel or worker error, clear only the checkpointed chapters published by a partial range, and ignore corrupt, unreadable, non-UTF-8, empty-hash, or non-ASCII-keyed checkpoints.
+- **Guardrails:** detect CJK-adjacent numbers and English ordinals/units, preserve three-decimal floats instead of treating them as thousands-grouped integers, compare dominant Unicode scripts so same-script non-Latin edits keep their similarity floors, treat tied stopword scores as uncertain, and match digit-bounded glossary terms in CJK text.
+- **Configuration and I/O:** reject missing `--glossary` files, ignore whitespace-only worker/chunk/temperature overrides, let an explicit empty `--style-guide` clear env/stored guides, preserve existing parent directory permissions in owner-only atomic writes, and return no EPUBs for unreadable directories.
+- **TUI safety:** reset cached per-book run state on book/profile switches, block review modals and priority shortcuts during active runs or behind open modals, escape user/path/exception/model text before Rich markup, resolve inherited reviewer/fidelity settings from effective parent values, preserve bilingual/update-language/resume flags across `/profile use`, and clear stale glossaries when a new book's glossary cannot load.
+- **Reports and repository:** escape Markdown table delimiters and flatten multiline retry feedback, and reject negative or out-of-range chapter indices in repository updates.
+
 ## v0.6.0
 
 - **Paragraph-by-paragraph independent style review:** `ReviewService.review()` now evaluates each changed non-empty paragraph independently against its original (with randomized A/B ordering to prevent position bias) and selects the better-written version at every paragraph position; `fidelity` then evaluates the resulting chapter (aggregating flagged paragraphs across all chunks) and gives the final verdict.
