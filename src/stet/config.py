@@ -226,8 +226,10 @@ def _resolve_temperature(
         raw = os.environ.get(key)
         if raw is not None and raw.strip():
             return parse_temperature(raw, label)
-    if stored_key in stored and stored[stored_key] is not None and stored[stored_key] != "":
-        return parse_temperature(stored[stored_key], label)
+    if stored_key in stored and stored[stored_key] is not None:
+        parsed = parse_temperature(stored[stored_key], label)
+        if parsed is not None:
+            return parsed
     return fallback
 
 
@@ -333,7 +335,7 @@ def load_config(
     )
 
     if max_workers is None:
-        env_workers = os.environ.get("MAX_WORKERS")
+        env_workers = (os.environ.get("MAX_WORKERS") or "").strip()
         if env_workers:
             try:
                 max_workers = int(env_workers)
@@ -360,7 +362,7 @@ def load_config(
     output_path = _env("OUTPUT_PATH") or _stored_str(stored, "output_path") or DEFAULT_OUTPUT_PATH
 
     if max_chunk_tokens is None:
-        env_chunk = os.environ.get("MAX_CHUNK_TOKENS")
+        env_chunk = (os.environ.get("MAX_CHUNK_TOKENS") or "").strip()
         if env_chunk:
             try:
                 max_chunk_tokens = int(env_chunk)
@@ -376,11 +378,10 @@ def load_config(
     if max_chunk_tokens < 0:
         raise ValueError("Maximum chunk tokens must be 0 or greater")
 
-    resolved_style_guide = (
-        style_guide.strip()
-        if style_guide is not None and style_guide.strip()
-        else _env("STYLE_GUIDE").strip() or _stored_str(stored, "style_guide")
-    )
+    if style_guide is not None:
+        resolved_style_guide = style_guide.strip()
+    else:
+        resolved_style_guide = _env("STYLE_GUIDE").strip() or _stored_str(stored, "style_guide")
 
     return Config(
         editor_base_url=editor_url,

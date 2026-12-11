@@ -1,10 +1,11 @@
 import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
 from openai import APIConnectionError, APIError, APITimeoutError, RateLimitError
 
-from stet.llm import OpenAILLMClient, retry_api_call
+from stet.llm import OpenAILLMClient, RequestCancelledError, retry_api_call
 from stet.models import CorrectedChapter, FidelityCheck, ReviewVerdict
 
 
@@ -455,3 +456,50 @@ def test_retry_api_call_raises_request_cancelled_error_when_cancelled_during_bac
 
     with pytest.raises(RequestCancelledError):
         Dummy().call()
+
+
+def test_openai_client_unstructured_strips_trailing_prose_after_json_object(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [MagicMock(message=MagicMock(refusal=None, content='{"paragraphs": ["clean"]}\nHope this helps!'))]
+    resp.usage = None
+    mock_openai.return_value.chat.completions.create.return_value = resp
+
+    client = OpenAILLMClient("http://test", "key", "m", structured_output=False)
+    assert client.correct("raw") == ["clean"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"language": "   "}, "Target language must not be empty"),
+        ({"intensity": "extreme"}, "Invalid edit intensity"),
+    ],
+)
+def test_openai_client_validates_prompts_before_constructing_client(mocker, kwargs, match):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+
+    with pytest.raises(ValueError, match=match):
+        OpenAILLMClient("http://test", "key", "m", **kwargs)
+
+    mock_openai.assert_not_called()
+
+
+def test_openai_client_raises_before_calling_api_when_cancelled(mocker):
+    mock_openai = mocker.patch("stet.llm.OpenAI")
+    resp = MagicMock()
+    resp.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["ok"]), content=None))
+    ]
+    resp.usage = None
+    mock_openai.return_value.chat.completions.parse.return_value = resp
+
+    cancel = threading.Event()
+    cancel.set()
+    client = OpenAILLMClient("http://test", "key", "m", cancel_event=cancel)
+
+    with pytest.raises(RequestCancelledError):
+        client.correct("hello")
+
+    mock_openai.return_value.chat.completions.parse.assert_not_called()
+    mock_openai.return_value.chat.completions.create.assert_not_called()

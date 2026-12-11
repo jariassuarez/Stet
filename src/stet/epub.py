@@ -227,6 +227,8 @@ class ChapterExtractor:
 class ChapterHtmlSerializer:
     """Serializes a Chapter back to XHTML."""
 
+    SOURCE_CONTAINER_TAGS = {"li", "td", "th", "dt", "dd"}
+
     @staticmethod
     def serialize(chapter: Chapter) -> str:
         """Serialize a chapter to a minimal XHTML document."""
@@ -272,12 +274,30 @@ class ChapterHtmlSerializer:
         return document.render()
 
     @staticmethod
+    def _source_element(reference: etree._Element, original: str) -> etree._Element:
+        ns = etree.QName(reference).namespace
+        tag = f"{{{ns}}}p" if ns else "p"
+        source_el = etree.Element(tag, {"class": "stet-source"})
+        source_el.text = original
+        return source_el
+
+    @staticmethod
+    def _move_tail(element: etree._Element, source_el: etree._Element) -> None:
+        if element.tail:
+            source_el.tail = element.tail
+            element.tail = None
+
+    @staticmethod
     def _insert_bilingual_source(
         slots: list[TextSlot], original: str, last_anchor: dict[etree._Element, etree._Element]
     ) -> None:
         anchor: etree._Element | None = slots[0].element
+        # Comments, processing instructions, and entities have a non-string
+        # tag; walk up to the markup element that owns them.
+        while anchor is not None and not isinstance(anchor.tag, str):
+            anchor = anchor.getparent()
         body_fallback: etree._Element | None = None
-        while anchor is not None and isinstance(anchor.tag, str):
+        while anchor is not None:
             local = etree.QName(anchor).localname.lower()
             if local in ChapterExtractor.BLOCK_TAGS and local not in {"body", "html"}:
                 break
@@ -289,29 +309,46 @@ class ChapterHtmlSerializer:
         if anchor is None:
             if body_fallback is None:
                 return
-            ns = etree.QName(body_fallback).namespace if isinstance(body_fallback.tag, str) else None
-            tag = f"{{{ns}}}p" if ns else "p"
-            source_el = etree.Element(tag, {"class": "stet-source"})
-            source_el.text = original
+            source_el = ChapterHtmlSerializer._source_element(body_fallback, original)
             end_slot = slots[-1]
-            if end_slot.element is body_fallback and end_slot.attribute == "text":
+            end_element = end_slot.element
+            if end_element is body_fallback and end_slot.attribute == "text":
                 body_fallback.insert(0, source_el)
-            elif end_slot.element.getparent() is body_fallback:
-                insert_at = list(body_fallback).index(end_slot.element) + 1
-                body_fallback.insert(insert_at, source_el)
-            else:
+                return
+            top = end_element
+            top_parent = top.getparent()
+            while top_parent is not None and top_parent is not body_fallback:
+                top = top_parent
+                top_parent = top_parent.getparent()
+            if top_parent is not body_fallback:
                 body_fallback.append(source_el)
+                return
+            target = last_anchor.get(top, top)
+            body_fallback.insert(list(body_fallback).index(target) + 1, source_el)
+            if target is top and not (end_element is top and end_slot.attribute == "tail"):
+                ChapterHtmlSerializer._move_tail(target, source_el)
+            last_anchor[top] = source_el
+            return
+        local = etree.QName(anchor).localname.lower()
+        source_el = ChapterHtmlSerializer._source_element(anchor, original)
+        if local in ChapterHtmlSerializer.SOURCE_CONTAINER_TAGS:
+            # Keep list items and table/description cells valid: a <p> cannot
+            # be their sibling, so nest the source at the end of the container.
+            previous_source = last_anchor.get(anchor)
+            if previous_source is not None and previous_source.getparent() is anchor:
+                anchor.insert(list(anchor).index(previous_source) + 1, source_el)
+            else:
+                anchor.append(source_el)
+            last_anchor[anchor] = source_el
             return
         parent = anchor.getparent()
         if parent is None:
             return
-        ns = etree.QName(anchor).namespace if isinstance(anchor.tag, str) else None
-        tag = f"{{{ns}}}p" if ns else "p"
-        source_el = etree.Element(tag, {"class": "stet-source"})
-        source_el.text = original
         target = last_anchor.get(anchor, anchor)
-        insert_at = list(parent).index(target) + 1
-        parent.insert(insert_at, source_el)
+        parent.insert(list(parent).index(target) + 1, source_el)
+        if target is anchor:
+            # The source must precede any loose text that follows the block.
+            ChapterHtmlSerializer._move_tail(target, source_el)
         last_anchor[anchor] = source_el
 
     @staticmethod

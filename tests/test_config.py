@@ -210,6 +210,38 @@ def test_rejects_nonpositive_or_malformed_worker_settings(monkeypatch):
         load_config(max_workers=0)
 
 
+def test_whitespace_only_worker_and_chunk_env_fall_through(monkeypatch):
+    monkeypatch.setenv("MAX_WORKERS", "   ")
+    monkeypatch.setenv("MAX_CHUNK_TOKENS", "   ")
+
+    defaults = load_config()
+    assert defaults.default_max_workers == 4
+    assert defaults.max_chunk_tokens == 3000
+
+    save_config({"max_workers": 6, "max_chunk_tokens": 1234})
+    stored = load_config()
+    assert stored.default_max_workers == 6
+    assert stored.max_chunk_tokens == 1234
+
+
+def test_whitespace_only_stored_temperature_inherits_role_fallback():
+    save_config({"reviewer_temperature": "   "})
+
+    cfg = load_config(editor_temperature=0.7)
+
+    assert cfg.editor_temperature == 0.7
+    assert cfg.reviewer_temperature == 0.7
+    assert cfg.fidelity_temperature == 0.7
+
+
+def test_explicit_empty_style_guide_clears_env_and_stored(monkeypatch):
+    save_config({"style_guide": "From config"})
+    monkeypatch.setenv("STYLE_GUIDE", "From env")
+
+    assert load_config(style_guide="").style_guide == ""
+    assert load_config(style_guide="   ").style_guide == ""
+
+
 def test_style_guide_file_and_precedence(tmp_path, monkeypatch):
     from stet.config import load_style_guide
 

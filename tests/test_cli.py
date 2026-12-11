@@ -1,5 +1,6 @@
 import json
 import logging
+import threading
 import zipfile
 from importlib.metadata import version
 from pathlib import Path
@@ -116,6 +117,26 @@ def test_cli_edits_a_range_with_the_real_sdk(monkeypatch, tmp_path, minimal_epub
 def test_cli_rejects_missing_input(tmp_path, caplog):
     assert main(["--input", str(tmp_path / "missing.epub")]) == 1
     assert "Input is not an EPUB file or directory" in caplog.text
+
+
+def test_cli_rejects_missing_glossary_before_processing_or_tui(monkeypatch, tmp_path, minimal_epub_path, caplog):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    class _ExplodingParser:
+        def parse(self, *args, **kwargs):
+            raise AssertionError("EPUB processing should not start")
+
+    monkeypatch.setattr("stet.cli.EpubParser", _ExplodingParser)
+    monkeypatch.setattr("stet.cli._launch_tui", lambda **kwargs: pytest.fail("TUI should not launch"))
+    missing = tmp_path / "missing-glossary.json"
+    out_dir = tmp_path / "out"
+
+    assert main(["--input", minimal_epub_path, "--output", str(out_dir), "--glossary", str(missing)]) == 1
+    assert "Glossary file not found" in caplog.text
+    assert not out_dir.exists()
+
+    assert main(["--tui", "--glossary", str(missing)]) == 1
+    assert "Glossary file not found" in caplog.text
 
 
 def test_cli_rejects_a_source_output_alias(tmp_path, monkeypatch, caplog):
@@ -307,3 +328,50 @@ def test_batch_flag_processes_all_epubs_in_directory(monkeypatch, tmp_path, mini
     assert code == 0
     assert (out_dir / "vol1.epub").is_file()
     assert (out_dir / "vol2.epub").is_file()
+
+
+def test_headless_cli_wires_cancel_event_and_sets_it_on_interrupt(monkeypatch, tmp_path, minimal_epub_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    client_events = []
+    service_events = []
+    pipeline_events = []
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            client_events.append(kwargs.get("cancel_event"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    class _FakeService:
+        def __init__(self, *args, **kwargs):
+            service_events.append(kwargs.get("cancel_event"))
+
+    class _FakePipeline:
+        @staticmethod
+        def chapter_range(book, initial, final):
+            return range(0)
+
+        def __init__(self, *args, **kwargs):
+            pipeline_events.append(kwargs.get("cancel_event"))
+
+        def run(self, *args, **kwargs):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("stet.cli.OpenAILLMClient", _FakeClient)
+    monkeypatch.setattr("stet.cli.CorrectionService", _FakeService)
+    monkeypatch.setattr("stet.cli.ReviewService", _FakeService)
+    monkeypatch.setattr("stet.cli.BookCorrectionPipeline", _FakePipeline)
+
+    assert main(["--input", minimal_epub_path, "--output", str(tmp_path / "out")]) == 130
+
+    assert len(client_events) == 3
+    event = client_events[0]
+    assert isinstance(event, threading.Event)
+    assert all(item is event for item in client_events)
+    assert pipeline_events == [event]
+    assert service_events == [event, event]
+    assert event.is_set()

@@ -1,6 +1,11 @@
+import threading
+
+import pytest
+
 from stet.domain import Chapter
+from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
-from stet.services import CorrectionService, ReviewService
+from stet.services import CorrectionService, ReviewService, _localize_chunk_feedback
 
 
 class TestCorrectionService:
@@ -262,3 +267,100 @@ def test_review_service_swaps_text_a_and_text_b_labels_in_prose_when_randomized(
     assert verdict.comparison == "TEXT B is much smoother than TEXT A."
     assert verdict.reasoning == "TEXT_B preserves voice better than TEXT_A."
     assert verdict.recommendation == "Improve TEXT A pacing."
+
+
+def test_localize_chunk_feedback_strips_prefix_for_first_chunk():
+    feedback = "Focus on paragraph(s) 1: Restore the number in paragraph 1."
+
+    assert _localize_chunk_feedback(feedback, 0, 2, [1]) == "Restore the number in paragraph 1."
+
+
+def test_localize_chunk_feedback_maps_later_chunk_indices_and_neutralizes_others():
+    feedback = "Focus on paragraph(s) 0, 3: Compare with paragraph 0 and fix paragraph 3."
+
+    assert (
+        _localize_chunk_feedback(feedback, 2, 4, [1])
+        == "Compare with paragraph outside this chunk and fix paragraph 1."
+    )
+
+
+def test_localize_chunk_feedback_does_not_leak_later_chunk_indices_into_first_chunk():
+    feedback = "Focus on paragraph(s) 4: Restore the number in paragraph 4."
+
+    localized = _localize_chunk_feedback(feedback, 0, 2, [])
+
+    assert "4" not in localized
+
+
+def test_correct_with_feedback_reedits_every_chunk_when_all_flags_are_out_of_range(mocker):
+    mock_llm = mocker.MagicMock()
+    mock_llm.correct_with_feedback.return_value = ["FIXED"]
+
+    paragraphs = ["alpha " * 60, "beta " * 60, "gamma " * 60]
+    chapter = Chapter(paragraphs, "big.xhtml")
+    chapter.corrected = ["GOOD_ALPHA", "GOOD_BETA", "GOOD_GAMMA"]
+
+    service = CorrectionService(mock_llm, max_chunk_tokens=120)
+    service.correct_with_feedback(chapter, "Restore the number.", flagged_paragraphs=[-1, 3, 99])
+
+    assert mock_llm.correct_with_feedback.call_count == 3
+
+
+def test_correct_stops_before_next_chunk_when_cancelled(mocker):
+    cancel = threading.Event()
+    mock_llm = mocker.MagicMock()
+    mock_llm.correct.side_effect = lambda _text: (cancel.set(), ["edited"])[1]
+
+    paragraphs = ["alpha " * 60, "beta " * 60, "gamma " * 60]
+    chapter = Chapter(paragraphs, "big.xhtml")
+    service = CorrectionService(mock_llm, max_chunk_tokens=120, cancel_event=cancel)
+
+    with pytest.raises(RequestCancelledError):
+        service.correct(chapter)
+
+    assert mock_llm.correct.call_count == 1
+
+
+def test_review_stops_before_next_paragraph_when_cancelled(mocker):
+    cancel = threading.Event()
+    mock_reviewer = mocker.MagicMock()
+
+    def _review(_text_a, _text_b):
+        cancel.set()
+        return ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="Poor",
+            text_b_quality="Good",
+            comparison="Better.",
+            recommendation="",
+        )
+
+    mock_reviewer.review.side_effect = _review
+    chapter = Chapter(["orig1", "orig2"], "ch.xhtml")
+    chapter.corrected = ["fixed1", "fixed2"]
+    service = ReviewService(mock_reviewer, cancel_event=cancel)
+
+    with pytest.raises(RequestCancelledError):
+        service.review(chapter)
+
+    assert mock_reviewer.review.call_count == 1
+
+
+def test_check_fidelity_stops_before_next_chunk_when_cancelled(mocker):
+    cancel = threading.Event()
+    mock_fidelity = mocker.MagicMock()
+    mock_fidelity.check_fidelity.side_effect = lambda _original, _corrected: (
+        cancel.set(),
+        FidelityCheck(has_issues=False, issues="", recommendation=""),
+    )[1]
+
+    paragraphs = ["alpha " * 60, "beta " * 60, "gamma " * 60]
+    chapter = Chapter(paragraphs, "big.xhtml")
+    chapter.corrected = [f"E:{p}" for p in paragraphs]
+    service = ReviewService(mocker.MagicMock(), mock_fidelity, max_chunk_tokens=120, cancel_event=cancel)
+
+    with pytest.raises(RequestCancelledError):
+        service.check_fidelity(chapter)
+
+    assert mock_fidelity.check_fidelity.call_count == 1

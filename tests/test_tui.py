@@ -792,3 +792,338 @@ def test_tui_guards_state_mutations_while_running_and_escapes_diff_markup(minima
             await pilot.pause()
 
     asyncio.run(scenario())
+
+
+def test_tui_book_switch_resets_stale_run_state(tmp_path, minimal_epub_path):
+    import threading
+
+    from textual.widgets import Input
+
+    from stet.config import save_profile
+    from stet.epub import EpubParser
+    from stet.pipeline import ChapterReviewContext
+    from stet.report import RunReport
+    from stet.tui.app import StetApp
+    from stet.tui.modals import BookSelectModal
+    from stet.tui.state import SessionState
+
+    first_book = Path(minimal_epub_path)
+    second_book = tmp_path / "second.epub"
+    second_book.write_bytes(first_book.read_bytes())
+    out_dir = tmp_path / "out"
+
+    def seed_stale_run_state(app: StetApp) -> None:
+        app._last_book = EpubParser().parse(str(first_book))
+        app._chapter_reviews[0] = ChapterReviewContext(
+            chapter_index=0,
+            source_path="chapter1.xhtml",
+            originals=("Original.",),
+            edited=("Edited.",),
+        )
+        app._committed_chapters.add(0)
+        app._fresh_commit_pending = True
+        app._pending_batch.add(0)
+        app._batch_continue_event = threading.Event()
+        app._last_report = RunReport(book_name="Stale book", elapsed_seconds=1.0, chapters=())
+
+    def assert_run_state_cleared(app: StetApp) -> None:
+        assert app._last_book is None
+        assert app._chapter_reviews == {}
+        assert app._committed_chapters == set()
+        assert not app._fresh_commit_pending
+        assert app._pending_batch == set()
+        assert app._batch_continue_event is None
+        assert app._last_report is None
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), input_path=first_book, output_dir=out_dir)
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+
+            seed_stale_run_state(app)
+            cmd.value = f"/book {second_book}"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.state.book_path == second_book
+            assert_run_state_cleared(app)
+
+            # A commit after switching must not touch the previous book or crash.
+            cmd.value = "/commit"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not any(out_dir.glob("*.epub"))
+
+            seed_stale_run_state(app)
+            await pilot.press("ctrl+b")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            app.screen.query_one("#book-path-input", Input).value = str(first_book)
+            await pilot.click("#apply-btn")
+            await pilot.pause()
+            assert app.state.book_path == first_book
+            assert_run_state_cleared(app)
+
+            save_profile("switch-profile", state.to_stored_dict())
+            seed_stale_run_state(app)
+            cmd.focus()
+            cmd.value = "/profile use switch-profile"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert_run_state_cleared(app)
+
+    asyncio.run(scenario())
+
+
+def test_tui_row_selected_guard_blocks_review_modal_during_active_run(tmp_path, minimal_epub_path):
+    import threading
+
+    from textual.widgets import DataTable, RichLog
+
+    from stet.epub import EpubParser
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(120, 48)) as pilot:
+            book = EpubParser().parse(minimal_epub_path)
+            ctx = ChapterReviewContext(
+                chapter_index=0,
+                source_path="chapter1.xhtml",
+                originals=("Original.",),
+                edited=("Edited.",),
+            )
+            app._last_book = book
+            app._chapter_reviews[0] = ctx
+            app._pipeline_running = True
+            table = app.query_one("#chapters", DataTable)
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert not isinstance(app.screen, ParagraphReviewModal)
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "still in progress" in log_text
+
+            # Second line of defense: a direct call must also be blocked while running.
+            app._open_single_chapter_review_modal(book, 0, ctx)
+            await pilot.pause()
+            assert not isinstance(app.screen, ParagraphReviewModal)
+
+            # A chapter paused for manual review may still open its stored context.
+            app._pending_batch.add(0)
+            app._batch_continue_event = threading.Event()
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ParagraphReviewModal)
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_tui_rich_markup_escaping_for_user_exception_and_glossary_text(tmp_path, monkeypatch):
+    from textual.widgets import Input, RichLog, Static
+
+    import stet.tui.commands as commands_module
+    from stet.tui.app import StetApp
+    from stet.tui.modals import BookSelectModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            # Unknown commands echo raw user text into the markup-enabled RichLog.
+            app.handle_command("/[/]")
+            await pilot.pause()
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "/[/]" in log_text
+
+            # Malformed shlex errors include exception text.
+            def raise_syntax_error(_raw: str) -> list[str]:
+                raise ValueError("bad [/] command")
+
+            monkeypatch.setattr(commands_module.shlex, "split", raise_syntax_error)
+            app.handle_command("anything")
+            await pilot.pause()
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "bad [/] command" in log_text
+
+            # Modal validation errors render bracketed paths literally.
+            app.push_screen(BookSelectModal(app.state))
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            app.screen.query_one("#book-path-input", Input).value = "/no/such/[bad].epub"
+            app.screen._apply()
+            await pilot.pause()
+            book_error = str(app.screen.query_one("#book-error", Static).render())
+            assert "[bad]" in book_error
+
+            app.screen.query_one("#book-path-input", Input).value = "/no/such/[/].epub"
+            app.screen._apply()
+            await pilot.pause()
+            book_error = str(app.screen.query_one("#book-error", Static).render())
+            assert "[/]" in book_error
+            await pilot.press("escape")
+            await pilot.pause()
+
+            # AI glossary output is interpolated into the log as escaped markup.
+            app._apply_ai_glossary({"[x]": "[y]"})
+            app._apply_ai_glossary({"[/]": "z"})
+            await pilot.pause()
+            log_text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "[x] -> [y]" in log_text
+            assert "[/] -> z" in log_text
+
+    asyncio.run(scenario())
+
+
+def test_tui_priority_keybindings_do_not_stack_or_run_behind_modals(tmp_path, minimal_epub_path):
+    import threading
+
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.app import StetApp
+    from stet.tui.modals import BookSelectModal, ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(120, 48)) as pilot:
+            await pilot.press("ctrl+b")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert isinstance(app.screen, BookSelectModal)
+            assert len(app.screen_stack) == 2
+
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+            assert app._pipeline_running is False
+
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, BookSelectModal)
+
+            ctx = ChapterReviewContext(
+                chapter_index=0,
+                source_path="chapter1.xhtml",
+                originals=("Original.",),
+                edited=("Edited.",),
+            )
+            app._pipeline_running = True
+            app._cancel_event = threading.Event()
+            app.push_screen(ParagraphReviewModal(ctx))
+            await pilot.pause()
+            assert isinstance(app.screen, ParagraphReviewModal)
+            await pilot.press("ctrl+x")
+            await pilot.pause()
+            assert not app._cancel_event.is_set()
+            await pilot.press("escape")
+            await pilot.pause()
+
+    asyncio.run(scenario())
+
+
+def test_tui_model_modal_inherit_ignores_stale_disabled_role_inputs(tmp_path):
+    from textual.widgets import Input
+
+    from stet.tui.app import StetApp
+    from stet.tui.modals import ModelConfigModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        cfg = load_config(editor=("https://editor.example/v1", "sk-editor-key", "editor-model"))
+        state = SessionState.from_config(cfg, output_dir=tmp_path / "out")
+        state.reviewer_inherit = True
+        state.reviewer_base_url = "https://stale-reviewer.example/v1"
+        state.reviewer_api_key = "stale-reviewer-key"
+        state.reviewer_model = "stale-reviewer-model"
+        state.fidelity_inherit = True
+        state.fidelity_base_url = "https://stale-fidelity.example/v1"
+        state.fidelity_api_key = "stale-fidelity-key"
+        state.fidelity_model = "stale-fidelity-model"
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            await pilot.press("ctrl+k")
+            await pilot.pause()
+            assert isinstance(app.screen, ModelConfigModal)
+            assert app.screen.query_one("#reviewer-url", Input).value == "https://stale-reviewer.example/v1"
+            assert app.screen.query_one("#fidelity-url", Input).value == "https://stale-fidelity.example/v1"
+
+            await pilot.click("#save-btn")
+            await pilot.pause()
+
+            assert app.state.reviewer_base_url == "https://editor.example/v1"
+            assert app.state.reviewer_api_key == "sk-editor-key"
+            assert app.state.reviewer_model == "editor-model"
+            assert app.state.reviewer_temperature is None
+            assert app.state.fidelity_base_url == "https://editor.example/v1"
+            assert app.state.fidelity_api_key == "sk-editor-key"
+            assert app.state.fidelity_model == "editor-model"
+
+            # Disabling inheritance later must not resurrect the stale role values.
+            app.state.reviewer_inherit = False
+            app.state.fidelity_inherit = False
+            editor_values = ("https://editor.example/v1", "sk-editor-key", "editor-model", None)
+            assert app.state.effective_reviewer() == editor_values
+            assert app.state.effective_fidelity() == editor_values
+
+    asyncio.run(scenario())
+
+
+def test_tui_profile_use_preserves_session_flags(tmp_path, minimal_epub_path):
+    from stet.config import save_profile
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    out_dir = tmp_path / "out"
+
+    async def scenario() -> None:
+        base = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=out_dir)
+        save_profile("flags-profile", base.to_stored_dict())
+        base.bilingual = True
+        base.update_language = True
+        base.resume = False
+        base.initial = 0
+        base.final = 1
+        app = StetApp(base, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(100, 48)) as pilot:
+            cmd = app.query_one("#command-input")
+            cmd.value = "/profile use flags-profile"
+            await pilot.press("enter")
+            await pilot.pause()
+
+            assert app.state.book_path == Path(minimal_epub_path)
+            assert app.state.initial == 0
+            assert app.state.final == 1
+            assert app.state.output_dir == str(out_dir)
+            assert app.state.bilingual is True
+            assert app.state.update_language is True
+            assert app.state.resume is False
+
+    asyncio.run(scenario())
+
+
+def test_select_book_clears_stale_glossary_when_load_fails(monkeypatch, minimal_epub_path):
+    from stet.tui.state import SessionState
+
+    def failing_load(_path):
+        raise RuntimeError("unreadable glossary")
+
+    monkeypatch.setattr("stet.tui.state.load_glossary", failing_load)
+    state = SessionState.from_config(load_config())
+    state.glossary = {"Old": "Term"}
+    state.select_book(Path(minimal_epub_path))
+    assert state.glossary == {}
+    assert state.book_path == Path(minimal_epub_path)

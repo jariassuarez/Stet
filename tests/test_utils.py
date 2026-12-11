@@ -1,4 +1,16 @@
-from stet.utils import batch_paragraphs, estimate_tokens, natural_sort_key
+import json
+import os
+import stat
+from pathlib import Path
+
+from stet.glossary import Glossary, save_glossary
+from stet.utils import (
+    atomic_write_text,
+    batch_paragraphs,
+    discover_epubs,
+    estimate_tokens,
+    natural_sort_key,
+)
 
 
 def test_natural_sort_key_numeric():
@@ -58,3 +70,46 @@ def test_batch_paragraphs_oversized_paragraph():
     batches = batch_paragraphs(paragraphs, max_tokens=10)
     assert len(batches) == 1
     assert batches[0] == "x" * 1000
+
+
+def test_discover_epubs_returns_empty_when_directory_cannot_be_listed(monkeypatch, tmp_path):
+    def raise_permission_error(self):
+        raise PermissionError("directory is not readable")
+
+    monkeypatch.setattr(Path, "iterdir", raise_permission_error)
+    assert discover_epubs(tmp_path) == []
+
+
+def test_atomic_write_text_preserves_existing_parent_permissions(tmp_path):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    if os.name == "posix":
+        os.chmod(parent, 0o755)
+    target = parent / "glossary.json"
+
+    atomic_write_text(target, "{}\n", owner_only=True)
+
+    assert target.read_text(encoding="utf-8") == "{}\n"
+    if os.name == "posix":
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_save_glossary_works_when_shared_parent_cannot_be_chmodded(tmp_path, monkeypatch):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    if os.name == "posix":
+        os.chmod(parent, 0o755)
+    real_chmod = os.chmod
+
+    def guarded_chmod(target, mode, *args, **kwargs):
+        if isinstance(target, (str, os.PathLike)) and Path(target) == parent:
+            raise PermissionError(f"cannot change permissions of {target}")
+        return real_chmod(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr("stet.utils.os.chmod", guarded_chmod)
+    saved = save_glossary(Glossary(entries={"Aria": "Aria"}), parent / "glossary.json")
+
+    assert json.loads(saved.read_text(encoding="utf-8")) == {"Aria": "Aria"}
+    if os.name == "posix":
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755

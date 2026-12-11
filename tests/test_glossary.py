@@ -51,3 +51,27 @@ def test_extract_glossary_candidates_finds_repeated_mid_sentence_names():
     assert "Kurogane" in candidates
     assert "Valoria" in candidates
     assert "Seraphina" not in candidates
+
+
+def test_extract_glossary_candidates_finds_accented_names():
+    paragraphs = [
+        "They asked Élodie about the map.",
+        "Later Élodie returned with José.",
+        "Then Élodie and José left, and François waved at José.",
+        "Later, François waited near José.",
+    ]
+    candidates = extract_glossary_candidates(paragraphs, min_count=2)
+    assert "Élodie" in candidates
+    assert "José" in candidates
+    assert "François" in candidates
+
+
+def test_extract_glossary_candidates_rejects_dialogue_and_line_openers():
+    paragraphs = [
+        '"Kurogane, wait!" she called.',
+        "'Kurogane!' he shouted.",
+        "“Kurogane,” she whispered.",
+        "The end.  Kurogane left the room.",
+        "A new line\nKurogane returned.",
+    ]
+    assert extract_glossary_candidates(paragraphs, min_count=1) == []

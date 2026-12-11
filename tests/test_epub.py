@@ -1,7 +1,17 @@
 import pytest
+from lxml import etree
 
 from stet.domain import Book, Chapter
 from stet.epub import ChapterExtractor, ChapterHtmlSerializer, EpubParser
+
+XHTML_NS = "http://www.w3.org/1999/xhtml"
+
+
+def _stet_source_elements(rendered: bytes) -> list[etree._Element]:
+    root = etree.fromstring(rendered)
+    return [
+        element for element in root.iter() if isinstance(element.tag, str) and element.get("class") == "stet-source"
+    ]
 
 
 class TestChapterExtractor:
@@ -337,3 +347,164 @@ def test_bilingual_bare_body_text_inserts_source_in_place():
     chapter.corrected = ["Edited intro", "Second para"]
     updated = ChapterHtmlSerializer.update(raw, chapter, bilingual=True).decode("utf-8")
     assert updated.index("stet-source") < updated.index("Second para")
+
+
+def test_bilingual_source_walks_up_from_comment_instead_of_nesting_in_paragraph():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<xhtml:html xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:body>'
+        b"<xhtml:p>First<br/><!-- note -->Second</xhtml:p>"
+        b"</xhtml:body></xhtml:html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["First", "Second"]
+    chapter.corrected = ["Edited first.", "Edited second."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert len(sources) == 2
+    assert [source.tag for source in sources] == [f"{{{XHTML_NS}}}p", f"{{{XHTML_NS}}}p"]
+    assert [source.getparent().tag for source in sources] == [f"{{{XHTML_NS}}}body", f"{{{XHTML_NS}}}body"]
+    assert b"<!-- note -->" in rendered
+
+
+def test_bilingual_source_walks_up_from_entity_instead_of_nesting_in_paragraph():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<!DOCTYPE html [<!ENTITY nbsp "&#160;"><!ENTITY mdash "&#8212;">]>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<p>&nbsp;First<br/>&mdash;Second</p>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["First", "Second"]
+    chapter.corrected = ["Edited first.", "Edited second."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert len(sources) == 2
+    assert [source.tag for source in sources] == [f"{{{XHTML_NS}}}p", f"{{{XHTML_NS}}}p"]
+    assert [source.getparent().tag for source in sources] == [f"{{{XHTML_NS}}}body", f"{{{XHTML_NS}}}body"]
+
+
+def test_bilingual_source_is_inserted_inside_list_and_description_items():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<ul><li>Item one</li><li>Item two<br/>continued</li></ul>"
+        b"<ol><li>Ordered item</li></ol>"
+        b"<dl><dt>Term</dt><dd>Definition</dd></dl>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["Item one", "Item two", "continued", "Ordered item", "Term", "Definition"]
+    chapter.corrected = [
+        "Edited item one.",
+        "Edited item two.",
+        "Edited continued.",
+        "Edited ordered item.",
+        "Edited term.",
+        "Edited definition.",
+    ]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert [source.tag for source in sources] == [f"{{{XHTML_NS}}}p"] * 6
+    assert [source.getparent().tag for source in sources] == [
+        f"{{{XHTML_NS}}}li",
+        f"{{{XHTML_NS}}}li",
+        f"{{{XHTML_NS}}}li",
+        f"{{{XHTML_NS}}}li",
+        f"{{{XHTML_NS}}}dt",
+        f"{{{XHTML_NS}}}dd",
+    ]
+
+
+def test_bilingual_source_is_inserted_inside_table_cells():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<table><tr><td>Cell one</td><td>Cell two</td></tr></table>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["Cell one", "Cell two"]
+    chapter.corrected = ["Edited cell one.", "Edited cell two."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert [source.tag for source in sources] == [f"{{{XHTML_NS}}}p", f"{{{XHTML_NS}}}p"]
+    assert [source.getparent().tag for source in sources] == [f"{{{XHTML_NS}}}td", f"{{{XHTML_NS}}}td"]
+
+
+def test_bilingual_source_is_inserted_before_block_tail_text():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"<p>First paragraph.</p>Loose tail text"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["First paragraph.", "Loose tail text"]
+    chapter.corrected = ["Edited first paragraph.", "Loose tail text"]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert len(sources) == 1
+    source = sources[0]
+    assert source.tag == f"{{{XHTML_NS}}}p"
+    assert source.getparent().tag == f"{{{XHTML_NS}}}body"
+    assert source.tail == "Loose tail text"
+    assert rendered.index(b'class="stet-source"') < rendered.index(b"Loose tail text")
+
+
+def test_bilingual_source_is_inserted_after_top_level_inline_run_before_block_siblings():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"Hello <span><i>world</i></span><p>Next paragraph.</p>"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["Hello world", "Next paragraph."]
+    chapter.corrected = ["Edited hello world.", "Next paragraph."]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert len(sources) == 1
+    source = sources[0]
+    assert source.tag == f"{{{XHTML_NS}}}p"
+    assert source.getparent().tag == f"{{{XHTML_NS}}}body"
+    assert source.getnext() is not None
+    assert source.getnext().tag == f"{{{XHTML_NS}}}p"
+    assert source.getnext().text == "Next paragraph."
+    assert rendered.index(b"world.") < rendered.index(b'class="stet-source"') < rendered.index(b"Next paragraph.")
+
+
+def test_bilingual_sources_sharing_top_level_inline_anchor_keep_paragraph_order():
+    raw = (
+        b'<?xml version="1.0" encoding="utf-8"?>'
+        b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+        b"Hello <span>world<br/></span> loose tail"
+        b"</body></html>"
+    )
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    assert chapter.paragraphs == ["Hello world", "loose tail"]
+    chapter.corrected = ["Edited hello world", "Edited loose tail"]
+
+    rendered = ChapterHtmlSerializer.update(raw, chapter, bilingual=True)
+    sources = _stet_source_elements(rendered)
+    assert len(sources) == 2
+    hello_source, tail_source = sources
+    assert hello_source.text == "Hello world"
+    assert tail_source.text == "loose tail"
+    assert hello_source.getparent().tag == f"{{{XHTML_NS}}}body"
+    assert tail_source.getparent().tag == f"{{{XHTML_NS}}}body"
+    assert hello_source.getnext() is tail_source
+    assert hello_source.tail == " Edited loose tail"
+    assert tail_source.tail is None
+    hello_markup = b'<p class="stet-source">Hello world</p>'
+    tail_markup = b'<p class="stet-source">loose tail</p>'
+    assert rendered.index(b"Edited hello") < rendered.index(hello_markup)
+    assert rendered.index(hello_markup) < rendered.index(b"Edited loose tail")
+    assert rendered.index(b"Edited loose tail") < rendered.index(tail_markup)

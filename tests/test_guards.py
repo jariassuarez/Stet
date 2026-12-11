@@ -1,4 +1,4 @@
-from stet.guards import check_paragraph_guards
+from stet.guards import _NUMBER_RE, _dominant_latin_language, check_paragraph_guards
 
 
 def test_guards_accept_clean_light_edit():
@@ -110,3 +110,79 @@ def test_guards_decimal_number_normalization_and_mass_blanking():
     mass_fb = check_paragraph_guards(orig, blanked)
     assert mass_fb is not None
     assert "blanked" in mass_fb.lower()
+
+
+def test_number_regex_detects_unicode_adjacent_and_suffixed_numbers():
+    assert _NUMBER_RE.findall("第3章有500个金币") == ["3", "500"]
+    assert _NUMBER_RE.findall("He finished 3rd in the 20th race over 5km.") == ["3", "20", "5"]
+    # A single numeric token must stay intact.
+    assert _NUMBER_RE.findall("It cost 3.5, 1,000 and 12 units.") == ["3.5", "1,000", "12"]
+
+    # Dropping CJK-adjacent numbers must be rejected.
+    feedback = check_paragraph_guards(
+        ["第3章有500个金币，他在3rd层遇到了20th守卫，并跑了5km。"],
+        ["本章金币很多，他在层遇到了守卫，并跑了很远。"],
+        intensity="balanced",
+    )
+    assert feedback is not None
+    assert "number" in feedback.lower()
+
+
+def test_guards_preserve_three_decimal_floats():
+    # 0.125 must NOT match 125
+    feedback = check_paragraph_guards(["The dose was 0.125 mg."], ["The dose was 125 mg."])
+    assert feedback is not None
+    assert "0.125" in feedback
+
+    # 0.500 and 0.5 are the same value
+    assert check_paragraph_guards(["The dose was 0.500 mg."], ["The dose was 0.5 mg."]) is None
+
+    # 3.142 must NOT match 3142
+    feedback = check_paragraph_guards(["Pi is about 3.142."], ["Pi is about 3142."])
+    assert feedback is not None
+    assert "3.142" in feedback
+
+    # Localized thousands ending in .000 must still equal comma-grouped thousands.
+    assert check_paragraph_guards(["He paid 1,000 coins."], ["He paid 1.000 coins."]) is None
+
+
+def test_guards_reject_same_script_heavy_rewrite():
+    orig = ["Она медленно шла по длинному мраморному коридору, слушая тихое эхо своих шагов."]
+    heavy = ["Гроза бушевала над спящим городом, и древние дубы стонали под натиском ветра."]
+    feedback = check_paragraph_guards(orig, heavy, intensity="light")
+    assert feedback is not None
+    assert "similarity" in feedback.lower()
+
+    # A light-touch edit within the same script still passes.
+    light = ["Она медленно шла по длинному мраморному коридору, слушая тихое эхо шагов."]
+    assert check_paragraph_guards(orig, light, intensity="light") is None
+
+
+def test_dominant_latin_language_returns_none_when_top_score_tied():
+    # Spanish and Portuguese share these stopwords, so the score is tied and the language is uncertain.
+    assert _dominant_latin_language("que para por entre") is None
+    assert _dominant_latin_language("the and") == "en"
+    # A single strong stopword still identifies the language in a short input.
+    assert _dominant_latin_language("the") == "en"
+
+
+def test_guards_glossary_digit_term_adjacent_to_cjk():
+    orig = ["这是3号房间，他走了进去。"]
+    glossary = {"3号": "Room 3"}
+    feedback = check_paragraph_guards(
+        orig,
+        ["This is chamber 3, he walked in."],
+        intensity="balanced",
+        glossary=glossary,
+    )
+    assert feedback is not None
+    assert "Room 3" in feedback
+    assert (
+        check_paragraph_guards(
+            orig,
+            ["This is Room 3, he walked in."],
+            intensity="balanced",
+            glossary=glossary,
+        )
+        is None
+    )

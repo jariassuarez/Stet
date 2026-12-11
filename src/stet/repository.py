@@ -66,13 +66,17 @@ class EpubRepository:
         target_language: str | None = None,
     ) -> None:
         """Apply selected chapter decisions together, including restoring rejected edits."""
+        indices = list(chapter_indices)
+        for index in indices:
+            if not 0 <= index < len(book.chapters):
+                raise IndexError(f"Chapter index {index} out of range")
         destination = self.output_path(book, output_dir)
         baseline = Path(book.source_epub) if fresh_copy else destination
         if not baseline.is_file():
             label = "Source EPUB" if fresh_copy else "Output EPUB"
             raise FileNotFoundError(f"{label} not found: {baseline}")
 
-        chapters = {book.chapters[index].source_path: book.chapters[index] for index in chapter_indices}
+        chapters = {book.chapters[index].source_path: book.chapters[index] for index in indices}
         if not chapters:
             if fresh_copy:
                 self.save_copy(book, output_dir)
