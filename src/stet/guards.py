@@ -6,8 +6,9 @@ from decimal import Decimal, InvalidOperation
 
 from stet.prompts import EditIntensity
 
-_NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
+_NUMBER_RE = re.compile(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)")
 _WORD_RE = re.compile(r"[a-zA-ZÀ-ÿĀ-ž]+")
+_LATIN_ALNUM_CHARS = "0-9A-Za-zÀ-ÿĀ-ž"
 _MIN_CHECK_CHARS = 25
 _MAX_WATERMARK_CHARS = 250
 
@@ -37,13 +38,17 @@ def _normalize_number(token: str) -> str:
             canonical = token.replace(".", "").replace(",", ".")
     elif has_comma:
         parts = token.split(",")
-        # Single comma with 1-2 fractional digits (or >3) is decimal; groups of 3 are thousands.
-        canonical = f"{parts[0]}.{parts[1]}" if len(parts) == 2 and len(parts[1]) != 3 else "".join(parts)
+        # A leading zero or 1-2/4+ fractional digits is decimal; groups of 3 are thousands.
+        if len(parts) == 2 and (parts[0] == "0" or len(parts[1]) != 3):
+            canonical = f"{parts[0]}.{parts[1]}"
+        else:
+            canonical = "".join(parts)
     elif has_dot:
         parts = token.split(".")
-        if len(parts) == 2 and len(parts[1]) != 3:
-            canonical = token
-        elif len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) <= 3):
+        if len(parts) > 2:
+            canonical = "".join(parts)
+        elif len(parts) == 2 and parts[0] != "0" and len(parts[0]) <= 3 and parts[1] == "000":
+            # Localized thousands grouping such as 1.000 or 12.000.
             canonical = "".join(parts)
         else:
             canonical = token
@@ -64,8 +69,8 @@ def _is_latin_word_char(ch: str) -> bool:
 
 def _contains_term(text: str, term: str) -> bool:
     escaped = re.escape(term)
-    prefix = r"\b" if (_is_latin_word_char(term[0]) or term[0].isdigit()) else ""
-    suffix = r"\b" if (_is_latin_word_char(term[-1]) or term[-1].isdigit()) else ""
+    prefix = f"(?<![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[0]) or term[0].isdigit()) else ""
+    suffix = f"(?![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[-1]) or term[-1].isdigit()) else ""
     return re.search(f"{prefix}{escaped}{suffix}", text, re.IGNORECASE) is not None
 
 
@@ -75,14 +80,11 @@ def _dominant_latin_language(text: str) -> str | None:
         return None
     word_set = set(words)
     scores = {lang: len(word_set & stops) for lang, stops in _LANGUAGE_STOPWORDS.items()}
-    best_lang, best_score = max(scores.items(), key=lambda item: item[1])
-    if best_score < 2:
-        # Allow single strong stopword match only for very short inputs.
-        if best_score == 1 and len(words) <= 15:
-            tied = [lang for lang, score in scores.items() if score == best_score]
-            return best_lang if len(tied) == 1 else None
+    best_score = max(scores.values())
+    if best_score < 2 and not (best_score == 1 and len(words) <= 15):
         return None
-    return best_lang
+    leaders = [lang for lang, score in scores.items() if score == best_score]
+    return leaders[0] if len(leaders) == 1 else None
 
 
 def _is_likely_cross_language_latin(original_text: str, edited_text: str) -> bool:
@@ -101,6 +103,59 @@ def _is_likely_cross_language_latin(original_text: str, edited_text: str) -> boo
         if len(orig_words) >= 6 and len(orig_words & _LANGUAGE_STOPWORDS[edit_lang]) == 0:
             return True
     return False
+
+
+_SCRIPT_RANGES: tuple[tuple[int, int, str], ...] = (
+    (0x0041, 0x024F, "latin"),
+    (0x1E00, 0x1EFF, "latin"),
+    (0x0370, 0x03FF, "greek"),
+    (0x1F00, 0x1FFF, "greek"),
+    (0x0400, 0x052F, "cyrillic"),
+    (0x2DE0, 0x2DFF, "cyrillic"),
+    (0xA640, 0xA69F, "cyrillic"),
+    (0x0590, 0x05FF, "hebrew"),
+    (0xFB1D, 0xFB4F, "hebrew"),
+    (0x0600, 0x06FF, "arabic"),
+    (0x0750, 0x077F, "arabic"),
+    (0x08A0, 0x08FF, "arabic"),
+    (0xFB50, 0xFDFF, "arabic"),
+    (0xFE70, 0xFEFF, "arabic"),
+    (0x0900, 0x097F, "devanagari"),
+    (0x0980, 0x09FF, "bengali"),
+    (0x0E00, 0x0E7F, "thai"),
+    (0x10A0, 0x10FF, "georgian"),
+    (0x1100, 0x11FF, "hangul"),
+    (0x3130, 0x318F, "hangul"),
+    (0xAC00, 0xD7AF, "hangul"),
+    (0x3040, 0x30FF, "cjk"),
+    (0x31F0, 0x31FF, "cjk"),
+    (0x3400, 0x4DBF, "cjk"),
+    (0x4E00, 0x9FFF, "cjk"),
+    (0xF900, 0xFAFF, "cjk"),
+    (0x20000, 0x2FA1F, "cjk"),
+)
+
+
+def _script_for_char(char: str) -> str | None:
+    code = ord(char)
+    for start, end, script in _SCRIPT_RANGES:
+        if start <= code <= end:
+            return script
+    return None
+
+
+def _dominant_script(text: str) -> str | None:
+    """Return the most common Unicode script among alphabetic characters, if any."""
+    counts: dict[str, int] = {}
+    for char in text:
+        if not char.isalpha():
+            continue
+        script = _script_for_char(char)
+        if script is not None:
+            counts[script] = counts.get(script, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: item[1])[0]
 
 
 _LENGTH_BOUNDS: dict[EditIntensity, tuple[float, float]] = {
@@ -151,11 +206,13 @@ def find_paragraph_guard_issue(
 
     joined_orig = " ".join(originals)
     joined_edit = " ".join(edited)
-    same_script = is_latin_dominant(joined_orig) and is_latin_dominant(joined_edit)
+    orig_script = _dominant_script(joined_orig)
+    edit_script = _dominant_script(joined_edit)
+    same_script = orig_script == edit_script
     cross_language = (
         is_translation
         if is_translation is not None
-        else (same_script and _is_likely_cross_language_latin(joined_orig, joined_edit))
+        else (same_script and orig_script == "latin" and _is_likely_cross_language_latin(joined_orig, joined_edit))
     )
     if not same_script:
         min_ratio, max_ratio = _CROSS_SCRIPT_LENGTH_BOUNDS
