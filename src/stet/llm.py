@@ -139,11 +139,10 @@ def _strip_json_fences(raw: str) -> str:
     if match is not None:
         return match.group(1).strip()
     stripped = raw.strip()
-    if stripped and not stripped.startswith("{"):
-        start = stripped.find("{")
-        end = stripped.rfind("}")
-        if start != -1 and end > start:
-            return stripped[start : end + 1].strip()
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        return stripped[start : end + 1].strip()
     return stripped
 
 
@@ -185,7 +184,6 @@ class OpenAILLMClient:
     ) -> None:
         """Initialize the OpenAI client."""
         validated_temp = parse_temperature(temperature, "Model") if temperature is not None else None
-        self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._model = model
         self._temperature = validated_temp
         self._structured_output = structured_output
@@ -196,6 +194,7 @@ class OpenAILLMClient:
         self._review_prompt = build_review_prompt(language=language, style_guide=style_guide)
         self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary, style_guide=style_guide)
         self._glossary_prompt = build_glossary_prompt(language=language)
+        self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._usage_lock = threading.Lock()
         self._prompt_tokens = 0
         self._completion_tokens = 0
@@ -236,8 +235,14 @@ class OpenAILLMClient:
     ) -> None:
         self._client.close()
 
+    def _check_cancelled(self) -> None:
+        """Raise when cancellation has been requested before starting a request."""
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise RequestCancelledError("LLM request cancelled")
+
     @retry_api_call(max_retries=3)
     def _request[T: BaseModel](self, system: str, prompt: str, schema: type[T], operation: str) -> T | None:
+        self._check_cancelled()
         logger.debug("Sending %s request (%d characters)", operation, len(prompt))
         try:
             response: ParsedChatCompletion[T] | ChatCompletion
