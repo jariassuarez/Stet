@@ -61,8 +61,12 @@ class TestReviewService:
 
         result = service.review(chapter)
 
-        mock_reviewer.review.assert_called_once_with("orig1\n\norig2", "fixed1\n\nfixed2")
-        assert result is expected
+        assert mock_reviewer.review.call_args_list == [
+            mocker.call("orig1", "fixed1"),
+            mocker.call("orig2", "fixed2"),
+        ]
+        assert result.better == "TEXT_B"
+        assert chapter.corrected == ["fixed1", "fixed2"]
 
     def test_review_no_correction(self, mocker):
         mock_reviewer = mocker.MagicMock()
@@ -149,9 +153,9 @@ def test_review_service_randomized_order_swaps_and_flips_verdict(mocker):
     assert verdict.text_b_quality == "Good"
 
 
-def test_review_service_chunks_long_chapter_and_short_circuits_on_rejection(mocker):
+def test_review_service_selects_each_paragraph_independently(mocker):
     mock_reviewer = mocker.MagicMock()
-    pass_verdict = ReviewVerdict(
+    edit_wins = ReviewVerdict(
         better="TEXT_B",
         reasoning="Smooth.",
         text_a_quality="Stiff",
@@ -159,38 +163,53 @@ def test_review_service_chunks_long_chapter_and_short_circuits_on_rejection(mock
         comparison="B is better.",
         recommendation="",
     )
-    fail_verdict = ReviewVerdict(
+    orig_wins = ReviewVerdict(
         better="TEXT_A",
         reasoning="Awkward.",
         text_a_quality="Natural",
         text_b_quality="Awkward",
         comparison="A is better.",
-        recommendation="Smooth out chunk 2.",
+        recommendation="Keep original phrasing.",
     )
-    mock_reviewer.review.side_effect = [pass_verdict, fail_verdict, pass_verdict]
+    # Paragraph 0: edit wins; Paragraph 1: original wins; Paragraph 2: unchanged (skipped);
+    # Paragraph 3: removed watermark (skipped); Paragraph 4: edit wins.
+    mock_reviewer.review.side_effect = [edit_wins, orig_wins, edit_wins]
 
-    paragraphs = ["alpha " * 60, "beta " * 60, "gamma " * 60]
-    chapter = Chapter(paragraphs, "big.xhtml")
-    chapter.corrected = [f"E:{p}" for p in paragraphs]
+    chapter = Chapter(["orig0", "orig1", "same2", "watermark3", "orig4"], "ch.xhtml")
+    chapter.corrected = ["edit0", "edit1", "same2", "", "edit4"]
 
-    service = ReviewService(mock_reviewer, max_chunk_tokens=120)
+    service = ReviewService(mock_reviewer)
     verdict = service.review(chapter)
 
-    assert verdict is fail_verdict
-    assert mock_reviewer.review.call_count == 2
+    assert mock_reviewer.review.call_args_list == [
+        mocker.call("orig0", "edit0"),
+        mocker.call("orig1", "edit1"),
+        mocker.call("orig4", "edit4"),
+    ]
+    assert chapter.corrected == ["edit0", "orig1", "same2", "", "edit4"]
+    assert verdict.better == "TEXT_B"
+    assert "2 edited" in verdict.comparison
+    assert "1 original" in verdict.comparison
 
 
-def test_review_service_chunked_fidelity_offsets_flagged_paragraphs(mocker):
+def test_review_service_chunked_fidelity_aggregates_all_chunks_and_offsets_flagged_paragraphs(mocker):
     mock_fidelity = mocker.MagicMock()
     ok = FidelityCheck(has_issues=False, issues="", recommendation="")
-    bad = FidelityCheck(
+    bad_1 = FidelityCheck(
         has_issues=True,
         issues="Number dropped.",
         recommendation="Restore the number.",
         issue_type="name_or_number",
         flagged_paragraphs=[0],
     )
-    mock_fidelity.check_fidelity.side_effect = [ok, bad, ok]
+    bad_2 = FidelityCheck(
+        has_issues=True,
+        issues="Name changed.",
+        recommendation="Keep original name.",
+        issue_type="name_or_number",
+        flagged_paragraphs=[0],
+    )
+    mock_fidelity.check_fidelity.side_effect = [ok, bad_1, bad_2]
 
     paragraphs = ["alpha " * 60, "beta " * 60, "gamma " * 60]
     chapter = Chapter(paragraphs, "big.xhtml")
@@ -200,8 +219,8 @@ def test_review_service_chunked_fidelity_offsets_flagged_paragraphs(mocker):
     result = service.check_fidelity(chapter)
 
     assert result.has_issues is True
-    assert result.flagged_paragraphs == [1]
-    assert mock_fidelity.check_fidelity.call_count == 2
+    assert result.flagged_paragraphs == [1, 2]
+    assert mock_fidelity.check_fidelity.call_count == 3
 
 
 def test_correction_service_targeted_feedback_only_reedits_flagged_chunk(mocker):
@@ -215,7 +234,7 @@ def test_correction_service_targeted_feedback_only_reedits_flagged_chunk(mocker)
     service = CorrectionService(mock_llm, max_chunk_tokens=120)
     service.correct_with_feedback(chapter, "Restore number in paragraph 2.", flagged_paragraphs=[2])
 
-    mock_llm.correct_with_feedback.assert_called_once_with(paragraphs[2], "Restore number in paragraph 2.")
+    mock_llm.correct_with_feedback.assert_called_once_with(paragraphs[2], "Restore number in paragraph 0.")
     assert chapter.corrected == ["GOOD_ALPHA", "GOOD_BETA", "FIXED_GAMMA"]
 
 

@@ -105,47 +105,43 @@ class TestBookCorrectionPipeline:
         assert mock_correction.correct.call_count == 1
         mock_repo.replace_chapters.assert_called_once()
 
-    def test_run_re_correct_on_original(self, pipeline, mock_correction, mock_review, mock_repo, book):
+    def test_run_review_selects_paragraphs_and_fidelity_gives_final_verdict(
+        self, pipeline, mock_correction, mock_review, mock_repo, book
+    ):
         from stet.models import FidelityCheck, ReviewVerdict
 
-        # First review says TEXT_A, second says TEXT_B
-        mock_review.review.side_effect = [
-            ReviewVerdict(
-                better="TEXT_A",
-                reasoning="Try again.",
-                text_a_quality="Good",
-                text_b_quality="Poor",
-                comparison="Worse.",
-                recommendation="Preserve tone.",
-            ),
-            ReviewVerdict(
-                better="TEXT_B",
-                reasoning="Better now.",
-                text_a_quality="Poor",
-                text_b_quality="Good",
-                comparison="Better.",
-                recommendation="Improve flow.",
-            ),
-        ]
+        # Paragraph-by-paragraph review selects best paragraphs without rejecting the chapter;
+        # fidelity gives the final verdict.
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_A",
+            reasoning="Kept original on weak paragraphs.",
+            text_a_quality="Good",
+            text_b_quality="Mixed",
+            comparison="Selected per paragraph.",
+            recommendation="",
+        )
         mock_review.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
 
         pipeline.run(book, initial=0, final=1)
 
-        # correct is called once by the thread pool; re_correct handles retries
         assert mock_correction.correct.call_count == 1
-        mock_correction.correct_with_feedback.assert_called_once_with(book.chapters[0], "Preserve tone.")
+        assert mock_correction.correct_with_feedback.call_count == 0
+        mock_review.review.assert_called_once()
+        mock_review.check_fidelity.assert_called_once()
 
     def test_run_keeps_original_after_three_attempts(self, pipeline, mock_correction, mock_review, mock_repo, book):
-        from stet.models import ReviewVerdict
+        from stet.models import FidelityCheck, ReviewVerdict
 
-        # Always says TEXT_A
         mock_review.review.return_value = ReviewVerdict(
-            better="TEXT_A",
-            reasoning="Still bad.",
-            text_a_quality="Good",
-            text_b_quality="Poor",
-            comparison="Worse.",
-            recommendation="Preserve tone.",
+            better="TEXT_B",
+            reasoning="Fluent.",
+            text_a_quality="Stiff",
+            text_b_quality="Fluent",
+            comparison="B wins.",
+            recommendation="",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(
+            has_issues=True, issues="Omitted sentence.", recommendation="Restore sentence."
         )
 
         pipeline.run(book, initial=0, final=1)
@@ -155,6 +151,7 @@ class TestBookCorrectionPipeline:
         assert mock_correction.correct_with_feedback.call_count == 2
         assert book.chapters[0].corrected == []
         assert mock_review.review.call_count == 3
+        assert mock_review.check_fidelity.call_count == 3
         mock_repo.replace_chapters.assert_called_once()
 
     def test_run_fidelity_issues_trigger_re_correction(self, pipeline, mock_correction, mock_review, mock_repo, book):
@@ -458,19 +455,20 @@ class TestBookCorrectionPipeline:
 
         mock_repo.replace_chapters.assert_not_called()
 
-    def test_manual_review_populates_missing_fidelity_verdict_after_three_rejected_attempts(
+    def test_manual_review_populates_missing_verdicts_after_three_guard_rejections(
         self, mock_correction, mock_review, mock_repo
     ):
         from stet.models import FidelityCheck, ReviewVerdict
 
-        chapter = Chapter(["Original paragraph."], "ch0.xhtml")
+        chapter = Chapter(["The expedition departed on May 14, 1892 with 42 horses."], "ch0.xhtml")
         book = Book()
         book.chapters = [chapter]
 
         def edit(ch, *_args, **_kwargs):
-            ch.corrected = ["Candidate edit."]
+            # Drops numbers on every attempt, failing deterministic guards before review/fidelity.
+            ch.corrected = ["The expedition departed in May with many horses."]
 
-        rejected_verdict = ReviewVerdict(
+        verdict = ReviewVerdict(
             better="TEXT_A",
             reasoning="Original is better.",
             text_a_quality="Good",
@@ -478,10 +476,10 @@ class TestBookCorrectionPipeline:
             comparison="A wins.",
             recommendation="Keep it natural.",
         )
-        fidelity = FidelityCheck(has_issues=False, issues="", recommendation="")
+        fidelity = FidelityCheck(has_issues=True, issues="Dropped numbers.", recommendation="Restore numbers.")
         mock_correction.correct.side_effect = edit
         mock_correction.correct_with_feedback.side_effect = edit
-        mock_review.review.return_value = rejected_verdict
+        mock_review.review.return_value = verdict
         mock_review.check_fidelity.return_value = fidelity
 
         waited_batches: list[list[int]] = []
@@ -492,6 +490,7 @@ class TestBookCorrectionPipeline:
             max_workers=1,
             opinion=True,
             fidelity=True,
+            enable_guards=True,
             output_dir="/output",
             defer_save=True,
             on_batch_wait=lambda batch: waited_batches.append(batch) or True,
@@ -501,7 +500,60 @@ class TestBookCorrectionPipeline:
         assert waited_batches == [[0]]
         ctx = pipeline.chapter_reviews[0]
         assert ctx.auto_outcome == "kept_original"
-        assert ctx.review_verdict == rejected_verdict
+        assert ctx.review_verdict == verdict
         assert ctx.fidelity_check == fidelity
+        mock_review.review.assert_called_once()
         mock_review.check_fidelity.assert_called_once()
         mock_repo.replace_chapters.assert_not_called()
+
+    def test_stale_verdict_not_leaked_when_later_attempt_fails_guard(self, mock_correction, mock_review, mock_repo):
+        from stet.models import FidelityCheck, ReviewVerdict
+
+        chapter = Chapter(["The expedition departed on May 14, 1892 with 42 horses."], "ch0.xhtml")
+        book = Book()
+        book.chapters = [chapter]
+
+        attempts = [
+            ["The expedition left on May 14, 1892 with 42 horses."],  # attempt 1: passes guard, fails fidelity
+            ["The expedition left in May with many horses."],  # attempt 2: fails guard
+            ["The expedition departed in May with many horses."],  # attempt 3: fails guard
+        ]
+        call_idx = 0
+
+        def edit(ch, *_args, **_kwargs):
+            nonlocal call_idx
+            ch.corrected = attempts[call_idx]
+            call_idx += 1
+
+        mock_correction.correct.side_effect = edit
+        mock_correction.correct_with_feedback.side_effect = edit
+        mock_review.review.return_value = ReviewVerdict(
+            better="TEXT_B",
+            reasoning="Good.",
+            text_a_quality="OK",
+            text_b_quality="Good",
+            comparison="B.",
+            recommendation="",
+        )
+        mock_review.check_fidelity.return_value = FidelityCheck(
+            has_issues=True, issues="Attempt 1 issue.", recommendation="Fix."
+        )
+
+        pipeline = BookCorrectionPipeline(
+            correction_service=mock_correction,
+            review_service=mock_review,
+            repository=mock_repo,
+            max_workers=1,
+            opinion=True,
+            fidelity=True,
+            enable_guards=True,
+            output_dir="/output",
+        )
+        pipeline.run(book)
+
+        ctx = pipeline.chapter_reviews[0]
+        assert ctx.auto_outcome == "kept_original"
+        # Attempt 3 failed on guard, so stale attempt 1 review/fidelity verdicts must NOT be attached.
+        assert ctx.guard_note is not None
+        assert ctx.review_verdict is None
+        assert ctx.fidelity_check is None
