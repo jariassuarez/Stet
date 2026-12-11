@@ -1,7 +1,7 @@
 """Session state and helpers for the Stet interactive console."""
 
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +9,9 @@ from stet.config import Config, load_stored_config, save_config
 from stet.epub import EpubParser
 from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
-from stet.utils import natural_sort_key
+from stet.utils import discover_epubs
+
+__all__ = ["SessionState", "discover_epubs", "inspect_epub", "mask_secret"]
 
 
 def mask_secret(secret: str) -> str:
@@ -20,16 +22,6 @@ def mask_secret(secret: str) -> str:
     if len(cleaned) <= 6:
         return "••••"
     return f"{cleaned[:2]}••••{cleaned[-4:]}"
-
-
-def discover_epubs(directory: Path) -> list[Path]:
-    """Return naturally sorted .epub files inside a directory."""
-    if not directory.is_dir():
-        return []
-    return sorted(
-        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
-        key=lambda path: (natural_sort_key(path.name), path.name),
-    )
 
 
 def inspect_epub(path: Path) -> tuple[int, list[str]]:
@@ -78,6 +70,17 @@ class SessionState:
     style_guide: str = ""
     structured_output: bool = True
     manual_review: bool = False
+    bilingual: bool = False
+    update_language: bool = False
+    resume: bool = True
+
+    def snapshot(self) -> "SessionState":
+        """Return an isolated copy safe for read-only use by background worker threads."""
+        return replace(
+            self,
+            chapter_paths=list(self.chapter_paths),
+            glossary=dict(self.glossary),
+        )
 
     @classmethod
     def from_config(
@@ -93,6 +96,9 @@ class SessionState:
         no_copy: bool = False,
         structured_output: bool | None = None,
         glossary: dict[str, str] | None = None,
+        bilingual: bool = False,
+        update_language: bool = False,
+        resume: bool = True,
     ) -> "SessionState":
         """Create a SessionState from a resolved Config and optional CLI overrides."""
         reviewer_inherit = (
@@ -133,6 +139,9 @@ class SessionState:
             style_guide=config.style_guide,
             structured_output=config.structured_output if structured_output is None else structured_output,
             manual_review=config.manual_review,
+            bilingual=bilingual,
+            update_language=update_language,
+            resume=resume,
             initial=initial,
             final=final,
             no_copy=no_copy,
@@ -159,7 +168,7 @@ class SessionState:
         self.chapter_paths = chapter_paths
         if self.initial > count:
             self.initial = 0
-        if self.final > count:
+        if self.final > count or (self.final and self.final < self.initial):
             self.final = 0
         with suppress(Exception):
             self.glossary = load_glossary(glossary_path(path)).entries
@@ -232,8 +241,7 @@ class SessionState:
     def save(self) -> Path:
         """Persist current settings to ~/.config/stet/config.json, preserving saved profiles."""
         data = self.to_stored_dict()
-        with suppress(Exception):
-            existing = load_stored_config()
-            if isinstance(existing.get("profiles"), dict):
-                data["profiles"] = existing["profiles"]
+        existing = load_stored_config()
+        if isinstance(existing.get("profiles"), dict):
+            data["profiles"] = existing["profiles"]
         return save_config(data)

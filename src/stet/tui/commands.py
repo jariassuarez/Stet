@@ -5,6 +5,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rich.markup import escape as escape_markup
+
 from stet.config import (
     PROVIDER_PRESETS,
     delete_profile,
@@ -20,6 +22,7 @@ from stet.glossary import extract_glossary_candidates
 from stet.prompts import validate_intensity, validate_language
 from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.tui.state import SessionState
+from stet.utils import validate_chapter_range
 
 if TYPE_CHECKING:
     from stet.tui.app import StetApp
@@ -86,8 +89,15 @@ _TRUTHY_TOKENS = frozenset({"on", "true", "1", "yes"})
 _FALSY_TOKENS = frozenset({"off", "false", "0", "no"})
 
 
-def _validate_chapter_index(app: "StetApp", raw: str) -> int:
-    index = int(raw)
+def _require_idle(app: "StetApp", action: str) -> bool:
+    if app._pipeline_running:
+        app._write_log(f"[yellow]Cannot {action} while a run is in progress.[/]")
+        return False
+    return True
+
+
+def _validate_chapter_index(app: "StetApp", raw: str | int) -> int:
+    index = raw if isinstance(raw, int) else int(raw)
     if not (0 <= index < app.state.chapter_count):
         raise ValueError(f"Chapter index must be between 0 and {app.state.chapter_count - 1}")
     return index
@@ -105,18 +115,22 @@ def _cmd_book(app: "StetApp", args: list[str]) -> None:
     if not args:
         app.action_open_book_modal()
         return
+    if not _require_idle(app, "change book"):
+        return
     app.state.select_book(Path(" ".join(args)))
     app._refresh_ui()
-    app._write_log(f"[green]Selected[/] {app.state.book_path} ({app.state.chapter_count} chapters)")
+    app._write_log(f"[green]Selected[/] {escape_markup(str(app.state.book_path))} ({app.state.chapter_count} chapters)")
 
 
 def _cmd_model(app: "StetApp", args: list[str]) -> None:
     if not args:
         app.action_open_model_modal()
         return
+    if not _require_idle(app, "change model settings"):
+        return
     app.state.editor_model = " ".join(args)
     app._refresh_ui()
-    app._write_log(f"[green]Editor model set to[/] {app.state.editor_model}")
+    app._write_log(f"[green]Editor model set to[/] {escape_markup(app.state.editor_model)}")
 
 
 def _cmd_options(app: "StetApp", _args: list[str]) -> None:
@@ -125,16 +139,20 @@ def _cmd_options(app: "StetApp", _args: list[str]) -> None:
 
 def _cmd_language(app: "StetApp", args: list[str]) -> None:
     if not args:
-        app._write_log(f"Target language: [bold]{app.state.target_language}[/]")
+        app._write_log(f"Target language: [bold]{escape_markup(app.state.target_language)}[/]")
+        return
+    if not _require_idle(app, "change target language"):
         return
     app.state.target_language = validate_language(" ".join(args))
     app._refresh_ui()
-    app._write_log(f"[green]Target language set to[/] {app.state.target_language}")
+    app._write_log(f"[green]Target language set to[/] {escape_markup(app.state.target_language)}")
 
 
 def _cmd_intensity(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Edit intensity: [bold]{app.state.edit_intensity}[/]")
+        return
+    if not _require_idle(app, "change edit intensity"):
         return
     app.state.edit_intensity = validate_intensity(args[0])
     app._refresh_ui()
@@ -145,6 +163,8 @@ def _cmd_temp(app: "StetApp", args: list[str]) -> None:
     if not args:
         cur = "default" if app.state.editor_temperature is None else str(app.state.editor_temperature)
         app._write_log(f"Editor temperature: [bold]{cur}[/]")
+        return
+    if not _require_idle(app, "change temperature"):
         return
     if args[0].lower() in ("default", "none", "unset"):
         app.state.editor_temperature = None
@@ -162,6 +182,8 @@ def _cmd_temp(app: "StetApp", args: list[str]) -> None:
 def _cmd_workers(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Max workers: [bold]{app.state.max_workers}[/]")
+        return
+    if not _require_idle(app, "change max workers"):
         return
     workers = int(args[0])
     if workers < 1:
@@ -184,14 +206,14 @@ def _cmd_range(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Range: {app.state.initial}..{app.state.final or 'end'}")
         return
+    if not _require_idle(app, "change chapter range"):
+        return
     initial = int(args[0])
     final = int(args[1]) if len(args) > 1 else 0
     if initial < 0 or final < 0 or (final and final < initial):
         raise ValueError("Invalid chapter range")
     if app.state.book_path is not None:
-        count = app.state.chapter_count
-        if initial > count or final > count:
-            raise ValueError(f"Chapter range must be within 0..{count}")
+        validate_chapter_range(app.state.chapter_count, initial, final)
     app.state.initial = initial
     app.state.final = final
     app._refresh_ui()
@@ -202,6 +224,8 @@ def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Style review: {'on' if app.state.opinion else 'off'}")
         return
+    if not _require_idle(app, "change style review setting"):
+        return
     app.state.opinion = _parse_bool_toggle(args[0])
     app._refresh_ui()
     app._write_log(f"[green]Style review:[/] {'on' if app.state.opinion else 'off'}")
@@ -210,6 +234,8 @@ def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
 def _cmd_fidelity(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Fidelity check: {'on' if app.state.fidelity else 'off'}")
+        return
+    if not _require_idle(app, "change fidelity setting"):
         return
     app.state.fidelity = _parse_bool_toggle(args[0])
     app._refresh_ui()
@@ -221,12 +247,14 @@ def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
         if not app.state.glossary:
             app._write_log("[dim]Glossary is empty. Use /glossary add Source=Target or /glossary scan.[/]")
             return
-        lines = [f"  {src} -> {dst}" for src, dst in sorted(app.state.glossary.items())]
+        lines = [f"  {escape_markup(src)} -> {escape_markup(dst)}" for src, dst in sorted(app.state.glossary.items())]
         app._write_log("[bold]Glossary:[/]\n" + "\n".join(lines))
         return
 
     action = args[0].lower()
     rest = args[1:]
+    if not _require_idle(app, "modify or scan glossary"):
+        return
     if action == "add" and rest:
         spec = " ".join(rest)
         src, dst = spec.split("=", 1) if "=" in spec else (spec, spec)
@@ -235,15 +263,15 @@ def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
             raise ValueError("Usage: /glossary add Source=Target")
         app.state.glossary[src] = dst
         app.state.save_book_glossary()
-        app._write_log(f"[green]Glossary added:[/] {src} -> {dst}")
+        app._write_log(f"[green]Glossary added:[/] {escape_markup(src)} -> {escape_markup(dst)}")
     elif action in ("rm", "remove", "del") and rest:
         key = " ".join(rest).strip()
         if key not in app.state.glossary:
-            app._write_log(f"[yellow]Term not in glossary:[/] {key}")
+            app._write_log(f"[yellow]Term not in glossary:[/] {escape_markup(key)}")
             return
         del app.state.glossary[key]
         app.state.save_book_glossary()
-        app._write_log(f"[green]Removed from glossary:[/] {key}")
+        app._write_log(f"[green]Removed from glossary:[/] {escape_markup(key)}")
     elif action == "clear":
         app.state.glossary.clear()
         app.state.save_book_glossary()
@@ -254,7 +282,7 @@ def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
             return
         if "--ai" in rest:
             app._write_log("[cyan]Scanning book excerpt with AI for glossary terms...[/]")
-            app._ai_glossary_scan_worker()
+            app._start_ai_glossary_scan()
             return
         book = EpubParser().parse(str(app.state.book_path))
         all_paragraphs = [p for ch in book.chapters for p in ch.paragraphs]
@@ -262,7 +290,7 @@ def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
         if not candidates:
             app._write_log("[dim]No recurring proper-noun candidates found.[/]")
         else:
-            app._write_log("[bold]Glossary candidates:[/] " + ", ".join(candidates))
+            app._write_log("[bold]Glossary candidates:[/] " + escape_markup(", ".join(candidates)))
     else:
         app._write_log("Usage: /glossary [add Source=Target | rm Source | scan [--ai] | clear]")
 
@@ -272,7 +300,9 @@ def _cmd_style(app: "StetApp", args: list[str]) -> None:
         if not app.state.style_guide:
             app._write_log("[dim]No style guide set. Use /style <rules>, /style file <path>, or /style clear.[/]")
         else:
-            app._write_log(f"[bold]Style guide:[/]\n{app.state.style_guide}")
+            app._write_log(f"[bold]Style guide:[/]\n{escape_markup(app.state.style_guide)}")
+        return
+    if not _require_idle(app, "change style guide"):
         return
     action = args[0].lower()
     if action == "clear":
@@ -281,7 +311,7 @@ def _cmd_style(app: "StetApp", args: list[str]) -> None:
     elif action == "file" and len(args) >= 2:
         path = Path(" ".join(args[1:]))
         app.state.style_guide = load_style_guide(path)
-        app._write_log(f"[green]Loaded style guide from[/] {path}")
+        app._write_log(f"[green]Loaded style guide from[/] {escape_markup(str(path))}")
     else:
         app.state.style_guide = " ".join(args).strip()
         app._write_log("[green]Style guide updated.[/]")
@@ -293,30 +323,31 @@ def _cmd_profile(app: "StetApp", args: list[str]) -> None:
         if not names:
             app._write_log("[dim]No saved profiles. Use /profile save <name> to create one.[/]")
         else:
-            app._write_log("[bold]Profiles:[/] " + ", ".join(names))
+            app._write_log("[bold]Profiles:[/] " + escape_markup(", ".join(names)))
         return
     action = args[0].lower()
     name = " ".join(args[1:]).strip()
     if action == "save" and name:
         save_profile(name, app.state.to_stored_dict())
-        app._write_log(f"[green]Saved profile[/] {name}")
+        app._write_log(f"[green]Saved profile[/] {escape_markup(name)}")
     elif action == "use" and name:
+        if not _require_idle(app, "switch profile"):
+            return
         cfg = load_config(profile=name)
         app.state = SessionState.from_config(
             cfg,
             input_path=app.state.book_path,
-            output_dir=Path(app.state.output_dir),
             initial=app.state.initial,
             final=app.state.final,
             no_copy=app.state.no_copy,
         )
         app._refresh_ui()
-        app._write_log(f"[green]Loaded profile[/] {name}")
+        app._write_log(f"[green]Loaded profile[/] {escape_markup(name)}")
     elif action in ("rm", "delete", "del") and name:
         if delete_profile(name):
-            app._write_log(f"[green]Deleted profile[/] {name}")
+            app._write_log(f"[green]Deleted profile[/] {escape_markup(name)}")
         else:
-            app._write_log(f"[yellow]Profile not found:[/] {name}")
+            app._write_log(f"[yellow]Profile not found:[/] {escape_markup(name)}")
     else:
         app._write_log("Usage: /profile [list | use <name> | save <name> | rm <name>]")
 
@@ -325,6 +356,8 @@ def _cmd_preset(app: "StetApp", args: list[str]) -> None:
     if not args or args[0].lower() == "list":
         lines = [f"  [cyan]{p.name}[/] — {p.base_url} ({p.description})" for p in PROVIDER_PRESETS.values()]
         app._write_log("[bold]Provider presets:[/]\n" + "\n".join(lines))
+        return
+    if not _require_idle(app, "apply preset"):
         return
     preset = resolve_provider_preset(args[0])
     app.state.editor_base_url = preset.base_url
@@ -372,20 +405,18 @@ def _cmd_report(app: "StetApp", args: list[str]) -> None:
 
 
 def _cmd_diff(app: "StetApp", args: list[str]) -> None:
-    if app._pipeline_running:
-        app._write_log("[yellow]Cannot preview diff while a run is in progress.[/]")
+    if not _require_idle(app, "preview diff"):
         return
     if app.state.book_path is None:
         app._write_log("[red]No book selected. Use /book or ^B first.[/]")
         return
-    index = _validate_chapter_index(app, args[0]) if args else app.state.initial
+    index = _validate_chapter_index(app, args[0] if args else app.state.initial)
     app._write_log(f"[cyan]Generating diff preview for chapter {index:02d}...[/]")
-    app._diff_preview_worker(index)
+    app._start_diff_preview(index)
 
 
 def _cmd_retry(app: "StetApp", args: list[str]) -> None:
-    if app._pipeline_running:
-        app._write_log("[yellow]Cannot retry a chapter while a run is in progress.[/]")
+    if not _require_idle(app, "retry a chapter"):
         return
     if app.state.book_path is None:
         app._write_log("[red]No book selected. Use /book or ^B first.[/]")
@@ -396,7 +427,7 @@ def _cmd_retry(app: "StetApp", args: list[str]) -> None:
     index = _validate_chapter_index(app, args[0])
     feedback = " ".join(args[1:]).strip()
     app._write_log(f"[cyan]Retrying chapter {index:02d}...[/]")
-    app._retry_chapter_worker(index, feedback)
+    app._start_retry_chapter(index, feedback)
 
 
 def _cmd_review(app: "StetApp", args: list[str]) -> None:
@@ -405,24 +436,27 @@ def _cmd_review(app: "StetApp", args: list[str]) -> None:
         return
     token = args[0].lower()
     if token in ("on", "true", "yes"):
+        if not _require_idle(app, "change manual review setting"):
+            return
         app.state.manual_review = True
         app._refresh_ui()
         app._write_log("[green]Manual review mode enabled.[/] /run will show side-by-side diffs before commit.")
         return
     if token in _FALSY_TOKENS - {"0"}:
+        if not _require_idle(app, "change manual review setting"):
+            return
         app.state.manual_review = False
         app._refresh_ui()
         app._write_log("[green]Manual review mode disabled.[/]")
         return
-    if app._pipeline_running:
-        app._write_log("[yellow]Cannot start single-chapter review while a run is in progress.[/]")
+    if not _require_idle(app, "start single-chapter review"):
         return
     if app.state.book_path is None:
         app._write_log("[red]No book selected. Use /book or ^B first.[/]")
         return
     index = _validate_chapter_index(app, args[0])
     app._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
-    app._single_chapter_review_worker(index)
+    app._start_single_chapter_review(index)
 
 
 def _cmd_commit(app: "StetApp", _args: list[str]) -> None:
@@ -496,4 +530,4 @@ def execute_command(app: "StetApp", raw: str) -> None:
     try:
         handler(app, parts[1:])
     except Exception as exc:
-        app._write_log(f"[red]{exc}[/]")
+        app._write_log(f"[red]{escape_markup(str(exc))}[/]")

@@ -3,10 +3,10 @@
 import threading
 import time
 from collections.abc import Callable
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from openai import OpenAIError
+from rich.markup import escape as escape_markup
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -35,15 +35,9 @@ from stet.tui.modals import (
     ParagraphReviewModal,
 )
 from stet.tui.state import SessionState, mask_secret
+from stet.utils import stet_version, validate_chapter_range
 
 __all__ = ["SLASH_COMMANDS", "ClientFactory", "StetApp"]
-
-
-def _stet_version() -> str:
-    try:
-        return version("stet")
-    except PackageNotFoundError:
-        return "dev"
 
 
 class StetApp(App[int]):
@@ -80,6 +74,7 @@ class StetApp(App[int]):
         self._committed_chapters: set[int] = set()
         self._pending_batch: set[int] = set()
         self._batch_continue_event: threading.Event | None = None
+        self._fresh_commit_pending = False
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -111,7 +106,7 @@ class StetApp(App[int]):
         table.add_column("Try", key="attempt")
         self._refresh_ui()
         self._write_log(
-            f"[bold cyan]stet v{_stet_version()}[/] — interactive EPUB editor & translator\n"
+            f"[bold cyan]stet v{stet_version()}[/] — interactive EPUB editor & translator\n"
             f"Config: [dim]{config_path()}[/]\n"
             "Type [bold]/help[/] for commands, or use [bold]^B[/] Book · [bold]^K[/] Models · "
             "[bold]^O[/] Options · [bold]^R[/] Run."
@@ -124,7 +119,7 @@ class StetApp(App[int]):
     def _refresh_ui(self) -> None:
         temp_label = "default" if self.state.editor_temperature is None else f"{self.state.editor_temperature:g}"
         topbar = (
-            f"stet v{_stet_version()}   │   "
+            f"stet v{stet_version()}   │   "
             f"model: {self.state.editor_model} ({mask_secret(self.state.editor_api_key)})   │   "
             f"lang: {self.state.target_language}   │   "
             f"intensity: {self.state.edit_intensity}   │   "
@@ -199,6 +194,12 @@ class StetApp(App[int]):
 
         return callback
 
+    def on_unmount(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self._batch_continue_event is not None:
+            self._batch_continue_event.set()
+
     def action_quit_app(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
@@ -223,18 +224,21 @@ class StetApp(App[int]):
             self._write_log("[red]No book selected. Use /book or ^B first.[/]")
             return
         count = len(self.state.chapter_paths)
-        stop = self.state.final or count
-        if not (0 <= self.state.initial <= count) or not (0 <= stop <= count) or stop < self.state.initial:
+        try:
+            validate_chapter_range(count, self.state.initial, self.state.final)
+        except ValueError:
+            stop = self.state.final or count
             self._write_log(f"[red]Invalid chapter range {self.state.initial}..{stop} (book has {count} chapters).[/]")
             return
         self._chapter_reviews.clear()
         self._committed_chapters.clear()
         self._pending_batch.clear()
         self._batch_continue_event = None
+        self._fresh_commit_pending = self.state.manual_review and not self.state.no_copy
         self._populate_for_run()
         self._pipeline_running = True
         self._cancel_event = threading.Event()
-        self._run_pipeline_worker()
+        self._run_pipeline_worker(self.state.snapshot(), self._cancel_event)
 
     def _test_endpoints(self) -> None:
         targets: list[tuple[list[str], str, str, str]] = []
@@ -316,20 +320,21 @@ class StetApp(App[int]):
             self._last_report = report
 
     @work(thread=True, exclusive=True)
-    def _run_pipeline_worker(self) -> None:
-        assert self.state.book_path is not None
-        assert self._cancel_event is not None
+    def _run_pipeline_worker(self, snap: SessionState, cancel_event: threading.Event) -> None:
+        if snap.book_path is None:
+            self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
+            return
         try:
-            book = EpubParser().parse(str(self.state.book_path))
-            BookCorrectionPipeline.chapter_range(book, self.state.initial, self.state.final)
+            book = EpubParser().parse(str(snap.book_path))
+            BookCorrectionPipeline.chapter_range(book, snap.initial, snap.final)
             self.call_from_thread(self._set_active_book, book)
             repository = EpubRepository()
-            destination = repository.output_path(book, self.state.output_dir)
-            if self.state.no_copy and not destination.is_file():
+            destination = repository.output_path(book, snap.output_dir)
+            if snap.no_copy and not destination.is_file():
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
-            chunk_limit = self.state.max_chunk_tokens or None
-            with open_role_clients(self._client_factory, self.state, cancel_event=self._cancel_event) as clients:
+            chunk_limit = snap.max_chunk_tokens or None
+            with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
                         clients.editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
@@ -338,22 +343,24 @@ class StetApp(App[int]):
                         clients.reviewer, clients.fidelity, randomize_order=True, max_chunk_tokens=chunk_limit
                     ),
                     repository,
-                    max_workers=self.state.max_workers,
-                    opinion=self.state.opinion,
-                    fidelity=self.state.fidelity,
-                    output_dir=self.state.output_dir,
-                    fresh_copy=not self.state.no_copy,
-                    intensity=self.state.edit_intensity,
+                    max_workers=snap.max_workers,
+                    opinion=snap.opinion,
+                    fidelity=snap.fidelity,
+                    output_dir=snap.output_dir,
+                    fresh_copy=not snap.no_copy,
+                    intensity=snap.edit_intensity,
                     enable_guards=True,
-                    glossary=self.state.glossary or None,
-                    resume=not self.state.manual_review,
-                    defer_save=self.state.manual_review,
+                    glossary=snap.glossary or None,
+                    resume=snap.resume and not snap.manual_review,
+                    bilingual=snap.bilingual,
+                    target_language_metadata=snap.target_language if snap.update_language else None,
+                    defer_save=snap.manual_review,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
                     on_chapter_ready=lambda ctx: self.call_from_thread(self._store_chapter_review, ctx),
-                    on_batch_wait=self._wait_for_batch_commit if self.state.manual_review else None,
-                    cancel_event=self._cancel_event,
+                    on_batch_wait=self._wait_for_batch_commit if snap.manual_review else None,
+                    cancel_event=cancel_event,
                 )
-                pipeline.run(book, self.state.initial, self.state.final)
+                pipeline.run(book, snap.initial, snap.final)
                 usage = clients.combined_usage()
                 report = pipeline.last_report.with_usage(usage) if pipeline.last_report is not None else None
                 self.call_from_thread(self._record_run_completion, book, dict(pipeline.chapter_reviews), report)
@@ -363,7 +370,7 @@ class StetApp(App[int]):
                 if (usage.total_tokens or usage.requests)
                 else ""
             )
-            if self.state.manual_review:
+            if snap.manual_review:
                 self.call_from_thread(
                     self._on_run_finished,
                     f"[bold cyan]Manual review ready[/]{usage_suffix} — double-click any chapter (or press Enter) "
@@ -372,7 +379,7 @@ class StetApp(App[int]):
             else:
                 self.call_from_thread(
                     self._on_run_finished,
-                    f"[bold green]Saved {destination}[/]{usage_suffix} "
+                    f"[bold green]Saved {escape_markup(str(destination))}[/]{usage_suffix} "
                     "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
                 )
         except PipelineCancelledError:
@@ -440,11 +447,18 @@ class StetApp(App[int]):
         else:
             self._write_log("[dim]AI scan found no new glossary terms.[/]")
 
+    def _start_ai_glossary_scan(self) -> None:
+        self._pipeline_running = True
+        self._cancel_event = threading.Event()
+        self._ai_glossary_scan_worker(self.state.snapshot(), self._cancel_event)
+
     @work(thread=True)
-    def _ai_glossary_scan_worker(self) -> None:
-        assert self.state.book_path is not None
+    def _ai_glossary_scan_worker(self, snap: SessionState, cancel_event: threading.Event) -> None:
+        if snap.book_path is None:
+            self.call_from_thread(self._on_run_finished, "[red]Select a book first (/book).[/]")
+            return
         try:
-            book = EpubParser().parse(str(self.state.book_path))
+            book = EpubParser().parse(str(snap.book_path))
             sample_parts: list[str] = []
             char_budget = 12_000
             used = 0
@@ -457,28 +471,51 @@ class StetApp(App[int]):
                 if used >= char_budget:
                     break
             if not sample_parts:
-                self.call_from_thread(self._write_log, "[dim]No text found to scan.[/]")
+                self.call_from_thread(self._on_run_finished, "[dim]No text found to scan.[/]")
                 return
-            with open_editor_client(self._client_factory, self.state, include_editing_context=False) as client:
+            with open_editor_client(
+                self._client_factory, snap, include_editing_context=False, cancel_event=cancel_event
+            ) as client:
                 proposed = client.extract_glossary("\n\n".join(sample_parts))
-            self.call_from_thread(self._apply_ai_glossary, proposed)
+            self.call_from_thread(self._finish_ai_glossary_scan, proposed)
         except Exception as exc:
-            self.call_from_thread(self._write_log, format_worker_error("AI glossary scan", exc))
+            self.call_from_thread(self._on_run_finished, format_worker_error("AI glossary scan", exc))
+
+    def _finish_ai_glossary_scan(self, proposed: dict[str, str]) -> None:
+        self._pipeline_running = False
+        self._cancel_event = None
+        self._apply_ai_glossary(proposed)
 
     def _on_chapter_retried(self, index: int, dest: Path) -> None:
+        self._pipeline_running = False
+        self._cancel_event = None
         self._chapter_reviews.pop(index, None)
-        self._write_log(f"[bold green]Updated chapter {index:02d} in {dest}[/]")
+        if index in self._row_keys:
+            self.query_one("#chapters", DataTable).update_cell(self._row_keys[index], "status", "retried")
+        self._write_log(f"[bold green]Updated chapter {index:02d} in {escape_markup(str(dest))}[/]")
+
+    def _start_retry_chapter(self, index: int, feedback: str) -> None:
+        self._pipeline_running = True
+        self._cancel_event = threading.Event()
+        self._retry_chapter_worker(index, feedback, self.state.snapshot(), self._cancel_event)
 
     @work(thread=True)
-    def _retry_chapter_worker(self, index: int, feedback: str) -> None:
-        assert self.state.book_path is not None
+    def _retry_chapter_worker(
+        self, index: int, feedback: str, snap: SessionState, cancel_event: threading.Event
+    ) -> None:
+        if snap.book_path is None:
+            self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
+            return
         try:
-            book = EpubParser().parse(str(self.state.book_path))
+            book = EpubParser().parse(str(snap.book_path))
             chapter = book.chapters[index]
-            with open_editor_client(self._client_factory, self.state) as editor:
+            if not chapter.paragraphs:
+                self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
+                return
+            with open_editor_client(self._client_factory, snap, cancel_event=cancel_event) as editor:
                 service = CorrectionService(
                     editor,
-                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    max_chunk_tokens=snap.max_chunk_tokens or None,
                     chunk_overlap=DEFAULT_CHUNK_OVERLAP,
                 )
                 if feedback:
@@ -487,37 +524,54 @@ class StetApp(App[int]):
                     service.correct(chapter)
             if len(chapter.corrected) != len(chapter.paragraphs):
                 self.call_from_thread(
-                    self._write_log,
+                    self._on_run_finished,
                     f"[yellow]Retry for chapter {index:02d} returned {len(chapter.corrected)}/{len(chapter.paragraphs)} "
                     "paragraphs; output not updated.[/]",
                 )
                 return
             repo = EpubRepository()
-            dest = repo.output_path(book, self.state.output_dir)
-            fresh = (not self.state.no_copy) and (not dest.is_file())
-            repo.replace_chapters(book, [index], self.state.output_dir, fresh_copy=fresh)
+            dest = repo.output_path(book, snap.output_dir)
+            fresh = (not snap.no_copy) and (not dest.is_file())
+            repo.replace_chapters(
+                book,
+                [index],
+                snap.output_dir,
+                fresh_copy=fresh,
+                bilingual=snap.bilingual,
+                target_language=snap.target_language if snap.update_language else None,
+            )
             self.call_from_thread(self._on_chapter_retried, index, dest)
         except Exception as exc:
-            self.call_from_thread(self._write_log, format_worker_error("Chapter retry", exc))
+            self.call_from_thread(self._on_run_finished, format_worker_error("Chapter retry", exc))
+
+    def _start_diff_preview(self, index: int) -> None:
+        self._pipeline_running = True
+        self._cancel_event = threading.Event()
+        self._diff_preview_worker(index, self.state.snapshot(), self._cancel_event)
 
     @work(thread=True)
-    def _diff_preview_worker(self, index: int) -> None:
-        assert self.state.book_path is not None
+    def _diff_preview_worker(self, index: int, snap: SessionState, cancel_event: threading.Event) -> None:
+        if snap.book_path is None:
+            self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
+            return
         try:
-            book = EpubParser().parse(str(self.state.book_path))
+            book = EpubParser().parse(str(snap.book_path))
             chapter = book.chapters[index]
-            with open_editor_client(self._client_factory, self.state) as editor:
+            if not chapter.paragraphs:
+                self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
+                return
+            with open_editor_client(self._client_factory, snap, cancel_event=cancel_event) as editor:
                 service = CorrectionService(
                     editor,
-                    max_chunk_tokens=self.state.max_chunk_tokens or None,
+                    max_chunk_tokens=snap.max_chunk_tokens or None,
                     chunk_overlap=DEFAULT_CHUNK_OVERLAP,
                 )
                 service.correct(chapter)
             guard_note = check_paragraph_guards(
                 chapter.paragraphs,
                 chapter.corrected,
-                intensity=self.state.edit_intensity,
-                glossary=self.state.glossary or None,
+                intensity=snap.edit_intensity,
+                glossary=snap.glossary or None,
             )
             self.call_from_thread(
                 self._open_diff_modal,
@@ -528,7 +582,7 @@ class StetApp(App[int]):
                 guard_note,
             )
         except Exception as exc:
-            self.call_from_thread(self._write_log, format_worker_error("Diff preview", exc))
+            self.call_from_thread(self._on_run_finished, format_worker_error("Diff preview", exc))
 
     def _open_diff_modal(
         self,
@@ -538,6 +592,8 @@ class StetApp(App[int]):
         edited: list[str],
         guard_note: str | None,
     ) -> None:
+        self._pipeline_running = False
+        self._cancel_event = None
         self.push_screen(
             DiffPreviewModal(
                 chapter_index=chapter_index,
@@ -585,22 +641,30 @@ class StetApp(App[int]):
             return
         if not self._pipeline_running and self.state.book_path is not None:
             self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
-            self._single_chapter_review_worker(index)
+            self._start_single_chapter_review(index)
             return
         self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
 
     def _commit_chapters(self, book: Book, indices: list[int], *, label: str) -> None:
         repo = EpubRepository()
         dest = repo.output_path(book, self.state.output_dir)
-        fresh = (not self.state.no_copy) and (not dest.is_file())
-        repo.replace_chapters(book, indices, self.state.output_dir, fresh_copy=fresh)
+        fresh = self._fresh_commit_pending or ((not self.state.no_copy) and (not dest.is_file()))
+        repo.replace_chapters(
+            book,
+            indices,
+            self.state.output_dir,
+            fresh_copy=fresh,
+            bilingual=self.state.bilingual,
+            target_language=self.state.target_language if self.state.update_language else None,
+        )
+        self._fresh_commit_pending = False
         table = self.query_one("#chapters", DataTable)
         for idx in indices:
             self._committed_chapters.add(idx)
             self._pending_batch.discard(idx)
             if idx in self._row_keys:
                 table.update_cell(self._row_keys[idx], "status", "committed")
-        self._write_log(f"[bold green]Committed {label} to {dest}[/]")
+        self._write_log(f"[bold green]Committed {label} to {escape_markup(str(dest))}[/]")
         if self._batch_continue_event is not None and not self._pending_batch:
             self._batch_continue_event.set()
 
@@ -612,15 +676,25 @@ class StetApp(App[int]):
             self._write_log("[dim]No reviewed chapters to commit. Run /run first.[/]")
             return
         indices = sorted(self._pending_batch) if self._pending_batch else sorted(self._chapter_reviews)
-        self._commit_chapters(self._last_book, indices, label=f"{len(indices)} chapter(s)")
+        try:
+            self._commit_chapters(self._last_book, indices, label=f"{len(indices)} chapter(s)")
+        except Exception as exc:
+            self._write_log(format_worker_error("Commit", exc))
+
+    def _start_single_chapter_review(self, index: int) -> None:
+        self._pipeline_running = True
+        self._cancel_event = threading.Event()
+        self._single_chapter_review_worker(index, self.state.snapshot(), self._cancel_event)
 
     @work(thread=True)
-    def _single_chapter_review_worker(self, index: int) -> None:
-        assert self.state.book_path is not None
+    def _single_chapter_review_worker(self, index: int, snap: SessionState, cancel_event: threading.Event) -> None:
+        if snap.book_path is None:
+            self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
+            return
         try:
-            book = EpubParser().parse(str(self.state.book_path))
-            chunk_limit = self.state.max_chunk_tokens or None
-            with open_role_clients(self._client_factory, self.state) as clients:
+            book = EpubParser().parse(str(snap.book_path))
+            chunk_limit = snap.max_chunk_tokens or None
+            with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
                         clients.editor, max_chunk_tokens=chunk_limit, chunk_overlap=DEFAULT_CHUNK_OVERLAP
@@ -630,25 +704,40 @@ class StetApp(App[int]):
                     ),
                     EpubRepository(),
                     max_workers=1,
-                    opinion=self.state.opinion,
-                    fidelity=self.state.fidelity,
-                    output_dir=self.state.output_dir,
-                    fresh_copy=not self.state.no_copy,
-                    intensity=self.state.edit_intensity,
+                    opinion=snap.opinion,
+                    fidelity=snap.fidelity,
+                    output_dir=snap.output_dir,
+                    fresh_copy=not snap.no_copy,
+                    intensity=snap.edit_intensity,
                     enable_guards=True,
-                    glossary=self.state.glossary or None,
+                    glossary=snap.glossary or None,
                     resume=False,
+                    bilingual=snap.bilingual,
+                    target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=True,
                     on_batch_wait=lambda _batch: True,
+                    cancel_event=cancel_event,
                 )
                 pipeline.run(book, index, index + 1)
             ctx = pipeline.chapter_reviews.get(index)
             if ctx is None:
-                self.call_from_thread(self._write_log, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
+                self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
                 return
-            self.call_from_thread(self._open_single_chapter_review_modal, book, index, ctx)
+            self.call_from_thread(self._finish_single_chapter_review, book, index, ctx)
+        except PipelineCancelledError:
+            self.call_from_thread(self._on_run_finished, "[yellow]Manual review cancelled.[/]")
         except Exception as exc:
-            self.call_from_thread(self._write_log, format_worker_error("Manual review", exc))
+            self.call_from_thread(self._on_run_finished, format_worker_error("Manual review", exc))
+
+    def _finish_single_chapter_review(self, book: Book, index: int, ctx: ChapterReviewContext) -> None:
+        self._pipeline_running = False
+        self._cancel_event = None
+        if self._last_book is not None and self._last_book.source_epub == book.source_epub:
+            self._last_book.chapters[index].corrected = list(book.chapters[index].corrected)
+            target_book = self._last_book
+        else:
+            target_book = book
+        self._open_single_chapter_review_modal(target_book, index, ctx)
 
     def _open_single_chapter_review_modal(self, book: Book, index: int, ctx: ChapterReviewContext) -> None:
         self._last_book = book
@@ -659,6 +748,9 @@ class StetApp(App[int]):
                 return
             chapter = book.chapters[index]
             chapter.corrected = [] if decision == chapter.paragraphs else list(decision)
-            self._commit_chapters(book, [index], label=f"reviewed chapter {index:02d}")
+            try:
+                self._commit_chapters(book, [index], label=f"reviewed chapter {index:02d}")
+            except Exception as exc:
+                self._write_log(format_worker_error("Commit", exc))
 
         self.push_screen(ParagraphReviewModal(ctx), on_close)
