@@ -2,10 +2,10 @@
 
 import hashlib
 import json
-import os
-import tempfile
 import threading
 from pathlib import Path
+
+from stet.utils import atomic_write_text
 
 
 def checkpoint_path(output_epub: Path) -> Path:
@@ -65,7 +65,6 @@ class CheckpointStore:
             self._write_locked()
 
     def _write_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
                 "source_sha256": self.source_hash,
@@ -73,15 +72,7 @@ class CheckpointStore:
             },
             ensure_ascii=False,
         )
-        fd, tmp_name = tempfile.mkstemp(prefix=".checkpoint-", suffix=".tmp", dir=self.path.parent)
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_path, self.path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_text(self.path, payload, prefix=".checkpoint-")
 
     def clear(self) -> None:
         """Remove the checkpoint file after a completed run."""

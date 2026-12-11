@@ -50,7 +50,8 @@ def validate_intensity(intensity: str) -> EditIntensity:
     return normalized
 
 
-def _glossary_suffix(glossary: dict[str, str] | None) -> str:
+def format_glossary_block(glossary: dict[str, str] | None) -> str:
+    """Format glossary entries as a compact instruction block for system prompts."""
     if not glossary:
         return ""
     lines = [
@@ -100,7 +101,7 @@ def build_editor_prompt(
         "- Output clean prose only — no bolding, no annotations\n"
         "- Do not remove quotation marks from short standalone lines — these may represent internal thought or narration conventions from the source text.\n"
         "- If a [Previous context] block is included, use it only for continuity and do not include it in your output paragraphs."
-        f"{_glossary_suffix(glossary)}"
+        f"{format_glossary_block(glossary)}"
         f"{_style_guide_suffix(style_guide)}"
     )
 
@@ -121,22 +122,23 @@ def build_fidelity_prompt(
         "When has_issues=true, set issue_type and list the affected 0-based paragraph indices in flagged_paragraphs. "
         "The issues field must be empty or a single sentence under 12 words. No lists. "
         "The recommendation field must give actionable advice to the editor on how to fix the problem. Max 20 words."
-        f"{_glossary_suffix(glossary)}"
+        f"{format_glossary_block(glossary)}"
         f"{_style_guide_suffix(style_guide)}"
     )
 
 
 def build_review_prompt(language: str = "English", *, style_guide: str | None = None) -> str:
-    """Build the style-review system prompt for the requested target language."""
+    """Build the paragraph-by-paragraph style-review system prompt for the requested target language."""
     target = validate_language(language)
     return (
-        f"You are a terse literary reviewer evaluating {target} prose. You will be given two versions of the same chapter text. Keep each field concise:\n"
+        f"You are a terse literary reviewer evaluating two versions of a single paragraph in {target} prose. "
+        "Judge this paragraph independently on its own writing quality. Keep each field concise:\n"
         "1. TEXT A\n"
         "2. TEXT B\n\n"
         "First, assess the quality of each version separately (text_a_quality, text_b_quality). "
         "Then provide a direct comparison. ONE or TWO sentences. No more. "
-        "Make sure that neither version is missing anything relevant to the story. "
-        f"Finally, decide which version is better overall as natural, fluent {target} prose and justify it. "
+        "Make sure that neither version omits meaning or details from the paragraph. "
+        f"Finally, decide which version is better written as natural, fluent {target} prose and justify it. "
         "Set 'better' to exactly 'TEXT_A' or 'TEXT_B'. "
         "The 'better' field MUST be consistent with your analyses: if TEXT B is more fluent, natural, "
         "and polished, 'better' must be 'TEXT_B'. "

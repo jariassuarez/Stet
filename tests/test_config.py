@@ -292,3 +292,15 @@ def test_provider_preset_overrides_stored_config_and_does_not_leak_local_key():
     cfg_openai = load_config(preset="openai")
     assert cfg_openai.editor_base_url == "https://api.openai.com/v1"
     assert cfg_openai.editor_api_key == ""
+
+
+def test_preset_does_not_leak_lm_studio_key_to_cloud_and_env_url_wins(monkeypatch):
+    save_config({"editor_base_url": "http://localhost:1234/v1", "editor_api_key": "lm-studio", "editor_model": "local"})
+    cfg_openai = load_config(preset="openai")
+    assert cfg_openai.editor_base_url == "https://api.openai.com/v1"
+    assert cfg_openai.editor_api_key == ""
+    assert cfg_openai.editor_model == "gpt-4.1-mini"
+
+    monkeypatch.setenv("EDITOR_BASE_URL", "https://custom-proxy.example/v1")
+    cfg_env = load_config(preset="openai")
+    assert cfg_env.editor_base_url == "https://custom-proxy.example/v1"
