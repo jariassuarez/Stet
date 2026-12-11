@@ -12,6 +12,8 @@ from stet.models import FidelityCheck, ReviewVerdict
 logger = logging.getLogger(__name__)
 
 _TEXT_LABEL_RE = re.compile(r"\b(TEXT)([ _])([AB])\b", re.IGNORECASE)
+_GLOBAL_PARA_PREFIX_RE = re.compile(r"^Focus on paragraph\(s\)\s+[0-9,\s]+:\s*", re.IGNORECASE)
+_GLOBAL_PARA_REF_RE = re.compile(r"\b(paragraph)\s+(\d+)\b", re.IGNORECASE)
 
 
 def _swap_text_labels(text: str) -> str:
@@ -23,6 +25,28 @@ def _swap_text_labels(text: str) -> str:
         return f"{prefix}{sep}{swapped}"
 
     return _TEXT_LABEL_RE.sub(_replace, text)
+
+
+def _localize_chunk_feedback(feedback: str, start: int, end: int, local_flagged: list[int]) -> str:
+    """Rewrite chapter-global paragraph indices in *feedback* into chunk-local indices."""
+    if start == 0:
+        return feedback
+    cleaned = _GLOBAL_PARA_PREFIX_RE.sub("", feedback)
+    rewrote = False
+
+    def _replace_para(match: re.Match[str]) -> str:
+        nonlocal rewrote
+        word, num = match.group(1), int(match.group(2))
+        if start <= num < end:
+            rewrote = True
+            return f"{word} {num - start}"
+        return match.group(0)
+
+    localized = _GLOBAL_PARA_REF_RE.sub(_replace_para, cleaned)
+    if local_flagged and not rewrote:
+        local_str = ", ".join(str(i) for i in local_flagged)
+        return f"Focus on paragraph(s) {local_str}: {localized}"
+    return localized
 
 
 class CorrectionService:
@@ -98,10 +122,7 @@ class CorrectionService:
                 merged.extend(chapter.corrected[start:end])
             else:
                 local_flagged = sorted(idx - start for idx in flagged if start <= idx < end)
-                chunk_feedback = feedback
-                if start > 0 and (end - start) > 1 and local_flagged:
-                    local_str = ", ".join(str(i) for i in local_flagged)
-                    chunk_feedback = f"(In this chunk, focus on 0-based paragraph(s) {local_str}.) {feedback}"
+                chunk_feedback = _localize_chunk_feedback(feedback, start, end, local_flagged)
                 merged.extend(
                     self._llm.correct_with_feedback(self._format_chunk(chapter.paragraphs, start, end), chunk_feedback)
                 )
@@ -109,7 +130,7 @@ class CorrectionService:
 
 
 class ReviewService:
-    """Reviews a corrected chapter against the original."""
+    """Reviews a corrected chapter paragraph by paragraph and checks fidelity against the original."""
 
     def __init__(
         self,
@@ -151,32 +172,75 @@ class ReviewService:
         return self._reviewer_llm.review(text_a, text_b)
 
     def review(self, chapter: Chapter) -> ReviewVerdict:
-        """Review a chapter and return a verdict (TEXT_A = original, TEXT_B = edited)."""
-        logger.debug("Reviewing chapter %s", chapter.source_path)
-        ranges = self._chunk_ranges(chapter)
-        if ranges is None:
+        """Review each changed paragraph independently and select the better version into *chapter.corrected*.
+
+        TEXT_A is the original paragraph and TEXT_B is the edited paragraph.
+        """
+        logger.debug("Reviewing chapter %s paragraph by paragraph", chapter.source_path)
+        if not chapter.paragraphs or len(chapter.paragraphs) != len(chapter.corrected):
             return self._review_pair("\n\n".join(chapter.paragraphs), "\n\n".join(chapter.corrected))
 
-        last_verdict: ReviewVerdict | None = None
-        for start, end in ranges:
-            verdict = self._review_pair(
-                "\n\n".join(chapter.paragraphs[start:end]),
-                "\n\n".join(chapter.corrected[start:end]),
+        selected: list[str] = []
+        verdicts: list[ReviewVerdict] = []
+        edited_wins = 0
+        original_wins = 0
+
+        for orig, edited in zip(chapter.paragraphs, chapter.corrected, strict=True):
+            if orig == edited or not edited.strip():
+                selected.append(edited)
+                continue
+            verdict = self._review_pair(orig, edited)
+            verdicts.append(verdict)
+            if verdict.better == "TEXT_B":
+                selected.append(edited)
+                edited_wins += 1
+            else:
+                selected.append(orig)
+                original_wins += 1
+
+        chapter.corrected = selected
+
+        if not verdicts:
+            return ReviewVerdict(
+                text_a_quality="Unchanged",
+                text_b_quality="Unchanged",
+                comparison="No changed paragraphs required review.",
+                better="TEXT_B",
+                reasoning="All paragraphs matched the original or were removed watermarks.",
+                recommendation="",
             )
-            if verdict.better == "TEXT_A":
-                return verdict
-            last_verdict = verdict
-        assert last_verdict is not None
-        return last_verdict
+        if len(verdicts) == 1:
+            return verdicts[0]
+
+        reviewed = len(verdicts)
+        first_rec = next((v.recommendation for v in verdicts if v.better == "TEXT_A" and v.recommendation), "")
+        return ReviewVerdict(
+            text_a_quality=f"Preferred on {original_wins}/{reviewed} reviewed paragraph(s).",
+            text_b_quality=f"Preferred on {edited_wins}/{reviewed} reviewed paragraph(s).",
+            comparison=(
+                f"Selected {edited_wins} edited and kept {original_wins} original "
+                f"across {reviewed} reviewed paragraph(s)."
+            ),
+            better="TEXT_B" if edited_wins > 0 else "TEXT_A",
+            reasoning=(
+                f"Independent paragraph-by-paragraph selection chose {edited_wins}/{reviewed} edited paragraph(s)."
+            ),
+            recommendation=first_rec,
+        )
 
     def check_fidelity(self, chapter: Chapter) -> FidelityCheck:
-        """Check a corrected chapter for factual fidelity against the original."""
+        """Check a corrected chapter for factual fidelity against the original, aggregating across chunks."""
         logger.debug("Checking fidelity for chapter %s", chapter.source_path)
         ranges = self._chunk_ranges(chapter)
         if ranges is None:
             return self._fidelity_llm.check_fidelity("\n\n".join(chapter.paragraphs), "\n\n".join(chapter.corrected))
 
-        last_check: FidelityCheck | None = None
+        last_ok: FidelityCheck | None = None
+        first_issue: FidelityCheck | None = None
+        all_flagged: list[int] = []
+        issue_notes: list[str] = []
+        recommendations: list[str] = []
+
         for start, end in ranges:
             chunk_len = end - start
             result = self._fidelity_llm.check_fidelity(
@@ -184,14 +248,26 @@ class ReviewService:
                 "\n\n".join(chapter.corrected[start:end]),
             )
             if result.has_issues:
-                global_flagged = [start + i for i in result.flagged_paragraphs if 0 <= i < chunk_len]
-                return FidelityCheck(
-                    has_issues=True,
-                    issues=result.issues,
-                    recommendation=result.recommendation,
-                    issue_type=result.issue_type,
-                    flagged_paragraphs=global_flagged,
-                )
-            last_check = result
-        assert last_check is not None
-        return last_check
+                if first_issue is None:
+                    first_issue = result
+                for i in result.flagged_paragraphs:
+                    if 0 <= i < chunk_len:
+                        all_flagged.append(start + i)
+                if result.issues and result.issues not in issue_notes:
+                    issue_notes.append(result.issues)
+                if result.recommendation and result.recommendation not in recommendations:
+                    recommendations.append(result.recommendation)
+            else:
+                last_ok = result
+
+        if first_issue is not None:
+            return FidelityCheck(
+                has_issues=True,
+                issues="; ".join(issue_notes) if issue_notes else first_issue.issues,
+                recommendation="; ".join(recommendations) if recommendations else first_issue.recommendation,
+                issue_type=first_issue.issue_type,
+                flagged_paragraphs=sorted(set(all_flagged)),
+            )
+        if last_ok is None:
+            return FidelityCheck(has_issues=False, issues="", recommendation="")
+        return last_ok

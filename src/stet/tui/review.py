@@ -69,7 +69,7 @@ class DiffPreviewModal(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-card diff-card"):
             yield Static(
-                f"Diff Preview — Chapter {self._chapter_index:02d} ({self._chapter_name})",
+                f"Diff Preview — Chapter {self._chapter_index:02d} ({escape_markup(self._chapter_name)})",
                 classes="modal-title",
             )
             yield Static(self._summary_line(), id="diff-summary")
@@ -84,7 +84,9 @@ class DiffPreviewModal(ModalScreen[None]):
         changed = sum(1 for o, n in zip(self._originals, self._edited, strict=True) if o != n)
         sims = [paragraph_similarity(o, n) for o, n in zip(self._originals, self._edited, strict=True) if n.strip()]
         avg_sim = (sum(sims) / len(sims)) if sims else 1.0
-        note = f" · [yellow]Guard: {self._guard_note}[/]" if self._guard_note else " · [green]Guards OK[/]"
+        note = (
+            f" · [yellow]Guard: {escape_markup(self._guard_note)}[/]" if self._guard_note else " · [green]Guards OK[/]"
+        )
         return f"{changed}/{total} paragraphs changed · avg similarity {avg_sim:.0%}{note}"
 
     def on_mount(self) -> None:
@@ -95,13 +97,17 @@ class DiffPreviewModal(ModalScreen[None]):
             )
             return
         for idx, (orig, new) in enumerate(zip(self._originals, self._edited, strict=True)):
+            safe_orig = escape_markup(orig)
+            safe_new = escape_markup(new)
             if orig == new:
-                log.write(f"[dim][{idx}] (unchanged) {orig}[/]")
+                log.write(f"[dim][{idx}] (unchanged) {safe_orig}[/]")
             elif not new.strip():
-                log.write(f"[red]- [{idx}] {orig}[/]\n[yellow]+ [{idx}] (removed watermark)[/]")
+                log.write(f"[red]- [{idx}] {safe_orig}[/]\n[yellow]+ [{idx}] (removed watermark)[/]")
             else:
                 sim = paragraph_similarity(orig, new)
-                log.write(f"[red]- [{idx}] {orig}[/]\n[green]+ [{idx}] {new}[/]\n[dim]  similarity {sim:.0%}[/]")
+                log.write(
+                    f"[red]- [{idx}] {safe_orig}[/]\n[green]+ [{idx}] {safe_new}[/]\n[dim]  similarity {sim:.0%}[/]"
+                )
 
     def action_close(self) -> None:
         self.dismiss(None)

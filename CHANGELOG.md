@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.0
+
+- **Paragraph-by-paragraph independent style review:** `ReviewService.review()` now evaluates each changed non-empty paragraph independently against its original (with randomized A/B ordering to prevent position bias) and selects the better-written version at every paragraph position; `fidelity` then evaluates the resulting chapter (aggregating flagged paragraphs across all chunks) and gives the final verdict.
+- **Deterministic guards & LLM reliability:** Fix CJK glossary enforcement (avoiding `\b` word-boundary failures on non-space-delimited scripts), expand cross-language Latin translation detection and length bounds beyond English, preserve decimal precision in number normalization (`1.5` vs `15`, `1.50` == `1.5`), reject mass paragraph blanking, localize chunk-targeted feedback indices cleanly, extract JSON resiliently from prose-wrapped non-structured responses, and raise `RequestCancelledError` / `PipelineCancelledError` cleanly when cancelled during retry backoff.
+- **TUI concurrency, safety & CLI parity:** Snapshot `SessionState` for background workers, block state-mutating slash commands while a run is active, track and make single-chapter `/review N`, `/retry N`, `/diff N`, and `/glossary scan --ai` cancellable, preserve other chapters on `/review N`, signal active events in `on_unmount` to prevent teardown deadlocks, escape Rich markup in `DiffPreviewModal` and console logs, validate `BookSelectModal` ranges transactionally before mutating state, preserve fresh-copy semantics on first manual-review commit, allow keyless local model fetching, forward `--bilingual`, `--update-language`, and `--no-resume` to `--tui`, and add bilingual/language-metadata switches to `OptionsModal`.
+- **EPUB, repository, config & DRY refactors:** Harden `container.xml`/OPF XML parsing with `lxml` (`resolve_entities=False, no_network=True`), support full BCP-47 region/script subtags (`pt-BR`, `zh-Hans`) with warning on unrecognized languages, insert bare-`<body>` bilingual source paragraphs in place, fix `--preset` precedence and prevent `"lm-studio"` API key leakage to cloud presets, disambiguate per-book glossary paths, deduplicate atomic file writes, range validation, glossary prompt formatting, version lookup, EPUB discovery, and modal role panes, and sync `docs/specification.md`.
+
 ## v0.5.2
 
 - Fix randomized `ReviewService` verdicts so `TEXT A` / `TEXT B` labels in `comparison`, `reasoning`, and `recommendation` are swapped consistently with `better`, and fix flaky TUI review test double.

@@ -25,7 +25,8 @@ from stet.config import parse_temperature
 from stet.llm import list_models
 from stet.prompts import validate_intensity, validate_language
 from stet.tui.review import DiffPreviewModal, ParagraphReviewModal, highlight_side_by_side_diff
-from stet.tui.state import SessionState, discover_epubs
+from stet.tui.state import SessionState, discover_epubs, inspect_epub
+from stet.utils import validate_chapter_range
 
 ModelFetcher = Callable[[str, str], list[str]]
 
@@ -119,14 +120,11 @@ class BookSelectModal(ModalScreen[bool]):
             output_dir = self.query_one("#output-dir-input", Input).value.strip() or "output"
             books_dir = self.query_one("#dir-input", Input).value.strip() or "books"
 
-            self._state.select_book(Path(raw_book))
-            count = self._state.chapter_count
-            if not (0 <= initial <= count) or not (0 <= final <= count):
-                raise ValueError(f"Chapter range must be within 0..{count}")
-            stop = final or count
-            if stop < initial:
-                raise ValueError("Final chapter must be >= initial chapter")
+            book_path = Path(raw_book)
+            count, _ = inspect_epub(book_path)
+            validate_chapter_range(count, initial, final)
 
+            self._state.select_book(book_path)
             self._state.books_dir = books_dir
             self._state.output_dir = output_dir
             self._state.initial = initial
@@ -150,64 +148,82 @@ class ModelConfigModal(ModalScreen[bool]):
         self._last_fetched: dict[str, tuple[str, str]] = {}
         self._fetched_models: dict[str, list[str]] = {}
 
+    def _compose_role_pane(
+        self,
+        role: str,
+        title: str,
+        *,
+        url: str,
+        api_key: str,
+        model: str,
+        temperature: float | None,
+        inherit: bool | None = None,
+        inherit_label: str = "",
+    ) -> TabPane:
+        children: list[Horizontal | Input | Label | Select[str]] = []
+        if inherit is not None:
+            children.append(
+                Horizontal(
+                    Switch(value=inherit, id=f"{role}-inherit"),
+                    Label(inherit_label, classes="switch-label"),
+                    classes="switch-row",
+                )
+            )
+        children.extend(
+            [
+                Label("Base URL", classes="field-label"),
+                Input(value=url, id=f"{role}-url"),
+                Label("API Key (masked)", classes="field-label"),
+                Horizontal(
+                    Input(value=api_key, password=True, id=f"{role}-key"),
+                    Button("Fetch models", id=f"{role}-fetch-btn"),
+                    classes="row",
+                ),
+                Label("Model", classes="field-label"),
+                Input(value=model, id=f"{role}-model"),
+                Select[str](options=[], allow_blank=True, id=f"{role}-model-select"),
+                Label("Temperature (0.0-2.0, blank = provider default)", classes="field-label"),
+                Input(
+                    value="" if temperature is None else str(temperature),
+                    id=f"{role}-temp",
+                    placeholder="default",
+                ),
+            ]
+        )
+        return TabPane(title, *children, id=f"tab-{role}")
+
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-card"):
             yield Static("Providers, API Keys & Models", classes="modal-title")
             with TabbedContent(id="model-tabs"):
-                with TabPane("Editor", id="tab-editor"):
-                    yield Label("Base URL", classes="field-label")
-                    yield Input(value=self._state.editor_base_url, id="editor-url")
-                    yield Label("API Key (masked)", classes="field-label")
-                    with Horizontal(classes="row"):
-                        yield Input(value=self._state.editor_api_key, password=True, id="editor-key")
-                        yield Button("Fetch models", id="editor-fetch-btn")
-                    yield Label("Model", classes="field-label")
-                    yield Input(value=self._state.editor_model, id="editor-model")
-                    yield Select[str](options=[], allow_blank=True, id="editor-model-select")
-                    yield Label("Temperature (0.0-2.0, blank = provider default)", classes="field-label")
-                    yield Input(
-                        value="" if self._state.editor_temperature is None else str(self._state.editor_temperature),
-                        id="editor-temp",
-                        placeholder="default",
-                    )
-                with TabPane("Reviewer", id="tab-reviewer"):
-                    with Horizontal(classes="switch-row"):
-                        yield Switch(value=self._state.reviewer_inherit, id="reviewer-inherit")
-                        yield Label("Inherit settings from Editor", classes="switch-label")
-                    yield Label("Base URL", classes="field-label")
-                    yield Input(value=self._state.reviewer_base_url, id="reviewer-url")
-                    yield Label("API Key (masked)", classes="field-label")
-                    with Horizontal(classes="row"):
-                        yield Input(value=self._state.reviewer_api_key, password=True, id="reviewer-key")
-                        yield Button("Fetch models", id="reviewer-fetch-btn")
-                    yield Label("Model", classes="field-label")
-                    yield Input(value=self._state.reviewer_model, id="reviewer-model")
-                    yield Select[str](options=[], allow_blank=True, id="reviewer-model-select")
-                    yield Label("Temperature (0.0-2.0, blank = provider default)", classes="field-label")
-                    yield Input(
-                        value="" if self._state.reviewer_temperature is None else str(self._state.reviewer_temperature),
-                        id="reviewer-temp",
-                        placeholder="default",
-                    )
-                with TabPane("Fidelity", id="tab-fidelity"):
-                    with Horizontal(classes="switch-row"):
-                        yield Switch(value=self._state.fidelity_inherit, id="fidelity-inherit")
-                        yield Label("Inherit settings from Reviewer", classes="switch-label")
-                    yield Label("Base URL", classes="field-label")
-                    yield Input(value=self._state.fidelity_base_url, id="fidelity-url")
-                    yield Label("API Key (masked)", classes="field-label")
-                    with Horizontal(classes="row"):
-                        yield Input(value=self._state.fidelity_api_key, password=True, id="fidelity-key")
-                        yield Button("Fetch models", id="fidelity-fetch-btn")
-                    yield Label("Model", classes="field-label")
-                    yield Input(value=self._state.fidelity_model, id="fidelity-model")
-                    yield Select[str](options=[], allow_blank=True, id="fidelity-model-select")
-                    yield Label("Temperature (0.0-2.0, blank = provider default)", classes="field-label")
-                    yield Input(
-                        value="" if self._state.fidelity_temperature is None else str(self._state.fidelity_temperature),
-                        id="fidelity-temp",
-                        placeholder="default",
-                    )
+                yield self._compose_role_pane(
+                    "editor",
+                    "Editor",
+                    url=self._state.editor_base_url,
+                    api_key=self._state.editor_api_key,
+                    model=self._state.editor_model,
+                    temperature=self._state.editor_temperature,
+                )
+                yield self._compose_role_pane(
+                    "reviewer",
+                    "Reviewer",
+                    url=self._state.reviewer_base_url,
+                    api_key=self._state.reviewer_api_key,
+                    model=self._state.reviewer_model,
+                    temperature=self._state.reviewer_temperature,
+                    inherit=self._state.reviewer_inherit,
+                    inherit_label="Inherit settings from Editor",
+                )
+                yield self._compose_role_pane(
+                    "fidelity",
+                    "Fidelity",
+                    url=self._state.fidelity_base_url,
+                    api_key=self._state.fidelity_api_key,
+                    model=self._state.fidelity_model,
+                    temperature=self._state.fidelity_temperature,
+                    inherit=self._state.fidelity_inherit,
+                    inherit_label="Inherit settings from Reviewer",
+                )
             yield Static("", id="model-error", classes="error-text")
             with Horizontal(classes="modal-actions"):
                 yield Button("Cancel", id="cancel-btn")
@@ -262,7 +278,9 @@ class ModelConfigModal(ModalScreen[bool]):
     def _maybe_fetch_models(self, role: str, *, force: bool) -> None:
         url = self.query_one(f"#{role}-url", Input).value.strip()
         key = self.query_one(f"#{role}-key", Input).value.strip()
-        if not url or not key:
+        if not url:
+            return
+        if not force and not key:
             return
         if not force and self._last_fetched.get(role) == (url, key):
             return
@@ -447,6 +465,12 @@ class OptionsModal(ModalScreen[bool]):
             with Horizontal(classes="switch-row"):
                 yield Switch(value=self._state.manual_review, id="manual-review-switch")
                 yield Label("Manual review (side-by-side paragraph diff before commit)", classes="switch-label")
+            with Horizontal(classes="switch-row"):
+                yield Switch(value=self._state.bilingual, id="bilingual-switch")
+                yield Label("Bilingual output (keep original paragraph below edited)", classes="switch-label")
+            with Horizontal(classes="switch-row"):
+                yield Switch(value=self._state.update_language, id="update-language-switch")
+                yield Label("Update EPUB language metadata (<dc:language>)", classes="switch-label")
             yield Static("", id="options-error", classes="error-text")
             with Horizontal(classes="modal-actions"):
                 yield Button("Cancel", id="cancel-btn")
@@ -482,6 +506,8 @@ class OptionsModal(ModalScreen[bool]):
             self._state.opinion = self.query_one("#opinion-switch", Switch).value
             self._state.fidelity = self.query_one("#fidelity-switch", Switch).value
             self._state.manual_review = self.query_one("#manual-review-switch", Switch).value
+            self._state.bilingual = self.query_one("#bilingual-switch", Switch).value
+            self._state.update_language = self.query_one("#update-language-switch", Switch).value
 
             if persist:
                 self._state.save()

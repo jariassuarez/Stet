@@ -12,12 +12,13 @@ from typing import Literal
 from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
 from stet.guards import find_paragraph_guard_issue
+from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 from stet.prompts import EditIntensity
 from stet.report import ChapterOutcome, ChapterReport, RunReport
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
-from stet.utils import estimate_tokens
+from stet.utils import estimate_tokens, validate_chapter_range
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ PipelineStage = Literal[
 ]
 
 
-class PipelineCancelledError(Exception):
+class PipelineCancelledError(RequestCancelledError):
     """Raised when a pipeline run is cooperatively cancelled."""
 
 
@@ -151,15 +152,7 @@ class BookCorrectionPipeline:
     @staticmethod
     def chapter_range(book: Book, initial: int, final: int) -> range:
         """Return the validated, zero-based range of chapters to process."""
-        count = len(book.chapters)
-        if not 0 <= initial <= count:
-            raise ValueError("Initial chapter out of range")
-        if not 0 <= final <= count:
-            raise ValueError("Final chapter out of range")
-        stop = final or count
-        if stop < initial:
-            raise ValueError("Final must be >= initial")
-        return range(initial, stop)
+        return validate_chapter_range(len(book.chapters), initial, final)
 
     def _run_review(self, chapter: Chapter, index: int, attempt: int, total: int) -> ReviewVerdict:
         self._emit(
@@ -211,14 +204,8 @@ class BookCorrectionPipeline:
 
         verdict: ReviewVerdict | None = None
         if self._opinion:
+            # Select the better-written version independently for every paragraph.
             verdict = self._run_review(chapter, index, attempt, total)
-            if verdict.better == "TEXT_A":
-                feedback = (
-                    verdict.recommendation
-                    or verdict.reasoning
-                    or "Improve fluency while preserving the original meaning."
-                )
-                return _EvaluationResult(feedback=feedback, review_verdict=verdict)
 
         fidelity: FidelityCheck | None = None
         if self._fidelity:
@@ -279,10 +266,8 @@ class BookCorrectionPipeline:
         for attempt in range(3):
             evaluation = self._evaluate_attempt(chapter, index, attempt + 1, total)
             last_guard = evaluation.guard_note
-            if evaluation.review_verdict is not None:
-                last_verdict = evaluation.review_verdict
-            if evaluation.fidelity_check is not None:
-                last_fidelity = evaluation.fidelity_check
+            last_verdict = evaluation.review_verdict
+            last_fidelity = evaluation.fidelity_check
             if evaluation.feedback is None:
                 return _ChapterAttemptOutcome(
                     outcome="accepted",
@@ -476,11 +461,13 @@ class BookCorrectionPipeline:
                             tokens_per_sec=tok_per_sec,
                         )
                     )
-            except PipelineCancelledError:
+            except RequestCancelledError as exc:
                 for pending in futures:
                     pending.cancel()
                 self._emit(PipelineEvent(stage="cancelled", total=total, elapsed=time.perf_counter() - start))
-                raise
+                if isinstance(exc, PipelineCancelledError):
+                    raise
+                raise PipelineCancelledError("Processing cancelled") from exc
             except BaseException:
                 for pending in futures:
                     pending.cancel()
@@ -496,7 +483,8 @@ class BookCorrectionPipeline:
         chapter_reports: dict[int, ChapterReport],
         attempt_outcomes: dict[int, _ChapterAttemptOutcome],
     ) -> None:
-        assert self._on_chapter_review is not None
+        if self._on_chapter_review is None:
+            return
         for idx in indices:
             if idx not in self.chapter_reviews:
                 continue

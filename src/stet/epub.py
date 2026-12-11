@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import logging
 import posixpath
+import re
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -13,7 +14,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import IO, cast
 from urllib.parse import unquote, urlsplit
-from xml.etree import ElementTree as ET
 
 from lxml import etree
 
@@ -50,20 +50,38 @@ _LANGUAGE_CODES: dict[str, str] = {
     "thai": "th",
     "turkish": "tr",
     "ukrainian": "uk",
+    "brazilian portuguese": "pt-BR",
+    "simplified chinese": "zh-Hans",
+    "traditional chinese": "zh-Hant",
     "vietnamese": "vi",
 }
 _DC_NS = "http://purl.org/dc/elements/1.1/"
+_BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+
+
+def _format_bcp47(tag: str) -> str:
+    parts = tag.split("-")
+    formatted = [parts[0].lower()]
+    for sub in parts[1:]:
+        if len(sub) == 2 and sub.isalpha():
+            formatted.append(sub.upper())
+        elif len(sub) == 4 and sub.isalpha():
+            formatted.append(sub.title())
+        else:
+            formatted.append(sub.lower())
+    return "-".join(formatted)
 
 
 def language_to_bcp47(language: str) -> str | None:
-    """Map a common language name or 2-letter ISO code to a BCP-47 tag, or None if unknown."""
+    """Map a common language name or BCP-47 tag (e.g. 'en', 'pt-BR', 'zh-Hans') to a BCP-47 tag."""
     cleaned = language.strip().lower()
     if not cleaned:
         return None
     if cleaned in _LANGUAGE_CODES:
         return _LANGUAGE_CODES[cleaned]
-    if len(cleaned) == 2 and cleaned.isalpha():
-        return cleaned
+    normalized = cleaned.replace("_", "-")
+    if _BCP47_RE.match(normalized):
+        return _format_bcp47(normalized)
     return None
 
 
@@ -275,7 +293,14 @@ class ChapterHtmlSerializer:
             tag = f"{{{ns}}}p" if ns else "p"
             source_el = etree.Element(tag, {"class": "stet-source"})
             source_el.text = original
-            body_fallback.append(source_el)
+            end_slot = slots[-1]
+            if end_slot.element is body_fallback and end_slot.attribute == "text":
+                body_fallback.insert(0, source_el)
+            elif end_slot.element.getparent() is body_fallback:
+                insert_at = list(body_fallback).index(end_slot.element) + 1
+                body_fallback.insert(insert_at, source_el)
+            else:
+                body_fallback.append(source_el)
             return
         parent = anchor.getparent()
         if parent is None:
@@ -325,11 +350,14 @@ class EpubParser:
     def _find_opf_path(container_xml: str | IO[bytes]) -> str | None:
         """Locate the OPF package path inside container.xml."""
         try:
-            tree = ET.parse(container_xml)
-        except ET.ParseError:
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            tree = etree.parse(container_xml, parser)
+        except (etree.XMLSyntaxError, OSError):
             logger.debug("Failed to parse container.xml: %s", container_xml)
             return None
         root = tree.getroot()
+        if root is None:
+            return None
         ns = {"container": "urn:oasis:names:tc:opendocument:xmlns:container"}
         rootfile = root.find(".//container:rootfile", ns)
         if rootfile is not None:
@@ -344,11 +372,14 @@ class EpubParser:
     def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str]]:
         """Parse the OPF manifest and spine."""
         try:
-            tree = ET.parse(opf_path)
-        except ET.ParseError:
+            parser = etree.XMLParser(resolve_entities=False, no_network=True)
+            tree = etree.parse(opf_path, parser)
+        except (etree.XMLSyntaxError, OSError):
             logger.debug("Failed to parse OPF: %s", opf_path)
             return {}, []
         root = tree.getroot()
+        if root is None:
+            return {}, []
         ns = {"opf": "http://www.idpf.org/2007/opf"}
 
         manifest = root.find("opf:manifest", ns)

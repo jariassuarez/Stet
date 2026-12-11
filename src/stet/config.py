@@ -3,13 +3,13 @@
 import json
 import math
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from stet.chunking import DEFAULT_MAX_CHUNK_TOKENS
 from stet.prompts import EditIntensity, validate_intensity, validate_language
+from stet.utils import atomic_write_text
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
 DEFAULT_API_KEY = "lm-studio"
@@ -129,23 +129,8 @@ def load_stored_config(path: Path | None = None) -> dict[str, Any]:
 def save_config(data: dict[str, Any], path: Path | None = None) -> Path:
     """Atomically write Stet's configuration file with owner-only permissions on POSIX."""
     target = path if path is not None else config_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(target.parent, 0o700)
-
     payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=target.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        if os.name == "posix":
-            os.chmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return target
+    return atomic_write_text(target, payload, prefix=".config-", owner_only=True)
 
 
 def _validate_profile_name(name: str) -> str:
@@ -199,8 +184,8 @@ def delete_profile(name: str, path: Path | None = None) -> bool:
 
 
 def _env(key: str, fallback: str = "") -> str:
-    """Get an environment variable with optional fallback."""
-    return os.environ.get(key) or fallback
+    """Get a stripped environment variable with optional fallback."""
+    return (os.environ.get(key) or "").strip() or fallback
 
 
 def _stored_str(stored: dict[str, Any], key: str) -> str:
@@ -285,19 +270,17 @@ def load_config(
 
     editor_url = (
         editor[0]
-        or (resolved_preset.base_url if resolved_preset is not None else "")
         or _env("EDITOR_BASE_URL")
         or _env("LLM_BASE_URL")
+        or (resolved_preset.base_url if resolved_preset is not None else "")
         or _stored_str(stored, "editor_base_url")
         or DEFAULT_BASE_URL
     )
     if resolved_preset is not None:
+        stored_same_endpoint = _stored_str(stored, "editor_base_url") == resolved_preset.base_url
+        stored_key = _stored_str(stored, "editor_api_key") if stored_same_endpoint else ""
         editor_key = (
-            editor[1]
-            or _env("EDITOR_API_KEY")
-            or _env("LLM_API_KEY")
-            or resolved_preset.default_api_key
-            or _stored_str(stored, "editor_api_key")
+            editor[1] or _env("EDITOR_API_KEY") or _env("LLM_API_KEY") or resolved_preset.default_api_key or stored_key
         )
     else:
         editor_key = (

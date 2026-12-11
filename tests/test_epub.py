@@ -319,3 +319,21 @@ def test_parser_falls_back_to_filename_sort_when_spine_matches_no_html(tmp_path)
     book = EpubParser().parse(str(epub))
     assert len(book.chapters) == 1
     assert book.chapters[0].paragraphs == ["Hello."]
+
+
+def test_language_to_bcp47_supports_region_and_script_subtags():
+    from stet.epub import language_to_bcp47
+
+    assert language_to_bcp47("pt-BR") == "pt-BR"
+    assert language_to_bcp47("zh-Hans") == "zh-Hans"
+    assert language_to_bcp47("Simplified Chinese") == "zh-Hans"
+    assert language_to_bcp47("en_gb") == "en-GB"
+    assert language_to_bcp47("not a valid tag!") is None
+
+
+def test_bilingual_bare_body_text_inserts_source_in_place():
+    raw = b'<html xmlns="http://www.w3.org/1999/xhtml"><body>Intro line<p>Second para</p></body></html>'
+    chapter = ChapterExtractor.from_bytes(raw, "ch.xhtml", "ch.xhtml")
+    chapter.corrected = ["Edited intro", "Second para"]
+    updated = ChapterHtmlSerializer.update(raw, chapter, bilingual=True).decode("utf-8")
+    assert updated.index("stet-source") < updated.index("Second para")

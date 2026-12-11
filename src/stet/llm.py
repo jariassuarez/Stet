@@ -16,6 +16,7 @@ from openai import APIConnectionError, APIError, OpenAI, RateLimitError
 from openai.types.chat import ChatCompletion, ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
+from stet.config import parse_temperature
 from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict
 from stet.prompts import (
     EditIntensity,
@@ -28,6 +29,10 @@ from stet.prompts import (
 logger = logging.getLogger(__name__)
 
 _MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+class RequestCancelledError(Exception):
+    """Raised when an in-flight or retrying LLM request is cancelled."""
 
 
 @dataclass(frozen=True)
@@ -116,7 +121,7 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
                     cancel_event = getattr(args[0], "_cancel_event", None) if args else None
                     if isinstance(cancel_event, threading.Event):
                         if cancel_event.wait(wait):
-                            raise
+                            raise RequestCancelledError("LLM request cancelled during retry backoff") from exc
                     else:
                         time.sleep(wait)
             return func(*args, **kwargs)
@@ -126,12 +131,20 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
     return decorator
 
 
-_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.DOTALL | re.IGNORECASE)
 
 
 def _strip_json_fences(raw: str) -> str:
-    match = _JSON_FENCE_RE.match(raw)
-    return match.group(1).strip() if match is not None else raw.strip()
+    match = _JSON_FENCE_RE.search(raw)
+    if match is not None:
+        return match.group(1).strip()
+    stripped = raw.strip()
+    if stripped and not stripped.startswith("{"):
+        start = stripped.find("{")
+        end = stripped.rfind("}")
+        if start != -1 and end > start:
+            return stripped[start : end + 1].strip()
+    return stripped
 
 
 def _parse_reply[T: BaseModel](
@@ -171,11 +184,10 @@ class OpenAILLMClient:
         cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize the OpenAI client."""
-        if temperature is not None and (not math.isfinite(temperature) or not (0.0 <= temperature <= 2.0)):
-            raise ValueError("Temperature must be between 0.0 and 2.0")
+        validated_temp = parse_temperature(temperature, "Model") if temperature is not None else None
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._model = model
-        self._temperature = temperature
+        self._temperature = validated_temp
         self._structured_output = structured_output
         self._cancel_event = cancel_event
         self._editor_prompt = build_editor_prompt(

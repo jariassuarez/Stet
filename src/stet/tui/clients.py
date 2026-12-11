@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from openai import OpenAIError
+from rich.markup import escape as escape_markup
 
 from stet.llm import TokenUsage
 from stet.tui.state import SessionState
@@ -38,6 +39,7 @@ def open_editor_client(
     state: SessionState,
     *,
     include_editing_context: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[Any]:
     """Open a single editor client configured from the current TUI session state."""
     kwargs: dict[str, Any] = {
@@ -49,6 +51,8 @@ def open_editor_client(
     if include_editing_context:
         kwargs["glossary"] = state.glossary or None
         kwargs["style_guide"] = state.style_guide or None
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
     with client_factory(
         state.editor_base_url,
         state.editor_api_key,
@@ -104,5 +108,5 @@ def format_worker_error(action: str, exc: Exception) -> str:
     """Format a background worker exception for the console log without leaking secrets."""
     if isinstance(exc, OpenAIError):
         status = getattr(exc, "status_code", "n/a")
-        return f"[bold red]{action} failed ({type(exc).__name__}, HTTP status {status})[/]"
-    return f"[bold red]{action} error: {exc}[/]"
+        return f"[bold red]{escape_markup(action)} failed ({type(exc).__name__}, HTTP status {status})[/]"
+    return f"[bold red]{escape_markup(action)} error: {escape_markup(str(exc))}[/]"
