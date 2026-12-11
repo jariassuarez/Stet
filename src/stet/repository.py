@@ -69,7 +69,8 @@ class EpubRepository:
         destination = self.output_path(book, output_dir)
         baseline = Path(book.source_epub) if fresh_copy else destination
         if not baseline.is_file():
-            raise FileNotFoundError(f"Output EPUB not found: {destination}")
+            label = "Source EPUB" if fresh_copy else "Output EPUB"
+            raise FileNotFoundError(f"{label} not found: {baseline}")
 
         chapters = {book.chapters[index].source_path: book.chapters[index] for index in chapter_indices}
         if not chapters:
@@ -78,6 +79,8 @@ class EpubRepository:
             return
         destination.parent.mkdir(parents=True, exist_ok=True)
         lang_code = language_to_bcp47(target_language) if target_language else None
+        if target_language and lang_code is None:
+            logger.warning("Unrecognized language %r; skipping OPF <dc:language> update", target_language)
 
         with (
             temporary_output(destination) as temporary,
