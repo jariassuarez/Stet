@@ -24,8 +24,12 @@ def discover_epubs(directory: Path) -> list[Path]:
     """Return naturally sorted .epub files inside *directory* (empty if not a directory)."""
     if not directory.is_dir():
         return []
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return []
     return sorted(
-        (path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".epub"),
+        (path for path in entries if path.is_file() and path.suffix.lower() == ".epub"),
         key=lambda path: (natural_sort_key(path.name), path.name),
     )
 
@@ -43,10 +47,20 @@ def validate_chapter_range(count: int, initial: int, final: int) -> range:
 
 
 def atomic_write_text(path: Path, content: str, *, prefix: str = ".stet-", owner_only: bool = False) -> Path:
-    """Atomically write UTF-8 text to *path*, optionally with owner-only POSIX permissions."""
+    """Atomically write UTF-8 text to *path*, optionally with owner-only POSIX permissions.
+
+    Only directories created by this call receive owner-only permissions; existing
+    parent directories are never chmodded.
+    """
+    created_dirs: list[Path] = []
+    ancestor = path.parent
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        created_dirs.append(ancestor)
+        ancestor = ancestor.parent
     path.parent.mkdir(parents=True, exist_ok=True)
     if owner_only and os.name == "posix":
-        os.chmod(path.parent, 0o700)
+        for directory in created_dirs:
+            os.chmod(directory, 0o700)
 
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
