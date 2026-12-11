@@ -3,6 +3,7 @@
 import os
 import re
 import tempfile
+from collections.abc import Collection, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -44,6 +45,19 @@ def validate_chapter_range(count: int, initial: int, final: int) -> range:
     if stop < initial:
         raise ValueError("Final must be >= initial")
     return range(initial, stop)
+
+
+def select_chapters(count: int, initial: int, final: int, excluded: Collection[int] = ()) -> Sequence[int]:
+    """Return chapter indices in reading order after validating exclusions."""
+    chapter_range = validate_chapter_range(count, initial, final)
+    if not excluded:
+        return chapter_range
+    if any(not 0 <= index < count for index in excluded):
+        raise ValueError(f"Excluded chapter index must be between 0 and {count - 1}")
+    selected = [index for index in chapter_range if index not in excluded]
+    if chapter_range and not selected:
+        raise ValueError("All chapters in the selected range are excluded")
+    return selected
 
 
 def atomic_write_text(path: Path, content: str, *, prefix: str = ".stet-", owner_only: bool = False) -> Path:

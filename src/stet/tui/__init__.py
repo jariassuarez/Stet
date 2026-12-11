@@ -22,6 +22,7 @@ def run_tui(
     bilingual: bool = False,
     update_language: bool = False,
     resume: bool = True,
+    excluded: tuple[int, ...] = (),
 ) -> int:
     """Launch Stet's interactive console and return its exit code."""
     state = SessionState.from_config(
@@ -38,6 +39,7 @@ def run_tui(
         bilingual=bilingual,
         update_language=update_language,
         resume=resume,
+        excluded=excluded,
     )
     app = StetApp(state)
     result = app.run()

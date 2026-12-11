@@ -1,6 +1,7 @@
 """Dry-run estimation and post-run audit reports."""
 
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -8,7 +9,7 @@ from typing import Literal
 from stet.chunking import chunk_paragraph_ranges
 from stet.domain import Book
 from stet.llm import TokenUsage
-from stet.utils import atomic_write_text, estimate_tokens, validate_chapter_range
+from stet.utils import atomic_write_text, estimate_tokens, select_chapters
 
 ChapterOutcome = Literal["accepted", "kept_original", "skipped"]
 
@@ -78,9 +79,10 @@ def estimate_book_run(
     max_chunk_tokens: int | None = None,
     opinion: bool = True,
     fidelity: bool = True,
+    excluded: Collection[int] = (),
 ) -> RunEstimate:
     """Estimate chapters, chunks, input tokens, and minimum API requests without calling models."""
-    indices = validate_chapter_range(len(book.chapters), initial, final)
+    indices = select_chapters(len(book.chapters), initial, final, excluded)
     editable_chapters = 0
     paragraphs = 0
     chunks = 0

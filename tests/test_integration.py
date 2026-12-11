@@ -247,3 +247,34 @@ class TestFullPipeline:
         with zipfile.ZipFile(output_epub, "r") as zf:
             ch1 = zf.read("OEBPS/chapter1.xhtml").decode("utf-8")
         assert "Fixture chapter 1 corrected." in ch1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fresh_copy", [True, False])
+def test_excluded_chapter_is_unchanged_in_output(minimal_epub_path, tmp_path, fresh_copy):
+    book = EpubParser().parse(minimal_epub_path)
+    repo = EpubRepository()
+    output_dir = str(tmp_path / "out")
+    dest = repo.output_path(book, output_dir)
+    excluded_path = book.chapters[1].source_path
+    if not fresh_copy:
+        book.chapters[1].corrected = ["An earlier edit", *book.chapters[1].paragraphs[1:]]
+        repo.replace_chapters(book, [1], output_dir, fresh_copy=True)
+    with zipfile.ZipFile(minimal_epub_path if fresh_copy else dest) as baseline:
+        excluded_bytes = baseline.read(excluded_path)
+    editor = MagicMock()
+    editor.correct.return_value = ["A new edit", *book.chapters[0].paragraphs[1:]]
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(editor),
+        ReviewService(editor, editor),
+        repo,
+        opinion=False,
+        fidelity=False,
+        output_dir=output_dir,
+        fresh_copy=fresh_copy,
+    )
+    pipeline.run(book, excluded=[1])
+    editor.correct.assert_called_once()
+    with zipfile.ZipFile(dest) as generated:
+        assert generated.read(excluded_path) == excluded_bytes
+        assert b"A new edit" in generated.read(book.chapters[0].source_path)

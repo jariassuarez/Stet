@@ -2,11 +2,12 @@
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from openai import OpenAIError
 from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -14,6 +15,7 @@ from textual.containers import Horizontal, Vertical
 from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
+from stet.checkpoint import CheckpointStore, file_sha256, settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
 from stet.domain import Book
@@ -35,7 +37,7 @@ from stet.tui.modals import (
     ParagraphReviewModal,
 )
 from stet.tui.state import SessionState, mask_secret
-from stet.utils import stet_version, validate_chapter_range
+from stet.utils import select_chapters, stet_version
 
 __all__ = ["SLASH_COMMANDS", "ClientFactory", "StetApp"]
 
@@ -75,6 +77,7 @@ class StetApp(App[int]):
         self._pending_batch: set[int] = set()
         self._batch_continue_event: threading.Event | None = None
         self._fresh_commit_pending = False
+        self._review_checkpoint: CheckpointStore | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("", id="topbar")
@@ -164,7 +167,8 @@ class StetApp(App[int]):
         for idx in range(self.state.initial, min(stop, len(self.state.chapter_paths))):
             key = str(idx)
             self._row_keys[idx] = key
-            table.add_row(f"{idx:02d}", Path(self.state.chapter_paths[idx]).name, "ready", "-", key=key)
+            status = "excluded" if idx in self.state.excluded else "ready"
+            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), status, "-", key=key)
 
     def _modal_is_open(self) -> bool:
         return len(self.screen_stack) > 1
@@ -250,19 +254,20 @@ class StetApp(App[int]):
         if self.state.book_path is None:
             self._write_log("[red]No book selected. Use /book or ^B first.[/]")
             return
-        count = len(self.state.chapter_paths)
         try:
-            validate_chapter_range(count, self.state.initial, self.state.final)
-        except ValueError:
-            stop = self.state.final or count
-            self._write_log(f"[red]Invalid chapter range {self.state.initial}..{stop} (book has {count} chapters).[/]")
+            selected = select_chapters(
+                self.state.chapter_count, self.state.initial, self.state.final, self.state.excluded
+            )
+        except ValueError as exc:
+            self._write_log(f"[red]Invalid chapter selection:[/] {escape_markup(str(exc))}")
             return
         self._chapter_reviews.clear()
         self._committed_chapters.clear()
         self._pending_batch.clear()
         self._batch_continue_event = None
         self._fresh_commit_pending = self.state.manual_review and not self.state.no_copy
-        self._populate_for_run()
+        self._review_checkpoint = None
+        self._populate_for_run(selected)
         self._pipeline_running = True
         self._cancel_event = threading.Event()
         self._run_pipeline_worker(self.state.snapshot(), self._cancel_event)
@@ -319,16 +324,15 @@ class StetApp(App[int]):
                 msg = f"[red]✗[/] {label} ({safe_url}): failed ({type(exc).__name__}) [{elapsed:.2f}s]"
             self.call_from_thread(self._write_log, msg)
 
-    def _populate_for_run(self) -> None:
+    def _populate_for_run(self, selected: Sequence[int]) -> None:
         table = self.query_one("#chapters", DataTable)
         table.clear()
         self._row_keys.clear()
         stop = self.state.final or self.state.chapter_count
-        selected = range(self.state.initial, stop)
         for idx in selected:
             key = str(idx)
             self._row_keys[idx] = key
-            table.add_row(f"{idx:02d}", Path(self.state.chapter_paths[idx]).name, "queued", "-", key=key)
+            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), "queued", "-", key=key)
         progress = self.query_one("#progress", ProgressBar)
         progress.update(total=max(len(selected), 1), progress=0)
         self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
@@ -347,6 +351,7 @@ class StetApp(App[int]):
         self._pending_batch.clear()
         self._batch_continue_event = None
         self._last_report = None
+        self._review_checkpoint = None
 
     def _set_active_book(self, book: Book) -> None:
         self._last_book = book
@@ -359,6 +364,12 @@ class StetApp(App[int]):
         if report is not None:
             self._last_report = report
 
+    def _activate_review_checkpoint(self, checkpoint: CheckpointStore) -> None:
+        self._review_checkpoint = checkpoint
+        self._committed_chapters.update(checkpoint.decisions)
+        if checkpoint.decisions:
+            self._fresh_commit_pending = False
+
     @work(thread=True, exclusive=True)
     def _run_pipeline_worker(self, snap: SessionState, cancel_event: threading.Event) -> None:
         if snap.book_path is None:
@@ -366,7 +377,7 @@ class StetApp(App[int]):
             return
         try:
             book = EpubParser().parse(str(snap.book_path))
-            BookCorrectionPipeline.chapter_range(book, snap.initial, snap.final)
+            selected = select_chapters(len(book.chapters), snap.initial, snap.final, snap.excluded)
             self.call_from_thread(self._set_active_book, book)
             repository = EpubRepository()
             destination = repository.output_path(book, snap.output_dir)
@@ -374,6 +385,53 @@ class StetApp(App[int]):
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
             chunk_limit = snap.max_chunk_tokens or None
+            review_url, _, review_model, review_temp = snap.effective_reviewer()
+            fidelity_url, _, fidelity_model, fidelity_temp = snap.effective_fidelity()
+            checkpoint_settings = settings_fingerprint(
+                language=snap.target_language,
+                intensity=snap.edit_intensity,
+                chunk_limit=chunk_limit,
+                glossary=snap.glossary,
+                style_guide=snap.style_guide or None,
+                structured_output=snap.structured_output,
+                editor=(snap.editor_base_url, snap.editor_model, snap.editor_temperature),
+                reviewer=(review_url, review_model, review_temp) if snap.opinion else None,
+                fidelity=(fidelity_url, fidelity_model, fidelity_temp) if snap.fidelity else None,
+            )
+            review_checkpoint = None
+            if snap.resume and snap.manual_review:
+                review_checkpoint = CheckpointStore.load(
+                    destination.with_name(f"{destination.name}.stet-review.json"),
+                    file_sha256(snap.book_path),
+                    settings_hash=settings_fingerprint(
+                        editing=checkpoint_settings,
+                        chapters=list(selected),
+                        fresh_copy=not snap.no_copy,
+                        bilingual=snap.bilingual,
+                        update_language=snap.update_language,
+                    ),
+                )
+                decisions = review_checkpoint.decisions
+                if decisions:
+                    for idx, paragraphs in decisions.items():
+                        if (
+                            idx not in selected
+                            or idx not in review_checkpoint.reviews
+                            or (paragraphs and len(paragraphs) != len(book.chapters[idx].paragraphs))
+                        ):
+                            raise ValueError("Invalid saved review decision")
+                        book.chapters[idx].corrected = list(paragraphs)
+                    if cancel_event.is_set():
+                        raise PipelineCancelledError("Manual review cancelled")
+                    repository.replace_chapters(
+                        book,
+                        sorted(decisions),
+                        snap.output_dir,
+                        fresh_copy=not snap.no_copy,
+                        bilingual=snap.bilingual,
+                        target_language=snap.target_language if snap.update_language else None,
+                    )
+                self.call_from_thread(self._activate_review_checkpoint, review_checkpoint)
             with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
@@ -399,6 +457,8 @@ class StetApp(App[int]):
                     enable_guards=True,
                     glossary=snap.glossary or None,
                     resume=snap.resume and not snap.manual_review,
+                    settings_hash=checkpoint_settings,
+                    review_checkpoint=review_checkpoint,
                     bilingual=snap.bilingual,
                     target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=snap.manual_review,
@@ -407,9 +467,11 @@ class StetApp(App[int]):
                     on_batch_wait=self._wait_for_batch_commit if snap.manual_review else None,
                     cancel_event=cancel_event,
                 )
-                pipeline.run(book, snap.initial, snap.final)
+                pipeline.run(book, snap.initial, snap.final, excluded=snap.excluded)
                 usage = clients.combined_usage()
                 report = pipeline.last_report.with_usage(usage) if pipeline.last_report is not None else None
+                if review_checkpoint is not None:
+                    review_checkpoint.clear()
                 self.call_from_thread(self._record_run_completion, book, dict(pipeline.chapter_reviews), report)
 
             usage_suffix = (
@@ -447,7 +509,11 @@ class StetApp(App[int]):
                 "kept_original": "kept original",
                 "skipped": "skipped",
             }
-            label = stage_labels.get(event.stage, event.stage)
+            label = (
+                "committed"
+                if event.chapter_index in self._committed_chapters and event.message == "resumed from checkpoint"
+                else stage_labels.get(event.stage, event.stage)
+            )
             table.update_cell(row_key, "status", label)
             table.update_cell(row_key, "attempt", str(event.attempt) if event.attempt else "-")
         if event.stage in ("accepted", "kept_original", "skipped"):
@@ -689,6 +755,9 @@ class StetApp(App[int]):
         if not isinstance(raw_key, str) or not raw_key.isdigit():
             return
         index = int(raw_key)
+        if index in self.state.excluded:
+            self._write_log(f"[dim]Chapter {index:02d} is excluded from the run.[/]")
+            return
         ctx = self._chapter_reviews.get(index)
         if ctx is not None and self._last_book is not None:
             if self._review_modal_allowed(index):
@@ -706,6 +775,8 @@ class StetApp(App[int]):
         repo = EpubRepository()
         dest = repo.output_path(book, self.state.output_dir)
         fresh = self._fresh_commit_pending or ((not self.state.no_copy) and (not dest.is_file()))
+        if self._pipeline_running and self._review_checkpoint is not None:
+            self._review_checkpoint.record_decisions({idx: list(book.chapters[idx].corrected) for idx in indices})
         repo.replace_chapters(
             book,
             indices,

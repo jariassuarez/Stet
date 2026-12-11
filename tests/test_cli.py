@@ -375,3 +375,10 @@ def test_headless_cli_wires_cancel_event_and_sets_it_on_interrupt(monkeypatch, t
     assert pipeline_events == [event]
     assert service_events == [event, event]
     assert event.is_set()
+
+
+def test_skip_chapter_applies_to_estimate_and_validates_index(minimal_epub_path, capsys):
+    args = ["--input", minimal_epub_path, "--dry-run", "--skip-chapter"]
+    assert main([*args, "0"]) == 0
+    assert "1/1 editable chapter" in capsys.readouterr().out
+    assert main([*args, "100"]) == 1
