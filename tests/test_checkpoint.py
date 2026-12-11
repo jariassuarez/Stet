@@ -151,3 +151,69 @@ def test_clear_selected_indices_preserves_other_chapters(tmp_path):
     store.clear([0])
 
     assert not cp_file.exists()
+
+
+def test_checkpoint_requires_matching_edit_settings(tmp_path):
+    cp_file = tmp_path / "book.epub.stet-checkpoint.json"
+    previous = CheckpointStore.load(cp_file, "book", settings_hash="english-glossary-v1")
+    previous.record(0, ["Edited"])
+    assert CheckpointStore.load(cp_file, "book", settings_hash="english-glossary-v1").chapters == {0: ["Edited"]}
+    assert CheckpointStore.load(cp_file, "book", settings_hash="spanish-glossary-v2").chapters == {}
+    assert CheckpointStore.load(cp_file, "book").chapters == {}
+
+
+@pytest.mark.integration
+def test_manual_review_resumes_pending_without_reediting(tmp_path, mocker, minimal_epub_path):
+    from stet.epub import EpubParser
+
+    path = tmp_path / "minimal.epub.stet-review.json"
+    source_hash = file_sha256(Path(minimal_epub_path))
+    repository = EpubRepository()
+    correction = mocker.Mock()
+    calls = []
+
+    def edit(chapter):
+        calls.append(chapter.source_path)
+        chapter.corrected = [f"Edited {p}" for p in chapter.paragraphs]
+
+    correction.correct.side_effect = edit
+    first = EpubParser().parse(minimal_epub_path)
+    store = CheckpointStore.load(path, source_hash, settings_hash="same-session")
+
+    def commit_then_cancel(indices):
+        if indices == [1]:
+            return False
+        assert indices == [0]
+        paragraphs = ["Human wording", *first.chapters[0].paragraphs[1:]]
+        store.record_decisions({0: paragraphs})
+        return True
+
+    def pipeline(checkpoint, wait):
+        return BookCorrectionPipeline(
+            correction,
+            mocker.Mock(),
+            repository,
+            max_workers=1,
+            opinion=False,
+            fidelity=False,
+            defer_save=True,
+            review_checkpoint=checkpoint,
+            on_batch_wait=wait,
+        )
+
+    with pytest.raises(PipelineCancelledError):
+        pipeline(store, commit_then_cancel).run(first)
+    assert len(calls) == 2
+
+    resumed = CheckpointStore.load(path, source_hash, settings_hash="same-session")
+    reopened = EpubParser().parse(minimal_epub_path)
+
+    def verify_pending(indices):
+        assert indices == [1]
+        assert reopened.chapters[0].corrected[0] == "Human wording"
+        return True
+
+    second_pipeline = pipeline(resumed, verify_pending)
+    second_pipeline.run(reopened)
+    assert len(calls) == 2
+    assert second_pipeline.chapter_reviews[1].edited[0].startswith("Edited ")

@@ -12,7 +12,7 @@ cd Stet
 uv sync --locked
 ```
 
-To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.5.0-py3-none-any.whl`.
+To install a wheel from a GitHub release, download it and run `uv tool install ./stet-0.7.0-py3-none-any.whl`.
 
 ## Interactive console
 
@@ -29,7 +29,9 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 - `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
 - `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
-- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
+- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/skip [N ...|clear]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
+
+The chapter list shows EPUB navigation titles when available. In manual review, press `c` to show changed paragraphs, press `f` to jump to the next fidelity flag, or select **Edit** to revise a paragraph before committing. Start the same manual run again to resume saved suggestions and decisions.
 
 See the [interactive console guide](docs/console.md) for the full command reference, provider setup walkthrough, and `config.json` schema.
 
@@ -57,6 +59,7 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--intensity` | How heavily to edit prose: `light`, `balanced` (default), or `deep` |
 | `--temperature` | Editor sampling temperature (`0.0`–`2.0`; also `--reviewer-temperature`, `--fidelity-temperature`) |
 | `--initial`, `--final` | Select a chapter range using the EPUB reading order |
+| `--skip-chapter N` | Exclude a zero-based chapter index from the selected range. Repeat to exclude several. |
 | `--max-workers N` | Set the number of chapters processed concurrently |
 | `--max-chunk-tokens N` | Split long chapters into paragraph chunks of at most `N` estimated tokens (`0` disables chunking; default: `3000`) |
 | `--glossary PATH` | JSON file (`{source: target}`) of locked character names and terms |

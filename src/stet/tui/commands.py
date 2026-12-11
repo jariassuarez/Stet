@@ -22,7 +22,7 @@ from stet.glossary import extract_glossary_candidates
 from stet.prompts import validate_intensity, validate_language
 from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.tui.state import SessionState
-from stet.utils import validate_chapter_range
+from stet.utils import select_chapters, validate_chapter_range
 
 if TYPE_CHECKING:
     from stet.tui.app import StetApp
@@ -36,6 +36,7 @@ SLASH_COMMANDS = [
     "/temp",
     "/workers",
     "/range",
+    "/skip",
     "/opinion",
     "/fidelity",
     "/glossary",
@@ -66,6 +67,7 @@ HELP_TEXT = (
     "  [cyan]/temp[/] <0-2|default>    Set editor temperature\n"
     "  [cyan]/workers[/] <N>           Set max parallel chapters\n"
     "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
+    "  [cyan]/skip[/] [N ...|clear]   Set or clear excluded chapters (0-based)\n"
     "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
     "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
@@ -136,6 +138,16 @@ def _cmd_model(app: "StetApp", args: list[str]) -> None:
 
 def _cmd_options(app: "StetApp", _args: list[str]) -> None:
     app.action_open_options_modal()
+
+
+def _cmd_skip(app: "StetApp", args: list[str]) -> None:
+    if args and _require_idle(app, "change excluded chapters"):
+        excluded = () if args == ["clear"] else tuple(sorted({_validate_chapter_index(app, arg) for arg in args}))
+        select_chapters(app.state.chapter_count, app.state.initial, app.state.final, excluded)
+        app.state.excluded = excluded
+        app._refresh_ui()
+    indices = ", ".join(str(idx) for idx in app.state.excluded) or "none"
+    app._write_log(f"Excluded chapters: {indices}")
 
 
 def _cmd_language(app: "StetApp", args: list[str]) -> None:
@@ -345,6 +357,7 @@ def _cmd_profile(app: "StetApp", args: list[str]) -> None:
             bilingual=previous.bilingual,
             update_language=previous.update_language,
             resume=previous.resume,
+            excluded=previous.excluded,
         )
         app.reset_run_state()
         app._refresh_ui()
@@ -388,6 +401,7 @@ def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
         max_chunk_tokens=app.state.max_chunk_tokens or None,
         opinion=app.state.opinion,
         fidelity=app.state.fidelity,
+        excluded=app.state.excluded,
     )
     app._write_log(f"[cyan]{escape_markup(format_run_estimate(estimate))}[/]")
 
@@ -500,6 +514,7 @@ _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "/temp": _cmd_temp,
     "/workers": _cmd_workers,
     "/range": _cmd_range,
+    "/skip": _cmd_skip,
     "/opinion": _cmd_opinion,
     "/fidelity": _cmd_fidelity,
     "/glossary": _cmd_glossary,

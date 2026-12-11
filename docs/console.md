@@ -41,6 +41,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/temp <0.0-2.0\|default>` | Set the editor sampling temperature, or reset to provider default |
 | `/workers <N>` | Set maximum chapters processed concurrently (`>= 1`) |
 | `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
+| `/skip [N ...\|clear]` | Replace the list of excluded zero-based chapter indices, clear it, or show it with no arguments |
 | `/opinion <on\|off>` | Enable or disable the style-review pass |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
 | `/glossary [add\|rm\|scan [--ai]\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`), scan for recurring proper nouns, or run an AI glossary scan (`scan --ai`) |
@@ -59,6 +60,10 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/cancel` | Cancel an in-progress run |
 | `/help` | Show the in-console command reference |
 | `/quit` | Exit Stet |
+
+The chapter list uses EPUB navigation titles where available and filenames otherwise. Use `/skip 0 4` to leave chapters 0 and 4 untouched by a run or estimate. Indices always refer to the original reading order.
+
+In the review screen, press `c` to toggle changed-only view and `f` to cycle through fidelity flags. **Edit** lets you type your own wording. Choose **Commit chapter** to publish your choices. To resume a paused review, open the same source with the same output, chapter selection, and editing settings, enable manual review, and run again. Changes typed in an open dialog become durable when you commit the chapter.
 
 ## Configuring providers & fetching models (`Ctrl+K`)
 

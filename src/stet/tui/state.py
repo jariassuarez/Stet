@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Any
 
 from stet.config import Config, load_stored_config, save_config
+from stet.domain import Book
 from stet.epub import EpubParser
 from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
 from stet.prompts import EditIntensity
-from stet.utils import discover_epubs
+from stet.utils import discover_epubs, select_chapters
 
 __all__ = ["SessionState", "discover_epubs", "inspect_epub", "mask_secret"]
 
@@ -26,12 +27,17 @@ def mask_secret(secret: str) -> str:
 
 def inspect_epub(path: Path) -> tuple[int, list[str]]:
     """Parse an EPUB and return its chapter count and chapter archive paths."""
+    book = _inspect_book(path)
+    return len(book.chapters), [chapter.source_path for chapter in book.chapters]
+
+
+def _inspect_book(path: Path) -> Book:
     if not path.is_file() or path.suffix.lower() != ".epub":
         raise ValueError(f"Not an EPUB file: {path}")
     book = EpubParser().parse(str(path))
     if not book.chapters:
         raise ValueError(f"No editable HTML chapters in {path}")
-    return len(book.chapters), [chapter.source_path for chapter in book.chapters]
+    return book
 
 
 @dataclass
@@ -63,6 +69,8 @@ class SessionState:
     book_path: Path | None = None
     chapter_count: int = 0
     chapter_paths: list[str] = field(default_factory=list)
+    chapter_titles: list[str] = field(default_factory=list)
+    excluded: tuple[int, ...] = ()
     initial: int = 0
     final: int = 0
     no_copy: bool = False
@@ -79,6 +87,7 @@ class SessionState:
         return replace(
             self,
             chapter_paths=list(self.chapter_paths),
+            chapter_titles=list(self.chapter_titles),
             glossary=dict(self.glossary),
         )
 
@@ -99,6 +108,7 @@ class SessionState:
         bilingual: bool = False,
         update_language: bool = False,
         resume: bool = True,
+        excluded: tuple[int, ...] = (),
     ) -> "SessionState":
         """Create a SessionState from a resolved Config and optional CLI overrides."""
         reviewer_inherit = (
@@ -158,14 +168,21 @@ class SessionState:
                     state.select_book(epubs[0])
         if glossary is not None:
             state.glossary = dict(glossary)
+        if excluded:
+            select_chapters(state.chapter_count, state.initial, state.final, excluded)
+            state.excluded = excluded
         return state
 
     def select_book(self, path: Path) -> None:
         """Select an EPUB file and populate its chapter metadata."""
-        count, chapter_paths = inspect_epub(path)
+        book = _inspect_book(path)
+        count = len(book.chapters)
+        if self.book_path != path:
+            self.excluded = ()
         self.book_path = path
         self.chapter_count = count
-        self.chapter_paths = chapter_paths
+        self.chapter_paths = [chapter.source_path for chapter in book.chapters]
+        self.chapter_titles = [chapter.title or Path(chapter.source_path).name for chapter in book.chapters]
         if self.initial > count:
             self.initial = 0
         if self.final > count or (self.final and self.final < self.initial):

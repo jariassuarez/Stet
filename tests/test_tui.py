@@ -1127,3 +1127,52 @@ def test_select_book_clears_stale_glossary_when_load_fails(monkeypatch, minimal_
     state.select_book(Path(minimal_epub_path))
     assert state.glossary == {}
     assert state.book_path == Path(minimal_epub_path)
+
+
+def test_paragraph_review_filters_changes_and_jumps_to_flags():
+    from textual.widgets import TextArea
+
+    from stet.models import FidelityCheck
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.app import StetApp
+    from stet.tui.review import ParagraphReviewModal
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        app = StetApp(SessionState.from_config(load_config()))
+        result = []
+        ctx = ChapterReviewContext(
+            0,
+            "chapter.xhtml",
+            ("Same", "Original", "Flagged"),
+            ("Same", "Edited", "Flagged"),
+            fidelity_check=FidelityCheck(
+                has_issues=True,
+                issue_type="omission",
+                flagged_paragraphs=[2],
+                issues="Detail omitted",
+                recommendation="Restore detail",
+            ),
+        )
+        async with app.run_test(size=(120, 48)) as pilot:
+            modal = ParagraphReviewModal(ctx)
+            app.push_screen(modal, result.append)
+            await pilot.pause()
+            assert modal.query_one("#paragraph-0").display
+            await pilot.press("c")
+            assert not modal.query_one("#paragraph-0").display
+            assert modal.query_one("#paragraph-1").display
+            assert not modal.query_one("#paragraph-2").display
+            await pilot.press("f")
+            assert modal.query_one("#paragraph-2").display
+            assert modal.focused.id == "toggle-2"
+            await pilot.click("#edit-2")
+            await pilot.pause()
+            app.screen.query_one(TextArea).load_text("My wording")
+            await pilot.click("#apply-paragraph")
+            await pilot.pause()
+            modal.action_commit()
+            await pilot.pause()
+            assert result == [["Same", "Edited", "My wording"]]
+
+    asyncio.run(scenario())

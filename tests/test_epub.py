@@ -196,7 +196,7 @@ class TestEpubParser:
         parser = EpubParser()
         bad_opf = tmp_path / "bad.opf"
         bad_opf.write_text("not xml")
-        manifest, spine = parser._parse_opf(str(bad_opf))
+        manifest, spine, _ = parser._parse_opf(str(bad_opf))
         assert manifest == {}
         assert spine == []
 
@@ -204,7 +204,7 @@ class TestEpubParser:
         parser = EpubParser()
         opf = tmp_path / "content.opf"
         opf.write_text('<?xml version="1.0"?><package></package>')
-        manifest, spine = parser._parse_opf(str(opf))
+        manifest, spine, _ = parser._parse_opf(str(opf))
         assert manifest == {}
         assert spine == []
 
@@ -508,3 +508,43 @@ def test_bilingual_sources_sharing_top_level_inline_anchor_keep_paragraph_order(
     assert rendered.index(b"Edited hello") < rendered.index(hello_markup)
     assert rendered.index(hello_markup) < rendered.index(b"Edited loose tail")
     assert rendered.index(b"Edited loose tail") < rendered.index(tail_markup)
+
+
+@pytest.mark.parametrize("nav_format", ["epub3", "epub2"])
+def test_chapter_titles_follow_navigation_targets(tmp_path, nav_format):
+    import zipfile
+
+    path = tmp_path / "titles.epub"
+    nav_item = (
+        '<item id="nav" href="Text/toc.xhtml" properties="nav"/>'
+        if nav_format == "epub3"
+        else '<item id="nav" href="Text/toc.ncx" media-type="application/x-dtbncx+xml"/>'
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("META-INF/container.xml", '<container><rootfile full-path="package.opf"/></container>')
+        archive.writestr(
+            "package.opf",
+            f'<package><manifest>{nav_item}<item id="one" href="Text/part%2001.xhtml"/>'
+            '<item id="two" href="Text/part02.xhtml"/></manifest>'
+            '<spine toc="nav"><itemref idref="two"/><itemref idref="one"/></spine></package>',
+        )
+        archive.writestr("Text/part 01.xhtml", "<html><body><p>First.</p></body></html>")
+        archive.writestr("Text/part02.xhtml", "<html><body><p>Second.</p></body></html>")
+        if nav_format == "epub3":
+            archive.writestr(
+                "Text/toc.xhtml",
+                '<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="landmarks">'
+                '<a href="part%2001.xhtml">Body</a></nav><nav epub:type="toc">'
+                '<a href="part%2001.xhtml#heading">The <em>Beginning</em></a></nav></body></html>',
+            )
+        else:
+            archive.writestr(
+                "Text/toc.ncx",
+                "<ncx><navMap><navPoint><navLabel><text>The Beginning</text></navLabel>"
+                '<content src="part%2001.xhtml#heading"/></navPoint></navMap></ncx>',
+            )
+    book = EpubParser().parse(str(path))
+    assert [(chapter.source_path, chapter.title) for chapter in book.chapters] == [
+        ("Text/part02.xhtml", ""),
+        ("Text/part 01.xhtml", "The Beginning"),
+    ]
