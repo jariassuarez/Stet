@@ -1345,3 +1345,41 @@ def test_console_reports_each_chapters_own_stages_without_feedback(tmp_path, min
             assert "private" not in log
 
     asyncio.run(scenario())
+
+
+def test_cancel_then_reopen_chapter_with_bracketed_diff(minimal_epub_path, tmp_path):
+    import threading
+
+    from textual.widgets import DataTable, Static
+
+    from stet.epub import EpubParser
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario():
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path)
+        app = StetApp(state)
+        async with app.run_test(size=(158, 80)) as pilot:
+            original = "[System: Warning] [Hero] [/]"
+            edited = "[System: Alert] [Hero] [/]"
+            app._last_book = EpubParser().parse(Path(minimal_epub_path))
+            app._store_chapter_review(
+                ChapterReviewContext(
+                    chapter_index=0,
+                    source_path="chapter.xhtml",
+                    originals=(original,),
+                    edited=(edited,),
+                )
+            )
+            app._pipeline_running = True
+            app._cancel_event = threading.Event()
+            await pilot.press("ctrl+x")
+            assert app._cancel_event.is_set()
+            app._on_run_finished("cancelled")
+            await pilot.click(app.query_one("#chapters", DataTable), offset=(7, 1), times=2)
+            await pilot.pause()
+            assert str(app.screen.query_one("#original-0", Static).render()) == original
+            assert str(app.screen.query_one("#edited-0", Static).render()) == edited
+
+    asyncio.run(scenario())

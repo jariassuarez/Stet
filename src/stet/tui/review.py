@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -20,31 +21,25 @@ _WORD_TOKEN_RE = re.compile(r"\S+|\s+")
 
 def highlight_side_by_side_diff(original: str, edited: str) -> tuple[str, str]:
     """Build Rich-markup side-by-side word diff strings for original (left) and edited (right)."""
+    left, right = _styled_diff(original, edited)
+    return left.markup, right.markup
+
+
+def _styled_diff(original: str, edited: str) -> tuple[Text, Text]:
+    """Style literal prose directly, even when a diff splits a bracketed phrase."""
     if not edited.strip():
-        return (f"[bold red]{escape_markup(original)}[/]", "[yellow italic](removed watermark)[/]")
+        return Text(original, style="bold red"), Text("(removed watermark)", style="yellow italic")
     if original == edited:
-        escaped = escape_markup(original)
-        return (escaped, escaped)
+        return Text(original), Text(edited)
 
     orig_tokens = _WORD_TOKEN_RE.findall(original)
     edit_tokens = _WORD_TOKEN_RE.findall(edited)
     matcher = difflib.SequenceMatcher(None, orig_tokens, edit_tokens, autojunk=False)
-    left_parts: list[str] = []
-    right_parts: list[str] = []
+    left, right = Text(), Text()
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        orig_seg = escape_markup("".join(orig_tokens[i1:i2]))
-        edit_seg = escape_markup("".join(edit_tokens[j1:j2]))
-        if tag == "equal":
-            left_parts.append(orig_seg)
-            right_parts.append(edit_seg)
-        elif tag == "delete":
-            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
-        elif tag == "insert":
-            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
-        elif tag == "replace":
-            left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
-            right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
-    return ("".join(left_parts), "".join(right_parts))
+        left.append("".join(orig_tokens[i1:i2]), style=None if tag == "equal" else "bold red on #3d181e")
+        right.append("".join(edit_tokens[j1:j2]), style=None if tag == "equal" else "bold green on #153624")
+    return left, right
 
 
 @dataclass
@@ -245,7 +240,7 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
                 if total == 0:
                     yield Static("[dim]Empty chapter[/]")
                 for idx, (orig, edited) in enumerate(zip(self._ctx.originals, self._edited, strict=True)):
-                    left_markup, right_markup = highlight_side_by_side_diff(orig, edited)
+                    left, right = _styled_diff(orig, edited)
                     sim = paragraph_similarity(orig, edited) if edited.strip() else 0.0
                     flag_badge = " · [bold red]FLAGGED BY FIDELITY[/]" if idx in self._flagged else ""
                     with Vertical(classes="para-block", id=f"paragraph-{idx}"):
@@ -262,8 +257,8 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
                             )
                             yield Button("Edit", id=f"edit-{idx}", classes="para-toggle")
                         with Horizontal(classes="para-split"):
-                            yield Static(left_markup, id=f"original-{idx}", classes="para-left")
-                            yield Static(right_markup, id=f"edited-{idx}", classes="para-right")
+                            yield Static(left, id=f"original-{idx}", classes="para-left")
+                            yield Static(right, id=f"edited-{idx}", classes="para-right")
             yield Static(self._status_markup(), id="review-status")
             with Horizontal(classes="modal-actions"):
                 yield Button("Accept all (A)", id="accept-all-btn")
@@ -358,7 +353,7 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
                 return
             self._edited[idx] = edited
             self._accepted[idx] = True
-            left, right = highlight_side_by_side_diff(self._ctx.originals[idx], edited)
+            left, right = _styled_diff(self._ctx.originals[idx], edited)
             self.query_one(f"#original-{idx}", Static).update(left)
             self.query_one(f"#edited-{idx}", Static).update(right)
             self._sync_toggles()
