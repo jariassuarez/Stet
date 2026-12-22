@@ -54,6 +54,12 @@ def _localize_chunk_feedback(feedback: str, start: int, end: int, local_flagged:
     return localized
 
 
+class ChunkedFidelityCheck(FidelityCheck):
+    """Keep local advice beside the global summary without changing the provider schema."""
+
+    feedback_by_start: dict[int, str]
+
+
 class CorrectionService:
     """Applies LLM correction to a chapter."""
 
@@ -63,6 +69,7 @@ class CorrectionService:
         *,
         max_chunk_tokens: int | None = None,
         chunk_overlap: int = 0,
+        initial_feedback: str = "",
         cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize with an LLM client and optional token-based chapter chunking."""
@@ -71,6 +78,7 @@ class CorrectionService:
         self._llm = llm
         self._max_chunk_tokens = max_chunk_tokens
         self._chunk_overlap = chunk_overlap
+        self._initial_feedback = initial_feedback
         self._cancel_event = cancel_event
 
     def _chunk_ranges(self, chapter: Chapter) -> list[tuple[int, int]]:
@@ -89,21 +97,7 @@ class CorrectionService:
 
     def correct(self, chapter: Chapter) -> None:
         """Correct a chapter in-place using the LLM."""
-        _raise_if_cancelled(self._cancel_event)
-        logger.debug("Correcting chapter %s (%d paragraphs)", chapter.source_path, len(chapter.paragraphs))
-        ranges = self._chunk_ranges(chapter)
-        if not ranges:
-            chapter.corrected = self._llm.correct("")
-        elif len(ranges) == 1:
-            start, end = ranges[0]
-            chapter.corrected = self._llm.correct("\n\n".join(chapter.paragraphs[start:end]))
-        else:
-            merged: list[str] = []
-            for start, end in ranges:
-                _raise_if_cancelled(self._cancel_event)
-                merged.extend(self._llm.correct(self._format_chunk(chapter.paragraphs, start, end)))
-            chapter.corrected = merged
-        logger.debug("Correction produced %d paragraph(s)", len(chapter.corrected))
+        self._edit(chapter, self._initial_feedback or None)
 
     def correct_with_feedback(
         self,
@@ -111,32 +105,43 @@ class CorrectionService:
         feedback: str,
         *,
         flagged_paragraphs: list[int] | None = None,
+        feedback_by_start: dict[int, str] | None = None,
     ) -> None:
-        """Apply reviewer feedback using the editor model, re-editing only flagged chunks when possible."""
-        _raise_if_cancelled(self._cancel_event)
-        ranges = self._chunk_ranges(chapter)
-        if not ranges:
-            chapter.corrected = self._llm.correct_with_feedback("", feedback)
-            return
-        if len(ranges) == 1:
-            start, end = ranges[0]
-            original = "\n\n".join(chapter.paragraphs[start:end])
-            chapter.corrected = self._llm.correct_with_feedback(original, feedback)
-            return
+        """Re-edit failed ranges, retaining feedback in the coordinate system of its request."""
+        self._edit(chapter, feedback, flagged_paragraphs, feedback_by_start)
 
-        flagged = {idx for idx in flagged_paragraphs or [] if 0 <= idx < len(chapter.paragraphs)}
-        can_target = bool(flagged) and len(chapter.corrected) == len(chapter.paragraphs)
+    def _edit(
+        self,
+        chapter: Chapter,
+        feedback: str | None,
+        flagged_paragraphs: list[int] | None = None,
+        feedback_by_start: dict[int, str] | None = None,
+    ) -> None:
+        ranges = self._chunk_ranges(chapter) or [(0, 0)]
+        flagged = {i for i in flagged_paragraphs or [] if 0 <= i < len(chapter.paragraphs)}
+        aligned = len(chapter.corrected) == len(chapter.paragraphs)
         merged: list[str] = []
         for start, end in ranges:
-            if can_target and not any(start <= idx < end for idx in flagged):
-                merged.extend(chapter.corrected[start:end])
-            else:
-                local_flagged = sorted(idx - start for idx in flagged if start <= idx < end)
-                chunk_feedback = _localize_chunk_feedback(feedback, start, end, local_flagged)
-                _raise_if_cancelled(self._cancel_event)
-                merged.extend(
-                    self._llm.correct_with_feedback(self._format_chunk(chapter.paragraphs, start, end), chunk_feedback)
-                )
+            _raise_if_cancelled(self._cancel_event)
+            note = feedback
+            if feedback_by_start is not None:
+                if aligned and start not in feedback_by_start:
+                    merged.extend(chapter.corrected[start:end])
+                    continue
+                note = feedback_by_start.get(start, feedback)
+            elif feedback is not None and len(ranges) > 1:
+                local = sorted(i - start for i in flagged if start <= i < end)
+                if aligned and flagged and not local:
+                    merged.extend(chapter.corrected[start:end])
+                    continue
+                note = _localize_chunk_feedback(feedback, start, end, local)
+            text = self._format_chunk(chapter.paragraphs, start, end)
+            result = self._llm.correct(text) if note is None else self._llm.correct_with_feedback(text, note)
+            if len(ranges) > 1 and len(result) != end - start:
+                # A later chunk cannot compensate for a missing paragraph here.
+                chapter.corrected = []
+                return
+            merged.extend(result)
         chapter.corrected = merged
 
 
@@ -256,6 +261,7 @@ class ReviewService:
         all_flagged: list[int] = []
         issue_notes: list[str] = []
         recommendations: list[str] = []
+        feedback_by_start: dict[int, str] = {}
 
         for start, end in ranges:
             _raise_if_cancelled(self._cancel_event)
@@ -267,9 +273,12 @@ class ReviewService:
             if result.has_issues:
                 if first_issue is None:
                     first_issue = result
-                for i in result.flagged_paragraphs:
-                    if 0 <= i < chunk_len:
-                        all_flagged.append(start + i)
+                local = sorted({i for i in result.flagged_paragraphs if 0 <= i < chunk_len})
+                all_flagged.extend(start + i for i in local)
+                note = result.recommendation or result.issues
+                if local:
+                    note = f"Focus on paragraph(s) {', '.join(map(str, local))}: {note}"
+                feedback_by_start[start] = note
                 if result.issues and result.issues not in issue_notes:
                     issue_notes.append(result.issues)
                 if result.recommendation and result.recommendation not in recommendations:
@@ -278,7 +287,8 @@ class ReviewService:
                 last_ok = result
 
         if first_issue is not None:
-            return FidelityCheck(
+            return ChunkedFidelityCheck(
+                feedback_by_start=feedback_by_start,
                 has_issues=True,
                 issues="; ".join(issue_notes) if issue_notes else first_issue.issues,
                 recommendation="; ".join(recommendations) if recommendations else first_issue.recommendation,
