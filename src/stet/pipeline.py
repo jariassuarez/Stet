@@ -11,11 +11,10 @@ from typing import Literal
 
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
-from stet.epub import translation_hint
 from stet.guards import find_paragraph_guard_issue
 from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
-from stet.prompts import EditIntensity
+from stet.prompts import EditIntensity, Mode
 from stet.report import ChapterOutcome, ChapterReport, RunReport
 from stet.repository import EpubRepository
 from stet.services import ChunkedFidelityCheck, CorrectionService, ReviewService
@@ -94,6 +93,7 @@ class BookCorrectionPipeline:
         *,
         fresh_copy: bool = False,
         intensity: EditIntensity = "balanced",
+        mode: Mode = "correction",
         enable_guards: bool = False,
         glossary: dict[str, str] | None = None,
         resume: bool = False,
@@ -120,6 +120,7 @@ class BookCorrectionPipeline:
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
         self._intensity = intensity
+        self._mode = mode
         self._enable_guards = enable_guards
         self._glossary = glossary
         self._resume = resume
@@ -184,7 +185,9 @@ class BookCorrectionPipeline:
             chapter.corrected,
             intensity=self._intensity,
             glossary=self._glossary,
-            is_translation=translation_hint(chapter.source_language, self._target_language),
+            mode=self._mode,
+            source_language=chapter.source_language,
+            target_language=self._target_language,
         )
         if issue is None:
             return None
@@ -213,8 +216,8 @@ class BookCorrectionPipeline:
         verdict: ReviewVerdict | None = None
         if self._opinion:
             verdict = self._run_review(chapter, index, attempt, total)
-            # Review can reinstate an original that violates a required glossary mapping.
-            if self._glossary and (failure := self._guard_failure(chapter, verdict)):
+            # Review can reinstate untranslated prose or an original that violates the glossary.
+            if (self._glossary or self._mode == "translation") and (failure := self._guard_failure(chapter, verdict)):
                 return failure
 
         fidelity: FidelityCheck | None = None

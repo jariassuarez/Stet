@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 from typing import IO, cast
 from urllib.parse import unquote, urlsplit
@@ -126,6 +127,70 @@ class TextSlot:
         return self.element.getparent() if self.attribute == "tail" else self.element
 
 
+_SPAN = re.compile(r"⟦([1-9][0-9]*):([^⟦⟧]*)⟧")
+
+
+def _inline_owner(slot: TextSlot) -> etree._Element | None:
+    node = slot.owner
+    while node is not None:
+        if isinstance(node.tag, str):
+            tag = etree.QName(node).localname.lower()
+            if tag in ChapterExtractor.BLOCK_TAGS:
+                return None
+            if tag == "ruby" or (tag == "a" and node.get("href")):
+                return node
+        node = node.getparent()
+    return None
+
+
+def _inline_groups(slots: list[TextSlot]) -> list[list[TextSlot]]:
+    """Alternate ordinary text with numbered link labels and ruby bases, including empty gaps."""
+    groups: list[list[TextSlot]] = [[]]
+    for owner, run in groupby(slots, _inline_owner):
+        group = list(run)
+        # A marker cannot span paragraph boundaries or nested protected elements.
+        if owner is not None and any(
+            isinstance(child.tag, str)
+            and etree.QName(child).localname.lower() in ChapterExtractor.BLOCK_TAGS | {"br", "hr", "ruby", "a"}
+            for child in owner.iterdescendants()
+        ):
+            return [slots]
+        if owner is None or not any(slot.text.strip() for slot in group):
+            groups[-1].extend(group)
+        else:
+            groups.extend([group, []])
+    return groups
+
+
+def _mark_inline(text: str, slots: list[TextSlot]) -> str:
+    if "⟦" in text or "⟧" in text:
+        return text
+    parts = []
+    for i, group in enumerate(_inline_groups(slots)):
+        part = "".join(slot.text for slot in group)
+        parts.append(f"⟦{(i + 1) // 2}:{part}⟧" if i % 2 else part)
+    return "".join(parts).strip()
+
+
+def inline_phrases(text: str) -> list[str]:
+    """Return numbered link and ruby labels in reading order."""
+    return [label for _, label in _SPAN.findall(text)]
+
+
+def inline_text(source: str, candidate: str) -> tuple[str, str] | None:
+    """Check that the candidate preserves every marker in order, then expose only prose to guards."""
+    if not any(c in source or c in candidate for c in "⟦⟧"):
+        return source, candidate
+    expected = _SPAN.findall(source)
+    found = _SPAN.findall(candidate)
+    if [n for n, _ in expected] != [n for n, _ in found] or any(not label.strip() for _, label in found):
+        return None
+    plain = _SPAN.sub(r"\2", source), _SPAN.sub(r"\2", candidate)
+    if any(plain[0].count(c) != plain[1].count(c) for c in "⟦⟧"):
+        return None
+    return plain
+
+
 @dataclass
 class ChapterDocument:
     tree: etree._ElementTree
@@ -233,9 +298,12 @@ class ChapterExtractor:
         return cls.from_bytes(Path(html_file).read_bytes(), source_path or html_file, source_path)
 
     @staticmethod
-    def from_bytes(content: bytes, filename: str, source_path: str) -> Chapter:
+    def from_bytes(content: bytes, filename: str, source_path: str, *, protect_inline: bool = False) -> Chapter:
         document = ChapterDocument.parse(content, filename)
-        chapter = Chapter([text for text, _ in document.paragraphs()], source_path)
+        chapter = Chapter(
+            [_mark_inline(text, slots) if protect_inline else text for text, slots in document.paragraphs()],
+            source_path,
+        )
         root = document.tree.getroot()
         if root is not None:
             chapter.source_language = root.get("{http://www.w3.org/XML/1998/namespace}lang") or root.get("lang") or ""
@@ -276,13 +344,20 @@ class ChapterHtmlSerializer:
             raise ValueError(f"Correction has a different paragraph count for {chapter.source_path}")
 
         bilingual_insertions: list[tuple[list[TextSlot], str]] = []
-        for (original, slots), replacement in zip(paragraphs, chapter.corrected, strict=True):
-            if original == replacement:
+        for (original, slots), source, replacement in zip(
+            paragraphs, chapter.paragraphs, chapter.corrected, strict=True
+        ):
+            if source == replacement:
                 continue
             raw = "".join(slot.text for slot in slots)
             leading = raw[: len(raw) - len(raw.lstrip())]
             trailing = raw[len(raw.rstrip()) :]
-            ChapterHtmlSerializer._replace_slots(slots, raw, leading + replacement + trailing)
+            if source != original and _SPAN.search(source):
+                if inline_text(source, replacement) is None:
+                    raise ValueError("Keep the numbered markers around link and ruby text.")
+                ChapterHtmlSerializer._replace_marked(slots, leading + replacement + trailing)
+            else:
+                ChapterHtmlSerializer._replace_slots(slots, raw, leading + replacement + trailing)
             if bilingual and replacement.strip() and original.strip() != replacement.strip():
                 bilingual_insertions.append((slots, original))
 
@@ -370,6 +445,31 @@ class ChapterHtmlSerializer:
         last_anchor[anchor] = source_el
 
     @staticmethod
+    def _replace_marked(slots: list[TextSlot], replacement: str) -> None:
+        groups = _inline_groups(slots)
+        pieces = re.split(r"⟦[1-9][0-9]*:([^⟦⟧]*)⟧", replacement)
+        for i, (group, piece) in enumerate(zip(groups, pieces, strict=True)):
+            if group:
+                ChapterHtmlSerializer._replace_slots(group, "".join(slot.text for slot in group), piece)
+            elif piece:
+                # A translation can introduce prose before or after a label at a paragraph edge.
+                if i:
+                    left = _inline_owner(groups[i - 1][-1])
+                    assert left is not None
+                    left.tail = piece
+                else:
+                    right = _inline_owner(groups[1][0])
+                    assert right is not None
+                    previous = right.getprevious()
+                    if previous is not None:
+                        previous.tail = piece
+                    else:
+                        parent = right.getparent()
+                        if parent is None:
+                            raise ValueError("Cannot insert text before root element")
+                        parent.text = piece
+
+    @staticmethod
     def _replace_slots(slots: list[TextSlot], text: str, replacement: str) -> None:
         # Keep equal runs in their original elements and distribute rewritten
         # spans among the elements they intersect.
@@ -396,9 +496,26 @@ class ChapterHtmlSerializer:
                     slot_end += len(slots[slot_index].text)
         mapped = ["".join(parts) for parts in pieces]
         if replacement.strip() and len(slots) > 1:
+            ChapterHtmlSerializer._align_words(slots, mapped)
             ChapterHtmlSerializer._keep_link_text(slots, mapped)
         for slot, value in zip(slots, mapped, strict=True):
             setattr(slot.element, slot.attribute, value)
+
+    @staticmethod
+    def _align_words(slots: list[TextSlot], mapped: list[str]) -> None:
+        """Avoid splitting a word across a former whitespace boundary after a rewrite."""
+        for i in range(1, len(slots)):
+            left, right = mapped[i - 1], mapped[i]
+            if not (left[-1:].isalpha() and right[:1].isalpha()):
+                continue
+            if slots[i - 1].text[-1:].isspace():
+                start = left.rfind(" ") + 1
+                if start:
+                    mapped[i - 1], mapped[i] = left[:start], left[start:] + right
+            elif slots[i].text[:1].isspace():
+                end = right.find(" ")
+                if end > 0:
+                    mapped[i - 1], mapped[i] = left + right[:end], right[end:]
 
     @staticmethod
     def _keep_link_text(slots: list[TextSlot], mapped: list[str]) -> None:
@@ -588,14 +705,14 @@ class EpubParser:
         logger.debug("No usable spine found, sorting HTML documents by filename")
         return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path)), titles, language
 
-    def parse(self, epub_file: str) -> Book:
+    def parse(self, epub_file: str, *, protect_inline: bool = False) -> Book:
         """Read chapter documents from an EPUB archive in reading order."""
         book = Book()
         book.source_epub = epub_file
         with zipfile.ZipFile(epub_file) as archive:
             paths, titles, language = self._chapter_paths(archive)
             for path in paths:
-                chapter = ChapterExtractor.from_bytes(archive.read(path), path, path)
+                chapter = ChapterExtractor.from_bytes(archive.read(path), path, path, protect_inline=protect_inline)
                 chapter.title = titles.get(path, "")
                 chapter.source_language = chapter.source_language or language
                 book.chapters.append(chapter)
