@@ -2,13 +2,22 @@
 
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
 from stet.config import Config, load_stored_config, save_config
 from stet.domain import Book
 from stet.epub import EpubParser
-from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
+from stet.glossary import (
+    Glossary,
+    LearnedGlossary,
+    extract_glossary_candidates,
+    glossary_path,
+    load_glossary,
+    save_glossary,
+)
+from stet.pipeline import style_review_enabled
 from stet.prompts import EditIntensity, Mode
 from stet.utils import discover_epubs, select_chapters
 
@@ -75,6 +84,7 @@ class SessionState:
     final: int = 0
     no_copy: bool = False
     glossary: dict[str, str] = field(default_factory=dict)
+    glossary_candidates: tuple[str, ...] = ()
     style_guide: str = ""
     structured_output: bool = True
     manual_review: bool = False
@@ -189,15 +199,28 @@ class SessionState:
             self.initial = 0
         if self.final > count or (self.final and self.final < self.initial):
             self.final = 0
+        # Sample the already parsed book so an empty glossary can show suggestions without a model call.
+        sample = islice((p for chapter in book.chapters for p in chapter.paragraphs), 250)
+        self.glossary_candidates = tuple(extract_glossary_candidates(list(sample), min_count=2, limit=25))
         self.glossary = {}
         with suppress(Exception):
             self.glossary = load_glossary(glossary_path(path)).entries
+
+    def learned_glossary(self) -> LearnedGlossary | None:
+        """Load the selected scope without mixing discoveries into manual overrides."""
+        if self.book_path is None:
+            return None
+        return LearnedGlossary(self.book_path, self.mode, self.target_language, self.glossary)
 
     def save_book_glossary(self) -> Path | None:
         """Persist the current glossary for the selected book."""
         if self.book_path is None:
             return None
         return save_glossary(Glossary(entries=dict(self.glossary)), glossary_path(self.book_path))
+
+    @property
+    def style_review(self) -> bool:
+        return style_review_enabled(self.mode, self.opinion)
 
     def effective_reviewer(self) -> tuple[str, str, str, float | None]:
         """Return resolved (base_url, api_key, model, temperature) for the reviewer."""

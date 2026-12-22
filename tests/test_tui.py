@@ -1345,3 +1345,146 @@ def test_console_reports_each_chapters_own_stages_without_feedback(tmp_path, min
             assert "private" not in log
 
     asyncio.run(scenario())
+
+
+def test_cancel_then_reopen_chapter_with_bracketed_diff(minimal_epub_path, tmp_path):
+    import threading
+
+    from textual.widgets import DataTable, Static
+
+    from stet.epub import EpubParser
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario():
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path)
+        app = StetApp(state)
+        async with app.run_test(size=(158, 80)) as pilot:
+            original = "[System: Warning] [Hero] [/]"
+            edited = "[System: Alert] [Hero] [/]"
+            app._last_book = EpubParser().parse(Path(minimal_epub_path))
+            app._store_chapter_review(
+                ChapterReviewContext(
+                    chapter_index=0,
+                    source_path="chapter.xhtml",
+                    originals=(original,),
+                    edited=(edited,),
+                )
+            )
+            app._pipeline_running = True
+            app._cancel_event = threading.Event()
+            await pilot.press("ctrl+x")
+            assert app._cancel_event.is_set()
+            app._on_run_finished("cancelled")
+            await pilot.click(app.query_one("#chapters", DataTable), offset=(7, 1), times=2)
+            await pilot.pause()
+            assert str(app.screen.query_one("#original-0", Static).render()) == original
+            assert str(app.screen.query_one("#edited-0", Static).render()) == edited
+
+    asyncio.run(scenario())
+
+
+def test_command_history_restores_draft_and_leaves_table_navigation_alone(tmp_path, minimal_epub_path):
+    from textual.widgets import DataTable, Input
+
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario():
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path)
+        app = StetApp(state)
+        async with app.run_test(size=(140, 48)) as pilot:
+            prompt = app.query_one("#command-input", Input)
+            await pilot.press("up", "down")
+            assert prompt.value == ""
+            for line in ("/workers 1", "/workers 2", "   "):
+                prompt.value = line
+                await pilot.press("enter")
+            prompt.value = "/lang"
+            await pilot.press("up")
+            assert prompt.value == "/workers 2"
+            assert prompt.cursor_position == len(prompt.value)
+            await pilot.press("up", "up")
+            assert prompt.value == "/workers 1"
+            assert state.max_workers == 2
+            await pilot.press("down")
+            assert prompt.value == "/workers 2"
+            await pilot.press("down", "down")
+            assert prompt.value == "/lang"
+            await pilot.press("up", "backspace", "3", "enter")
+            assert state.max_workers == 3
+            await pilot.press("up")
+            assert prompt.value == "/workers 3"
+            await pilot.press("up")
+            assert prompt.value == "/workers 2"
+            table = app.query_one("#chapters", DataTable)
+            table.focus()
+            await pilot.press("down")
+            assert table.cursor_row == 1
+            assert prompt.value == "/workers 2"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_reedit_accepted_chapter_during_run_or_after_cancel(tmp_path, minimal_epub_path, cancel_first):
+    import threading
+
+    from textual.widgets import DataTable
+
+    from stet.epub import EpubParser
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    waiting, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Editor(_FakeLLMClient):
+        def correct(self, text):
+            calls.append(text)
+            if len(calls) == 2:
+                waiting.set()
+                assert release.wait(10)
+            return [p + ("!" if len(calls) == 3 else ".") for p in text.split("\n\n")]
+
+    async def scenario():
+        state = SessionState.from_config(
+            load_config(max_workers=1),
+            input_path=Path(minimal_epub_path),
+            output_dir=tmp_path / "out",
+            opinion=False,
+            fidelity=False,
+        )
+        app = StetApp(state, client_factory=Editor)
+        async with app.run_test(size=(140, 50)) as pilot:
+            app.action_start_run()
+            try:
+                assert await asyncio.to_thread(waiting.wait, 5)
+                if cancel_first:
+                    await pilot.press("ctrl+x")
+                    release.set()
+                    await app.workers.wait_for_complete()
+                table = app.query_one("#chapters", DataTable)
+                await pilot.click(table, offset=(7, 1), times=2)
+                await pilot.pause()
+                assert app.screen.query("#reedit-btn")
+                await pilot.click("#reedit-btn")
+                await pilot.pause()
+                if not cancel_first:
+                    assert len(calls) == 2
+            finally:
+                release.set()
+                await app.workers.wait_for_complete()
+            assert len(calls) == 3 and calls[0] == calls[2]
+            if cancel_first:
+                app.action_start_run()
+                await app.workers.wait_for_complete()
+                assert len(calls) == 4
+            chapters = EpubParser().parse(str(tmp_path / "out" / "minimal.epub")).chapters
+            assert chapters[0].paragraphs[0].endswith("!")
+            assert chapters[1].paragraphs[0].endswith(".")
+            assert app._chapter_reviews[0].edited[0] == chapters[0].paragraphs[0]
+            assert len(app._last_report.chapters) == 2
+
+    asyncio.run(scenario())

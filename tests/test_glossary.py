@@ -75,3 +75,68 @@ def test_extract_glossary_candidates_rejects_dialogue_and_line_openers():
         "A new line\nKurogane returned.",
     ]
     assert extract_glossary_candidates(paragraphs, min_count=1) == []
+
+
+def test_learn_names_requires_aligned_evidence_and_respects_manual_entries(tmp_path, monkeypatch):
+    from stet.glossary import LearnedGlossary
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    book = tmp_path / "Book.epub"
+    names = LearnedGlossary(book, "translation", "French", {"Lena": "Léna"})
+    source = ["Lena and Mira walked through Black Forest.", "They came back to New York."]
+    edited = ["Lena et Mira traversaient la Forêt-Noire.", "Elles sont revenues à New York."]
+    proposed = {
+        "Lena": "Lena",
+        "Mira": "Mira",
+        "Black Forest": "Forêt-Noire",
+        "They": "Mira",
+        "Ghost": "Mira",
+        "New York": "Londres",
+        "Mir": "Mira",
+        "Lena\nextra": "Lena",
+    }
+    names.learn(source, edited, proposed)
+    assert names.entries == {"Mira": "Mira", "Black Forest": "Forêt-Noire"}
+    assert names.relevant("Mira left.") == {"Mira": "Mira"}
+    assert names.relevant("Miranda left.") == {}
+    names.learn(["Mira."], ["Myra."], {"Mira": "Myra"})
+    assert LearnedGlossary(book, "translation", "french").entries == names.entries
+    assert LearnedGlossary(book, "correction", "French").entries == {}
+    assert LearnedGlossary(book, "translation", "Spanish").entries == {}
+    assert LearnedGlossary(tmp_path / "other.epub", "translation", "French").entries == {}
+    assert LearnedGlossary(book, "translation", "French", {"MIRA": "Mirabelle"}).relevant("Mira") == {}
+
+
+def test_learn_correction_preserves_names_and_rejects_mixed_spellings(tmp_path, monkeypatch):
+    from stet.glossary import LearnedGlossary
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    names = LearnedGlossary(tmp_path / "Book.epub", "correction", "English")
+    names.learn(
+        ["Mira met Lily in York.", "Mira left."],
+        ["Mira met Lily in York.", "Myra left."],
+        {"Lily": "Lily", "Mira": "Mira", "York": "Lily"},
+    )
+    assert names.entries == {"Lily": "Lily"}
+
+
+def test_auto_glossary_discards_pronouns_and_lowercase_nouns_but_accepts_uncased_scripts(tmp_path, monkeypatch):
+    from stet.glossary import LearnedGlossary
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    names = LearnedGlossary(tmp_path / "Book.epub", "translation", "French")
+    names.learn(
+        ["She made tea at home.", "東京へ。"],
+        ["Elle fit du thé chez elle.", "À Tokyo."],
+        {"She": "Elle", "tea": "thé", "東京": "Tokyo"},
+    )
+    assert names.entries == {"東京": "Tokyo"}
+
+
+def test_auto_glossary_never_maps_two_distinct_characters_to_each_other(tmp_path, monkeypatch):
+    from stet.glossary import LearnedGlossary
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    names = LearnedGlossary(tmp_path / "Book.epub", "translation", "French")
+    names.learn(["Mira saw Clara."], ["Mira vit Clara."], {"Mira": "Clara", "Clara": "Mira"})
+    assert names.entries == {}

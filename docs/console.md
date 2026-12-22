@@ -21,6 +21,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 
 | Shortcut | Action |
 | --- | --- |
+| `↑` / `↓` | In the command bar, recall older or newer commands for editing. Down past the newest restores your draft. History lasts until you quit. |
 | `Ctrl+B` | Open **Book & Output** picker (directory scanner, EPUB path, output dir, chapter range, `--no-copy`) |
 | `Ctrl+K` | Open **Providers, API Keys & Models** modal (Editor, Reviewer, Fidelity tabs) |
 | `Ctrl+O` | Open **Editing & Translation Options** modal (language, intensity, temperature, workers, checks) |
@@ -43,9 +44,9 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/workers <N>` | Set maximum chapters processed concurrently (`>= 1`) |
 | `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
 | `/skip [N ...\|clear]` | Replace the list of excluded zero-based chapter indices, clear it, or show it with no arguments |
-| `/opinion <on\|off>` | Enable or disable the style-review pass |
+| `/opinion <on\|off>` | Enable or disable style review in correction mode. Translation skips this pass. |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
-| `/glossary [add\|rm\|scan [--ai]\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`), scan for recurring proper nouns, or run an AI glossary scan (`scan --ai`) |
+| `/glossary [add\|rm\|scan [--ai]\|clear]` | Show learned and manual terms, manage entries, or scan the book |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
 | `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`). Switching endpoints resets the editor key to the preset default. Supply the new provider’s key if required. |
@@ -66,7 +67,7 @@ The chapter list uses EPUB navigation titles where available and filenames other
 
 During a run, double-click an active or completed chapter, or select its row and press `Enter`. The read-only viewer shows the original beside the current result. The editor fills in each chunk when the model responds. Review advances paragraph by paragraph. The viewer stays open as the chapter moves through checks, retries and acceptance. Press `Esc` to return to the table. The Console pane records each chapter’s stages and outcome, even if other chapters finish first.
 
-Automatic runs save each accepted chapter before marking it accepted. In manual mode, wait for the review pause and open the row again to make changes.
+Automatic runs save each accepted chapter before marking it accepted. Double-click an accepted chapter or one marked `kept original` and choose **Re-edit** to try again from the source. During an automatic run, the next available worker takes the request before queued chapters. An idle console starts it immediately. Only an accepted replacement changes the output. Use `/retry N "feedback"` for custom instructions. In manual mode, wait for the review pause and open the row again to make changes.
 
 In the review screen, press `c` to toggle changed-only view and `f` to cycle through fidelity flags. **Edit** lets you type your own wording. Choose **Commit chapter** to publish your choices. To resume a paused review, open the same source with the same output, chapter selection, and editing settings, enable manual review, and run again. Changes typed in an open dialog become durable when you commit the chapter.
 
@@ -91,7 +92,20 @@ When manually editing translations, keep each numbered link or ruby marker, such
 | `balanced` *(default)* | Produces natural, idiomatic prose in the target language, restructuring awkward sentences while preserving meaning, tone, and facts. |
 | `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
 
-All runs automatically preserve numbers, enforce locked glossary terms, randomize style-review A/B presentation order to avoid position bias, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
+All runs automatically preserve numbers, enforce locked glossary terms, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
+
+Correction randomizes style-review A/B order. Translation bypasses style review, including on retries and in manual mode. Switching back to correction restores the previous preference. Fidelity remains independently configurable.
+
+## Book glossary
+
+Type `/glossary` or `glossary` to print the current mappings, even during a run. Stet learns character and place names from accepted chapters. Manual review saves names on commit. Earlier runs may have no saved names. In that case the console shows possible names from the opening pages when available. These suggestions do not affect editing.
+
+- `/glossary add Mira=Mira` locks the spelling for this book across modes. Manual entries take precedence.
+- `/glossary rm Mira` removes the manual entry and any learned mapping for that name in the current mode and translation language. A later chapter can teach Stet the name again.
+- `/glossary clear` clears the book’s manual terms and the current set of learned names. Other translation languages keep their learned names.
+- `/glossary scan` lists recurring names from the full book. `/glossary scan --ai` sends an excerpt to the editor and adds its suggestions to the manual glossary.
+
+These changes and scans require an idle console. For chapter-order learning use `/workers 1`. With multiple workers the first accepted spelling wins.
 
 ## Persistent configuration (`~/.config/stet/config.json`)
 

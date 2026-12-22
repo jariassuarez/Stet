@@ -70,9 +70,9 @@ HELP_TEXT = (
     "  [cyan]/workers[/] <N>           Set max parallel chapters\n"
     "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
     "  [cyan]/skip[/] [N ...|clear]   Set or clear excluded chapters (0-based)\n"
-    "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
+    "  [cyan]/opinion[/] <on|off>      Toggle style review for correction\n"
     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
-    "  [cyan]/glossary[/] [add|rm|scan|clear] Manage locked book glossary terms\n"
+    "  [cyan]/glossary[/] [add|rm|scan|clear] Show or edit learned and manual terms\n"
     "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
     "  [cyan]/profile[/] [list|use|save|rm] Manage named configuration profiles\n"
     "  [cyan]/preset[/] [list|<name>]  Apply a built-in provider preset (ollama, openai, ...)\n"
@@ -251,6 +251,9 @@ def _cmd_range(app: "StetApp", args: list[str]) -> None:
 
 
 def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
+    if app.state.mode == "translation":
+        app._write_log("[dim]Style review is off for translation. Switch to correction to configure it.[/]")
+        return
     if not args:
         app._write_log(f"Style review: {'on' if app.state.opinion else 'off'}")
         return
@@ -273,12 +276,27 @@ def _cmd_fidelity(app: "StetApp", args: list[str]) -> None:
 
 
 def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
+    learned = app.state.learned_glossary()
+    automatic = learned.entries if learned else {}
+    manual = app.state.glossary
     if not args:
-        if not app.state.glossary:
-            app._write_log("[dim]Glossary is empty. Use /glossary add Source=Target or /glossary scan.[/]")
+        if not automatic and not manual:
+            if app.state.book_path is None:
+                app._write_log("[dim]Select a book with /book to see its glossary.[/]")
+                return
+            lines = ["[bold]Glossary · 0 saved[/]", "Names are saved on acceptance or manual commit."]
+            if app.state.glossary_candidates:
+                lines.append("[cyan]Unconfirmed suggestions from the opening pages[/]")
+                lines.append(", ".join(app.state.glossary_candidates))
+            lines.append("Use /glossary add Source=Target to lock a term or /glossary scan --ai to scan.")
+            app._write_log("\n".join(lines))
             return
-        lines = [f"  {escape_markup(src)} -> {escape_markup(dst)}" for src, dst in sorted(app.state.glossary.items())]
-        app._write_log("[bold]Glossary:[/]\n" + "\n".join(lines))
+        lines = ["[bold]Glossary[/]"]
+        for label, terms in (("Learned", automatic), ("Manual", manual)):
+            if terms:
+                lines.append(f"[cyan]{label} ({len(terms)})[/]")
+                lines.extend(f"  {escape_markup(src)} -> {escape_markup(dst)}" for src, dst in sorted(terms.items()))
+        app._write_log("\n".join(lines))
         return
 
     action = args[0].lower()
@@ -296,13 +314,18 @@ def _cmd_glossary(app: "StetApp", args: list[str]) -> None:
         app._write_log(f"[green]Glossary added:[/] {escape_markup(src)} -> {escape_markup(dst)}")
     elif action in ("rm", "remove", "del") and rest:
         key = " ".join(rest).strip()
-        if key not in app.state.glossary:
+        if key not in manual and key not in automatic:
             app._write_log(f"[yellow]Term not in glossary:[/] {escape_markup(key)}")
             return
-        del app.state.glossary[key]
-        app.state.save_book_glossary()
+        if learned:
+            learned.forget(key)
+        if key in app.state.glossary:
+            del app.state.glossary[key]
+            app.state.save_book_glossary()
         app._write_log(f"[green]Removed from glossary:[/] {escape_markup(key)}")
     elif action == "clear":
+        if learned:
+            learned.forget()
         app.state.glossary.clear()
         app.state.save_book_glossary()
         app._write_log("[green]Glossary cleared.[/]")
@@ -416,7 +439,7 @@ def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
         app.state.initial,
         app.state.final,
         max_chunk_tokens=app.state.max_chunk_tokens or None,
-        opinion=app.state.opinion,
+        opinion=app.state.style_review,
         fidelity=app.state.fidelity,
         excluded=app.state.excluded,
     )
@@ -563,6 +586,8 @@ def execute_command(app: "StetApp", raw: str) -> None:
     if not parts:
         return
     cmd = parts[0].lower()
+    if cmd == "glossary" and len(parts) == 1:
+        cmd = "/glossary"
     handler = _COMMAND_HANDLERS.get(cmd)
     if handler is None:
         app._write_log(f"[yellow]Unknown command:[/] {escape_markup(cmd)}. Type [bold]/help[/] for available commands.")

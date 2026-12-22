@@ -469,8 +469,8 @@ class OptionsModal(ModalScreen[bool]):
             yield Label("Max parallel workers", classes="field-label")
             yield Input(value=str(self._state.max_workers), id="workers-input")
             with Horizontal(classes="switch-row"):
-                yield Switch(value=self._state.opinion, id="opinion-switch")
-                yield Label("Style review (compare original vs edited)", classes="switch-label")
+                yield Switch(value=self._state.opinion, id="opinion-switch", disabled=self._state.mode == "translation")
+                yield Label("Style review (correction only)", classes="switch-label")
             with Horizontal(classes="switch-row"):
                 yield Switch(value=self._state.fidelity, id="fidelity-switch")
                 yield Label("Fidelity check (detect omissions & name changes)", classes="switch-label")
@@ -488,6 +488,10 @@ class OptionsModal(ModalScreen[bool]):
                 yield Button("Cancel", id="cancel-btn")
                 yield Button("Apply (session)", id="apply-btn")
                 yield Button("Save to config", variant="primary", id="save-btn")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "mode-select":
+            self.query_one("#opinion-switch", Switch).disabled = event.value == "translation"
 
     def action_cancel(self) -> None:
         self.dismiss(False)
