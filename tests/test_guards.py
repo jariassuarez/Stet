@@ -1,3 +1,5 @@
+import pytest
+
 from stet.guards import _NUMBER_RE, _dominant_latin_language, check_paragraph_guards
 
 
@@ -186,3 +188,22 @@ def test_guards_glossary_digit_term_adjacent_to_cjk():
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "orig,new", [("It was -5°C.", "Il faisait 5°C."), ("5 men and 5 dogs", "5 hommes et 7 chiens")]
+)
+def test_changed_numbers_rejected(orig, new):
+    assert check_paragraph_guards([orig], [new]) is not None
+
+
+@pytest.mark.parametrize(
+    "orig,new",
+    [
+        ("He paid 1,234 coins.", "Pagó 1.234 monedas."),
+        ("He paid 1,234 coins.", "Il a payé 1 234 pièces."),
+        ("Precision: 3.142", "Précision : 3,142"),
+    ],
+)
+def test_localized_numbers_accepted(orig, new):
+    assert check_paragraph_guards([orig], [new]) is None

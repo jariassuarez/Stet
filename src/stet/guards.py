@@ -2,11 +2,12 @@
 
 import difflib
 import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 
 from stet.prompts import EditIntensity
 
-_NUMBER_RE = re.compile(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)")
+_NUMBER_RE = re.compile(r"(?<!\d)[+−-]?\d+(?:[\u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)*(?!\d)")
 _WORD_RE = re.compile(r"[a-zA-ZÀ-ÿĀ-ž]+")
 _LATIN_ALNUM_CHARS = "0-9A-Za-zÀ-ÿĀ-ž"
 _MIN_CHECK_CHARS = 25
@@ -28,6 +29,9 @@ _LANGUAGE_STOPWORDS: dict[str, frozenset[str]] = {
 
 def _normalize_number(token: str) -> str:
     """Normalize localized integer/decimal tokens while preserving numeric value."""
+    token = token.replace("−", "-").replace("\u00a0", "").replace("\u202f", "")
+    if token.startswith(("-", "+")):
+        return token[0] + _normalize_number(token[1:])
     has_dot = "." in token
     has_comma = "," in token
     if has_dot and has_comma:
@@ -61,6 +65,39 @@ def _normalize_number(token: str) -> str:
         return format(dec, "f")
     except InvalidOperation:
         return token
+
+
+def _missing_numbers(original: str, edited: str) -> list[str]:
+    """Consume each matching occurrence once, preferring the usual numeric interpretation."""
+    source = _NUMBER_RE.findall(original)
+    if not source:
+        return []
+    available = Counter(_NUMBER_RE.findall(edited))
+    unmatched = []
+    for token in source:
+        if available[token]:
+            available[token] -= 1
+        else:
+            unmatched.append(token)
+
+    # A three-digit group is ambiguous. Allow a separator swap only
+    # when both spellings retain it, so 3.142 never matches 3142.
+    remaining = []
+    for token in unmatched:
+        swapped = token.translate(str.maketrans(".,", ",."))
+        if available[swapped] and re.fullmatch(r"[+−-]?\d+[.,]\d{3}", token):
+            available[swapped] -= 1
+        else:
+            remaining.append(token)
+    values = Counter(_normalize_number(n) for n in available.elements())
+    missing = []
+    for token in remaining:
+        value = _normalize_number(token)
+        if values[value]:
+            values[value] -= 1
+        else:
+            missing.append(token)
+    return missing
 
 
 def _is_latin_word_char(ch: str) -> bool:
@@ -247,13 +284,10 @@ def find_paragraph_guard_issue(
             # Intentional watermark removal slot.
             continue
 
-        orig_numbers = _NUMBER_RE.findall(orig_clean)
-        if orig_numbers:
-            new_norm = {_normalize_number(n) for n in _NUMBER_RE.findall(new_clean)}
-            missing_nums = sorted({n for n in orig_numbers if _normalize_number(n) not in new_norm})
-            if missing_nums:
-                listed = ", ".join(missing_nums[:4])
-                return (idx, f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.")
+        missing_nums = _missing_numbers(orig_clean, new_clean)
+        if missing_nums:
+            listed = ", ".join(missing_nums[:4])
+            return (idx, f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.")
 
         if glossary:
             for source_term, target_term in glossary.items():
