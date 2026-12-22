@@ -4,6 +4,8 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from queue import SimpleQueue
+from typing import Literal
 
 from openai import OpenAIError
 from rich.markup import escape as escape_markup
@@ -15,7 +17,7 @@ from textual.containers import Horizontal, Vertical
 from textual.suggester import SuggestFromList
 from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Static
 
-from stet.checkpoint import CheckpointStore, file_sha256, settings_fingerprint
+from stet.checkpoint import CheckpointStore, checkpoint_path, file_sha256, settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
 from stet.domain import Book, Chapter
@@ -42,6 +44,23 @@ from stet.tui.state import SessionState, mask_secret
 from stet.utils import select_chapters, stet_version
 
 __all__ = ["SLASH_COMMANDS", "ClientFactory", "StetApp"]
+
+
+def _checkpoint_settings(snap: SessionState) -> str:
+    review_url, _, review_model, review_temp = snap.effective_reviewer()
+    fidelity_url, _, fidelity_model, fidelity_temp = snap.effective_fidelity()
+    return settings_fingerprint(
+        language=snap.target_language,
+        intensity=snap.edit_intensity,
+        mode=snap.mode,
+        chunk_limit=snap.max_chunk_tokens or None,
+        glossary=snap.glossary,
+        style_guide=snap.style_guide or None,
+        structured_output=snap.structured_output,
+        editor=(snap.editor_base_url, snap.editor_model, snap.editor_temperature),
+        reviewer=(review_url, review_model, review_temp) if snap.style_review else None,
+        fidelity=(fidelity_url, fidelity_model, fidelity_temp) if snap.fidelity else None,
+    )
 
 
 class _CommandInput(Input):
@@ -115,6 +134,7 @@ class StetApp(App[int]):
         self._last_report: RunReport | None = None
         self._last_book: Book | None = None
         self._run_glossary: LearnedGlossary | None = None
+        self._reedit_requests: SimpleQueue[int] | None = None
         self._chapter_reviews: dict[int, ChapterReviewContext] = {}
         self._committed_chapters: set[int] = set()
         self._pending_batch: set[int] = set()
@@ -339,6 +359,7 @@ class StetApp(App[int]):
         self._batch_continue_event = None
         self._fresh_commit_pending = self.state.manual_review and not self.state.no_copy
         self._review_checkpoint = None
+        self._reedit_requests = None if self.state.manual_review else SimpleQueue()
         self._populate_for_run(selected)
         self._pipeline_running = True
         self._cancel_event = threading.Event()
@@ -440,11 +461,11 @@ class StetApp(App[int]):
             screen.refresh_progress(changed)
 
     def _paragraph_progress(self, book: Book, selected: Sequence[int], cancel: threading.Event) -> ParagraphProgress:
-        indices = {book.chapters[i]: i for i in selected}
+        indices = {book.chapters[i].source_path: i for i in selected}
 
         def report(chapter: Chapter, start: int, values: tuple[str, ...]) -> None:
             if not cancel.is_set():
-                self.call_from_thread(self._update_paragraphs, cancel, indices[chapter], start, values)
+                self.call_from_thread(self._update_paragraphs, cancel, indices[chapter.source_path], start, values)
 
         return report
 
@@ -486,20 +507,7 @@ class StetApp(App[int]):
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
             chunk_limit = snap.max_chunk_tokens or None
-            review_url, _, review_model, review_temp = snap.effective_reviewer()
-            fidelity_url, _, fidelity_model, fidelity_temp = snap.effective_fidelity()
-            checkpoint_settings = settings_fingerprint(
-                language=snap.target_language,
-                intensity=snap.edit_intensity,
-                mode=snap.mode,
-                chunk_limit=chunk_limit,
-                glossary=snap.glossary,
-                style_guide=snap.style_guide or None,
-                structured_output=snap.structured_output,
-                editor=(snap.editor_base_url, snap.editor_model, snap.editor_temperature),
-                reviewer=(review_url, review_model, review_temp) if snap.style_review else None,
-                fidelity=(fidelity_url, fidelity_model, fidelity_temp) if snap.fidelity else None,
-            )
+            checkpoint_settings = _checkpoint_settings(snap)
             review_checkpoint = None
             if snap.resume and snap.manual_review:
                 review_checkpoint = CheckpointStore.load(
@@ -575,6 +583,7 @@ class StetApp(App[int]):
                     target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=snap.manual_review,
                     publish_incrementally=not snap.manual_review,
+                    reedit_requests=self._reedit_requests,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt, cancel_event),
                     on_chapter_ready=lambda ctx: self.call_from_thread(self._store_chapter_review, ctx),
                     on_batch_wait=self._wait_for_batch_commit if snap.manual_review else None,
@@ -603,6 +612,7 @@ class StetApp(App[int]):
                     self._on_run_finished,
                     f"[bold green]Saved {escape_markup(str(destination))}[/]{usage_suffix} "
                     "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
+                    True,
                 )
         except PipelineCancelledError:
             self.call_from_thread(
@@ -649,7 +659,10 @@ class StetApp(App[int]):
                 if finished:
                     self._write_log(f"Chapter {index:02d} {finished}.")
             suffix = " (resumed)" if event.message == "resumed from checkpoint" else ""
-            self._write_log(f"Chapter {index:02d} {label}{suffix}")
+            if event.message == "re-edit rejected":
+                self._write_log(f"Chapter {index:02d} re-edit rejected. Previous result retained.")
+            else:
+                self._write_log(f"Chapter {index:02d} {label}{suffix}")
             if done and single_book is not None:
                 # The single-chapter worker still has to publish or open manual review.
                 return
@@ -671,8 +684,10 @@ class StetApp(App[int]):
         elif event.stage == "cancelled":
             self.query_one("#metrics", Static).update("cancelled")
 
-    def _on_run_finished(self, summary: str) -> None:
+    def _on_run_finished(self, summary: str, saved: bool = False) -> None:
         self._pipeline_running = False
+        if not saved:
+            self._reedit_requests = None
         if self._active_chapters:
             for live in self._active_chapters.values():
                 live.status = "Stopped · incomplete"
@@ -684,6 +699,14 @@ class StetApp(App[int]):
         self._pending_batch.clear()
         self._batch_continue_event = None
         self._write_log(summary)
+        self._finish_reedits()
+
+    def _finish_reedits(self) -> None:
+        # A click can land after the last worker exits and before the saved event reaches the UI.
+        if self._reedit_requests is not None and not self._reedit_requests.empty():
+            self._start_retry_chapter(self._reedit_requests.get_nowait(), "")
+        else:
+            self._reedit_requests = None
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "command-input":
@@ -749,12 +772,26 @@ class StetApp(App[int]):
         self._cancel_event = None
         self._apply_ai_glossary(proposed)
 
-    def _on_chapter_retried(self, index: int, dest: Path) -> None:
+    def _request_reedit(self, index: int) -> None:
+        if not self._pipeline_running:
+            self._start_retry_chapter(index, "")
+        elif self._reedit_requests is not None and index not in self._active_chapters:
+            self._set_chapter_row(index, "re-edit queued")
+            self._reedit_requests.put(index)
+            self._write_log(f"Chapter {index:02d} queued for re-edit.")
+
+    def _on_chapter_retried(self, book: Book, ctx: ChapterReviewContext, dest: Path) -> None:
         self._pipeline_running = False
         self._cancel_event = None
-        self._chapter_reviews.pop(index, None)
-        self._set_chapter_row(index, "retried", done=True)
+        index = ctx.chapter_index
+        if self._last_book is None:
+            self._last_book = book
+        else:
+            self._last_book.chapters[index] = book.chapters[index]
+        self._store_chapter_review(ctx)
+        self._set_chapter_row(index, "accepted", done=True)
         self._write_log(f"[bold green]Updated chapter {index:02d} in {escape_markup(str(dest))}[/]")
+        self._finish_reedits()
 
     def _start_retry_chapter(self, index: int, feedback: str) -> None:
         self._pipeline_running = True
@@ -848,9 +885,16 @@ class StetApp(App[int]):
                 bilingual=snap.bilingual,
                 target_language=snap.target_language if snap.update_language else None,
             )
+            # A resumed run must not republish the older chapter over this replacement.
+            if snap.resume and checkpoint_path(dest).is_file():
+                store = CheckpointStore.load(
+                    checkpoint_path(dest), file_sha256(snap.book_path), settings_hash=_checkpoint_settings(snap)
+                )
+                if index in store.chapters:
+                    store.record(index, chapter.corrected)
             if learned := snap.learned_glossary():
                 learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
-            self.call_from_thread(self._on_chapter_retried, index, dest)
+            self.call_from_thread(self._on_chapter_retried, book, ctx, dest)
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Retry cancelled. Output unchanged.[/]")
         except Exception as exc:
@@ -970,7 +1014,12 @@ class StetApp(App[int]):
                 if live is None:
                     live = LiveChapter(self._chapter_results[index][0])
                     live.values = dict(enumerate(chapter.corrected or chapter.paragraphs))
-                self.push_screen(LiveChapterModal(index, tuple(chapter.paragraphs), live))
+                self.push_screen(
+                    LiveChapterModal(
+                        index, tuple(chapter.paragraphs), live, can_reedit=self._reedit_requests is not None
+                    ),
+                    lambda retry: self._request_reedit(index) if retry else None,
+                )
             else:
                 self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
             return
@@ -1068,7 +1117,10 @@ class StetApp(App[int]):
         self._last_book = book
         self._chapter_reviews[index] = ctx
 
-        def on_close(decision: list[str] | None) -> None:
+        def on_close(decision: list[str] | Literal["reedit"] | None) -> None:
+            if decision == "reedit":
+                self._request_reedit(index)
+                return
             if decision is None:
                 return
             chapter = book.chapters[index]
@@ -1078,4 +1130,5 @@ class StetApp(App[int]):
             except Exception as exc:
                 self._write_log(format_worker_error("Commit", exc))
 
-        self.push_screen(ParagraphReviewModal(ctx), on_close)
+        can_reedit = not self._pipeline_running and index in self._chapter_results
+        self.push_screen(ParagraphReviewModal(ctx, can_reedit=can_reedit), on_close)

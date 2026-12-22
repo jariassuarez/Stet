@@ -3,10 +3,14 @@
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Literal
 
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
@@ -111,6 +115,7 @@ class BookCorrectionPipeline:
         target_language: str = "",
         defer_save: bool = False,
         publish_incrementally: bool = False,
+        reedit_requests: SimpleQueue[int] | None = None,
         on_event: Callable[[PipelineEvent], None] | None = None,
         on_chapter_ready: Callable[[ChapterReviewContext], None] | None = None,
         on_batch_wait: Callable[[list[int]], bool] | None = None,
@@ -142,6 +147,7 @@ class BookCorrectionPipeline:
         self._incremental = (
             publish_incrementally and not defer_save and on_chapter_review is None and on_batch_wait is None
         )
+        self._reedit_requests = reedit_requests if self._incremental else None
         self._published = False
         self._on_event = on_event
         self._on_chapter_ready = on_chapter_ready
@@ -481,17 +487,54 @@ class BookCorrectionPipeline:
     ) -> tuple[int, int]:
         self._check_cancelled()
         executor = ThreadPoolExecutor(max_workers=self._max_workers)
-        futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in batch}
-        pending = set(futures)
+        waiting = deque(batch)
+        futures: dict[Future[ReviewDraft], tuple[int, Chapter]] = {}
         try:
-            while pending:
-                done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                for future in futures:
-                    if future not in done:
-                        continue
+            while True:
+                self._check_cancelled()
+                # Reserve the next free worker for a requested re-edit, even on very long books.
+                while len(futures) < self._max_workers:
+                    retry = None
+                    if self._reedit_requests is not None:
+                        with suppress(Empty):
+                            retry = self._reedit_requests.get_nowait()
+                    if retry is not None:
+                        if retry not in self.chapter_reviews or any(i == retry for i, _ in futures.values()):
+                            continue
+                        index = retry
+                        # Keep the accepted chapter intact until a replacement passes.
+                        candidate = copy(book.chapters[index])
+                        candidate.proposed_names = {}
+                    elif waiting:
+                        index = waiting.popleft()
+                        candidate = book.chapters[index]
+                    else:
+                        break
+                    futures[executor.submit(self._correct_chapter, candidate, index, total)] = index, candidate
+                if not futures:
+                    break
+                done, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
+                for future in done:
                     res = future.result()
-                    index = futures[future]
+                    index, candidate = futures.pop(future)
                     chapter = book.chapters[index]
+                    reediting = candidate is not chapter
+                    if reediting:
+                        if res.outcome != "accepted":
+                            previous = attempt_outcomes[index]
+                            self._emit(
+                                PipelineEvent(
+                                    stage=previous.outcome,
+                                    chapter_index=index,
+                                    attempt=previous.attempts,
+                                    completed=completed,
+                                    total=total,
+                                    message="re-edit rejected",
+                                )
+                            )
+                            continue
+                        chapter.corrected = candidate.corrected
+                        chapter.proposed_names = candidate.proposed_names
                     attempt_outcomes[index] = res
                     chapter_reports[index] = self._chapter_report(
                         chapter, index, res.outcome, res.attempts, res.feedback_history
@@ -503,7 +546,8 @@ class BookCorrectionPipeline:
                     if self._incremental:
                         self._publish(book, [index])
                     self._record_review_context(book, index, res)
-                    completed += 1
+                    if not reediting:
+                        completed += 1
                     completed_tokens += estimate_tokens("\n\n".join(chapter.paragraphs))
                     elapsed = time.perf_counter() - start
                     tok_per_sec = completed_tokens / elapsed if elapsed else 0.0

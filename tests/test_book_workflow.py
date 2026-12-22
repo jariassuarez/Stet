@@ -842,3 +842,43 @@ def test_glossary_without_saved_entries_shows_unconfirmed_names_locally(tmp_path
             assert not LearnedGlossary(path, "correction", "English").path.exists()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_reedit_button_keeps_last_accepted_text_and_refreshes_review(tmp_path, accepted):
+    from textual.widgets import DataTable, Static
+
+    path = make_book(tmp_path, "<p>The train arrived late.</p>")
+    first = ["Le train est arrivé en retard."]
+    second = ["Le train est arrivé tard."] if accepted else [""]
+    model = Model([first, second, second, second])
+    state = SessionState.from_config(
+        load_config(mode="translation", target_language="French"),
+        input_path=path,
+        output_dir=tmp_path / "out",
+        fidelity=False,
+    )
+
+    async def scenario():
+        app = StetApp(state, client_factory=lambda *a, **k: model)
+        async with app.run_test(size=(80, 35)) as pilot:
+            app.action_start_run()
+            await app.workers.wait_for_complete()
+            table = app.query_one("#chapters", DataTable)
+            await pilot.click(table, offset=(7, 1), times=2)
+            await pilot.pause()
+            assert app.screen.query("#reedit-btn")
+            assert app.screen.query_one("#commit-btn").region.right <= 80
+            await pilot.click("#reedit-btn")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            expected = second if accepted else first
+            assert model.requests == (2 if accepted else 4)
+            assert paragraphs(tmp_path / "out" / path.name) == expected
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert str(app.screen.query_one("#edited-0", Static).render()) == expected[0]
+            assert model.requests == (2 if accepted else 4)
+
+    asyncio.run(scenario())

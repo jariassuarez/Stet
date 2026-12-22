@@ -1425,3 +1425,66 @@ def test_command_history_restores_draft_and_leaves_table_navigation_alone(tmp_pa
             assert prompt.value == "/workers 2"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_reedit_accepted_chapter_during_run_or_after_cancel(tmp_path, minimal_epub_path, cancel_first):
+    import threading
+
+    from textual.widgets import DataTable
+
+    from stet.epub import EpubParser
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    waiting, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Editor(_FakeLLMClient):
+        def correct(self, text):
+            calls.append(text)
+            if len(calls) == 2:
+                waiting.set()
+                assert release.wait(10)
+            return [p + ("!" if len(calls) == 3 else ".") for p in text.split("\n\n")]
+
+    async def scenario():
+        state = SessionState.from_config(
+            load_config(max_workers=1),
+            input_path=Path(minimal_epub_path),
+            output_dir=tmp_path / "out",
+            opinion=False,
+            fidelity=False,
+        )
+        app = StetApp(state, client_factory=Editor)
+        async with app.run_test(size=(140, 50)) as pilot:
+            app.action_start_run()
+            try:
+                assert await asyncio.to_thread(waiting.wait, 5)
+                if cancel_first:
+                    await pilot.press("ctrl+x")
+                    release.set()
+                    await app.workers.wait_for_complete()
+                table = app.query_one("#chapters", DataTable)
+                await pilot.click(table, offset=(7, 1), times=2)
+                await pilot.pause()
+                assert app.screen.query("#reedit-btn")
+                await pilot.click("#reedit-btn")
+                await pilot.pause()
+                if not cancel_first:
+                    assert len(calls) == 2
+            finally:
+                release.set()
+                await app.workers.wait_for_complete()
+            assert len(calls) == 3 and calls[0] == calls[2]
+            if cancel_first:
+                app.action_start_run()
+                await app.workers.wait_for_complete()
+                assert len(calls) == 4
+            chapters = EpubParser().parse(str(tmp_path / "out" / "minimal.epub")).chapters
+            assert chapters[0].paragraphs[0].endswith("!")
+            assert chapters[1].paragraphs[0].endswith(".")
+            assert app._chapter_reviews[0].edited[0] == chapters[0].paragraphs[0]
+            assert len(app._last_report.chapters) == 2
+
+    asyncio.run(scenario())

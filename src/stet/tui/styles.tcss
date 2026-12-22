@@ -198,6 +198,11 @@ ModalScreen {
     height: 92%;
 }
 
+.review-card .modal-actions > Button {
+    min-width: 8;
+    width: auto;
+}
+
 #review-verdicts {
     height: auto;
     padding: 0 1;

@@ -31,7 +31,7 @@ The console supports keyboard shortcuts and `/` slash commands.
 - `Ctrl+B` or `/book [path]` — Select an EPUB, chapter range, output directory, and `--no-copy` update mode.
 - `Ctrl+K` or `/model [name]` — Configure provider base URLs, masked API keys, models (with automatic `/models` fetching and **Apply to all**), and per-role temperatures.
 - `Ctrl+O` or `/options` — Choose correction or translation, language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
-- `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics. Yellow rows are in progress. Green rows are finished. Check the status for the outcome. Double-click a running or finished chapter to inspect the text while the rest of the book continues.
+- `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics. Yellow rows are in progress. Green rows are finished. Check the status for the outcome. Double-click a running or finished chapter to inspect the text while the rest of the book continues. Select **Re-edit** on a completed chapter to request a replacement.
 - `Ctrl+X` or `/cancel` — Cancel the run and keep the chapters already saved.
 - `/mode <correction|translation>`, `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/skip [N ...|clear]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
 

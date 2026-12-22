@@ -4,6 +4,7 @@ import difflib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from rich.markup import escape as escape_markup
 from rich.text import Text
@@ -52,16 +53,19 @@ class LiveChapter:
     values: dict[int, str] = field(default_factory=dict)
 
 
-class LiveChapterModal(ModalScreen[None]):
+class LiveChapterModal(ModalScreen[bool]):
     """Read-only view that keeps the reader's scroll position as results arrive."""
 
     BINDINGS = [("escape", "close", "Close")]
 
-    def __init__(self, index: int, originals: tuple[str, ...], progress: LiveChapter) -> None:
+    def __init__(
+        self, index: int, originals: tuple[str, ...], progress: LiveChapter, *, can_reedit: bool = False
+    ) -> None:
         super().__init__()
         self.index = index
         self._originals = originals
         self.progress = progress
+        self._can_reedit = can_reedit
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-card review-card"):
@@ -78,6 +82,7 @@ class LiveChapterModal(ModalScreen[None]):
                             yield Static(original, markup=False, id=f"original-{i}", classes="para-left")
                             yield Static(markup=False, id=f"edited-{i}", classes="para-right")
             with Horizontal(classes="modal-actions"):
+                yield Button("Re-edit", id="reedit-btn")
                 yield Button("Close (Esc)", id="close-btn")
 
     def on_mount(self) -> None:
@@ -87,6 +92,7 @@ class LiveChapterModal(ModalScreen[None]):
     def refresh_progress(self, changed: range | None = None) -> None:
         total = len(self._originals)
         status = self.progress.status
+        self.query_one("#reedit-btn", Button).display = self._can_reedit and status in ("accepted", "kept original")
         if self.progress.stage in ("editing", "re_editing", "reviewing"):
             status += f" · {self.progress.completed}/{total} paragraphs"
         self.query_one("#live-status", Static).update(status)
@@ -98,7 +104,7 @@ class LiveChapterModal(ModalScreen[None]):
         self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.action_close()
+        self.dismiss(event.button.id == "reedit-btn")
 
 
 class DiffPreviewModal(ModalScreen[None]):
@@ -197,7 +203,7 @@ class ParagraphEditModal(ModalScreen[str | None]):
             self.dismiss(self.query_one(TextArea).text.strip())
 
 
-class ParagraphReviewModal(ModalScreen[list[str] | None]):
+class ParagraphReviewModal(ModalScreen[list[str] | Literal["reedit"] | None]):
     """Scrollable side-by-side paragraph diff viewer/reviewer with reviewer & fidelity verdicts."""
 
     BINDINGS = [
@@ -208,9 +214,10 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
         ("f", "next_flagged", "Next flag"),
     ]
 
-    def __init__(self, ctx: ChapterReviewContext) -> None:
+    def __init__(self, ctx: ChapterReviewContext, *, can_reedit: bool = False) -> None:
         super().__init__()
         self._ctx = ctx
+        self._can_reedit = can_reedit
         default_accept = ctx.auto_outcome == "accepted"
         self._accepted: list[bool] = [default_accept for _ in ctx.originals]
         self._edited = list(ctx.edited)
@@ -261,6 +268,8 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
                             yield Static(right, id=f"edited-{idx}", classes="para-right")
             yield Static(self._status_markup(), id="review-status")
             with Horizontal(classes="modal-actions"):
+                if self._can_reedit:
+                    yield Button("Re-edit", id="reedit-btn")
                 yield Button("Accept all (A)", id="accept-all-btn")
                 yield Button("Keep all (K)", id="keep-all-btn")
                 yield Button("Back (Esc)", id="cancel-btn")
@@ -385,7 +394,9 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
             self._accepted[idx] = not self._accepted[idx]
             self._sync_toggles()
             return
-        if btn_id == "accept-all-btn":
+        if btn_id == "reedit-btn":
+            self.dismiss("reedit")
+        elif btn_id == "accept-all-btn":
             self.action_accept_all()
         elif btn_id == "keep-all-btn":
             self.action_keep_all()
