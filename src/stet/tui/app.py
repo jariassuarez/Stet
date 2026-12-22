@@ -70,6 +70,8 @@ class StetApp(App[int]):
         self._cancel_event: threading.Event | None = None
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
+        self._active_chapters: set[int] = set()
+        self._chapter_results: dict[int, tuple[str, str]] = {}
         self._last_report: RunReport | None = None
         self._last_book: Book | None = None
         self._chapter_reviews: dict[int, ChapterReviewContext] = {}
@@ -85,7 +87,7 @@ class StetApp(App[int]):
         with Horizontal(id="workspace"):
             with Vertical(id="chapters-pane"):
                 yield Static("Chapters", classes="pane-title")
-                yield DataTable(id="chapters", cursor_type="row")
+                yield DataTable(id="chapters", cursor_type="row", cursor_foreground_priority="renderable")
             with Vertical(id="log-pane"):
                 yield Static("Console", classes="pane-title")
                 yield RichLog(id="log", highlight=False, markup=True, wrap=True)
@@ -167,8 +169,29 @@ class StetApp(App[int]):
         for idx in range(self.state.initial, min(stop, len(self.state.chapter_paths))):
             key = str(idx)
             self._row_keys[idx] = key
-            status = "excluded" if idx in self.state.excluded else "ready"
-            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), status, "-", key=key)
+            if idx in self._chapter_results and idx not in self.state.excluded:
+                cells = self._chapter_cells(idx, *self._chapter_results[idx], color="green")
+            else:
+                cells = self._chapter_cells(idx, "excluded" if idx in self.state.excluded else "ready")
+            table.add_row(*cells, key=key)
+
+    def _chapter_cells(self, index: int, status: str, attempt: str = "-", color: str = "") -> tuple[Text, ...]:
+        values = (f"{index:02d}", self.state.chapter_titles[index], status, attempt)
+        return tuple(Text(value, style=color) for value in values)
+
+    def _set_chapter_row(self, index: int, status: str, attempt: str = "-", *, done: bool = False) -> None:
+        if done:
+            self._active_chapters.discard(index)
+            self._chapter_results[index] = (status, attempt)
+        else:
+            self._active_chapters.add(index)
+        if index not in self._row_keys:
+            return
+        table = self.query_one("#chapters", DataTable)
+        color = "green" if done else "yellow"
+        cells = self._chapter_cells(index, status, attempt, color)
+        for column, cell in zip(("idx", "chapter", "status", "attempt"), cells, strict=True):
+            table.update_cell(self._row_keys[index], column, cell, update_width=column == "status")
 
     def _modal_is_open(self) -> bool:
         return len(self.screen_stack) > 1
@@ -329,6 +352,8 @@ class StetApp(App[int]):
             self.call_from_thread(self._write_log, msg)
 
     def _populate_for_run(self, selected: Sequence[int]) -> None:
+        self._active_chapters.clear()
+        self._chapter_results.clear()
         table = self.query_one("#chapters", DataTable)
         table.clear()
         self._row_keys.clear()
@@ -336,7 +361,7 @@ class StetApp(App[int]):
         for idx in selected:
             key = str(idx)
             self._row_keys[idx] = key
-            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), "queued", "-", key=key)
+            table.add_row(*self._chapter_cells(idx, "queued"), key=key)
         progress = self.query_one("#progress", ProgressBar)
         progress.update(total=max(len(selected), 1), progress=0)
         self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
@@ -348,6 +373,8 @@ class StetApp(App[int]):
 
     def reset_run_state(self) -> None:
         """Forget all per-book run state after the selected book changes."""
+        self._active_chapters.clear()
+        self._chapter_results.clear()
         self._last_book = None
         self._chapter_reviews.clear()
         self._committed_chapters.clear()
@@ -504,9 +531,8 @@ class StetApp(App[int]):
             self.call_from_thread(self._on_run_finished, format_worker_error("Model request", exc))
 
     def _handle_pipeline_event(self, event: PipelineEvent) -> None:
-        table = self.query_one("#chapters", DataTable)
+        done = event.stage in ("accepted", "kept_original", "skipped")
         if event.chapter_index is not None and event.chapter_index in self._row_keys:
-            row_key = self._row_keys[event.chapter_index]
             stage_labels = {
                 "editing": "editing...",
                 "reviewing": "reviewing...",
@@ -521,9 +547,8 @@ class StetApp(App[int]):
                 if event.chapter_index in self._committed_chapters and event.message == "resumed from checkpoint"
                 else stage_labels.get(event.stage, event.stage)
             )
-            table.update_cell(row_key, "status", label)
-            table.update_cell(row_key, "attempt", str(event.attempt) if event.attempt else "-")
-        if event.stage in ("accepted", "kept_original", "skipped"):
+            self._set_chapter_row(event.chapter_index, label, str(event.attempt or "-"), done=done)
+        if done:
             self.query_one("#progress", ProgressBar).update(progress=event.completed)
             self.query_one("#metrics", Static).update(
                 f"{event.completed}/{event.total} chapters · {event.elapsed:.1f}s · {event.tokens_per_sec:.0f} tok/s"
@@ -537,6 +562,9 @@ class StetApp(App[int]):
 
     def _on_run_finished(self, summary: str) -> None:
         self._pipeline_running = False
+        if self._active_chapters:
+            self._active_chapters.clear()
+            self._populate_chapter_table()
         self._cancel_event = None
         self._pending_batch.clear()
         self._batch_continue_event = None
@@ -610,12 +638,12 @@ class StetApp(App[int]):
         self._pipeline_running = False
         self._cancel_event = None
         self._chapter_reviews.pop(index, None)
-        if index in self._row_keys:
-            self.query_one("#chapters", DataTable).update_cell(self._row_keys[index], "status", "retried")
+        self._set_chapter_row(index, "retried", done=True)
         self._write_log(f"[bold green]Updated chapter {index:02d} in {escape_markup(str(dest))}[/]")
 
     def _start_retry_chapter(self, index: int, feedback: str) -> None:
         self._pipeline_running = True
+        self._set_chapter_row(index, "retrying...")
         self._cancel_event = threading.Event()
         self._retry_chapter_worker(index, feedback, self.state.snapshot(), self._cancel_event)
 
@@ -836,12 +864,11 @@ class StetApp(App[int]):
             target_language=self.state.target_language if self.state.update_language else None,
         )
         self._fresh_commit_pending = False
-        table = self.query_one("#chapters", DataTable)
         for idx in indices:
             self._committed_chapters.add(idx)
             self._pending_batch.discard(idx)
-            if idx in self._row_keys:
-                table.update_cell(self._row_keys[idx], "status", "committed")
+            _, attempt = self._chapter_results.get(idx, ("", "-"))
+            self._set_chapter_row(idx, "committed", attempt, done=True)
         self._write_log(f"[bold green]Committed {label} to {escape_markup(str(dest))}[/]")
         if self._batch_continue_event is not None and not self._pending_batch:
             self._batch_continue_event.set()
@@ -861,6 +888,7 @@ class StetApp(App[int]):
 
     def _start_single_chapter_review(self, index: int) -> None:
         self._pipeline_running = True
+        self._set_chapter_row(index, "reviewing...")
         self._cancel_event = threading.Event()
         self._single_chapter_review_worker(index, self.state.snapshot(), self._cancel_event)
 
@@ -883,6 +911,7 @@ class StetApp(App[int]):
 
     def _finish_single_chapter_review(self, book: Book, index: int, ctx: ChapterReviewContext) -> None:
         self._pipeline_running = False
+        self._set_chapter_row(index, "reviewed", done=True)
         self._cancel_event = None
         if self._last_book is not None and self._last_book.source_epub == book.source_epub:
             self._last_book.chapters[index].corrected = list(book.chapters[index].corrected)

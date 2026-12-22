@@ -1176,3 +1176,47 @@ def test_paragraph_review_filters_changes_and_jumps_to_flags():
             assert result == [["Same", "Edited", "My wording"]]
 
     asyncio.run(scenario())
+
+
+def test_chapter_row_colors_follow_progress(tmp_path, minimal_epub_path):
+    from textual.widgets import DataTable
+
+    from stet.pipeline import PipelineEvent
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(180, 48)) as pilot:
+            table = app.query_one("#chapters", DataTable)
+
+            def colors(index):
+                return {getattr(cell, "style", "") for cell in table.get_row(str(index))}
+
+            app._populate_for_run([0, 1])
+            assert colors(1) == {""}
+            await pilot.pause()
+            for stage in ("editing", "reviewing", "fidelity", "re_editing"):
+                app._handle_pipeline_event(PipelineEvent(stage, chapter_index=0, attempt=2))
+                assert colors(0) == {"yellow"}
+                assert str(table.get_cell("0", "attempt")) == "2"
+            app._handle_pipeline_event(PipelineEvent("editing", chapter_index=1))
+            for stage in ("accepted", "skipped", "kept_original"):
+                app._handle_pipeline_event(PipelineEvent(stage, chapter_index=0, completed=1, total=2))
+                assert colors(0) == {"green"}
+                assert colors(1) == {"yellow"}
+            await pilot.pause()
+            assert "kept original" in table.render_line(1).text
+            for line, color in ((1, "green"), (2, "yellow")):
+                assert {part.style.color.name for part in table.render_line(line) if part.text.strip()} == {color}
+            app._on_run_finished("cancelled")
+            assert colors(1) == {""}
+            app._refresh_ui()
+            assert colors(0) == {"green"}
+            assert str(table.get_cell("0", "status")) == "kept original"
+            app.reset_run_state()
+            app._refresh_ui()
+            assert colors(0) == {""}
+
+    asyncio.run(scenario())
