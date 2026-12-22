@@ -26,7 +26,7 @@ from stet.glossary import LearnedGlossary
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
-from stet.report import RunReport
+from stet.report import DecisionLog, RunReport
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ParagraphProgress, ReviewService
 from stet.tui.clients import ClientFactory, format_worker_error, open_editor_client, open_role_clients
@@ -508,6 +508,8 @@ class StetApp(App[int]):
 
             chunk_limit = snap.max_chunk_tokens or None
             checkpoint_settings = _checkpoint_settings(snap)
+            decisions_log = DecisionLog(destination, book, snap.mode, snap.target_language)
+            self.call_from_thread(self._write_log, f"Decision log: {escape_markup(decisions_log.path.name)}")
             review_checkpoint = None
             if snap.resume and snap.manual_review:
                 review_checkpoint = CheckpointStore.load(
@@ -583,6 +585,7 @@ class StetApp(App[int]):
                     target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=snap.manual_review,
                     publish_incrementally=not snap.manual_review,
+                    decision_log=decisions_log,
                     reedit_requests=self._reedit_requests,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt, cancel_event),
                     on_chapter_ready=lambda ctx: self.call_from_thread(self._store_chapter_review, ctx),
@@ -608,10 +611,12 @@ class StetApp(App[int]):
                     "to inspect side-by-side diffs & verdicts, or run [bold]/commit[/] to save all.",
                 )
             else:
+                warning = report.translation_warning() if report and snap.mode == "translation" else ""
                 self.call_from_thread(
                     self._on_run_finished,
                     f"[bold green]Saved {escape_markup(str(destination))}[/]{usage_suffix} "
-                    "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
+                    "[dim](double-click any chapter to inspect diffs & verdicts)[/]"
+                    + (f"\n[bold yellow]{warning}[/] Use /retry N to try a row again." if warning else ""),
                     True,
                 )
         except PipelineCancelledError:
@@ -631,6 +636,12 @@ class StetApp(App[int]):
                 return
             if self._last_book is None:
                 self._last_book = single_book
+        if event.stage == "attempt_rejected" and event.chapter_index is not None:
+            self._write_log(
+                f"[yellow]Chapter {event.chapter_index:02d} attempt {event.attempt}/3 rejected[/] — "
+                f"{escape_markup(event.reason)}"
+            )
+            return
         done = event.stage in ("accepted", "kept_original", "skipped")
         if event.chapter_index is not None and event.chapter_index in self._row_keys:
             stage_labels = {
@@ -846,6 +857,13 @@ class StetApp(App[int]):
                 target_language=snap.target_language,
                 target_language_metadata=snap.target_language if snap.update_language else None,
                 defer_save=True,
+                decision_log=DecisionLog(
+                    EpubRepository.output_path(book, snap.output_dir),
+                    book,
+                    snap.mode,
+                    snap.target_language,
+                    reedit=feedback is not None,
+                ),
                 on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt, cancel_event, book),
                 on_batch_wait=(lambda _batch: True) if feedback is None else None,
                 cancel_event=cancel_event,
@@ -930,7 +948,8 @@ class StetApp(App[int]):
                 chapter.corrected,
                 intensity=snap.edit_intensity,
                 mode=snap.mode,
-                glossary=(learned.entries if learned else {}) | snap.glossary,
+                glossary=snap.glossary,
+                learned_glossary=learned.entries if learned else None,
                 source_language=chapter.source_language,
                 target_language=snap.target_language,
             )

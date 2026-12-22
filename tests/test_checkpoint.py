@@ -225,3 +225,33 @@ def test_checkpoint_ignores_invalid_xml_in_saved_results(tmp_path):
     store.record(0, ["valid"])
     store.record(1, ["bad\x00text"])
     assert CheckpointStore.load(path, "abc").chapters == {0: ["valid"]}
+
+
+def test_interrupted_translation_retries_fallback_but_reuses_accepted_chapters(tmp_path, mocker, minimal_epub_path):
+    book = Book()
+    book.source_epub = minimal_epub_path
+    book.chapters = [Chapter(["First sentence."]), Chapter(["Second sentence."]), Chapter([])]
+    dest = tmp_path / "out" / "book.epub"
+    repo = mocker.Mock(spec=EpubRepository)
+    repo.output_path.return_value = dest
+    store = CheckpointStore(checkpoint_path(dest), file_sha256(Path(minimal_epub_path)))
+    store.record(0, ["Première phrase."])
+    store.record(1, [])
+    store.record(2, [])
+    editor = mocker.Mock()
+    editor.correct.side_effect = lambda ch: setattr(ch, "corrected", ["Deuxième phrase."])
+    pipeline = BookCorrectionPipeline(
+        editor,
+        mocker.Mock(),
+        repo,
+        mode="translation",
+        target_language="French",
+        opinion=False,
+        fidelity=False,
+        resume=True,
+    )
+    pipeline.run(book)
+    editor.correct.assert_called_once_with(book.chapters[1])
+    assert book.chapters[0].corrected == ["Première phrase."]
+    assert book.chapters[1].corrected == ["Deuxième phrase."]
+    assert pipeline.last_report.skipped_count == 1

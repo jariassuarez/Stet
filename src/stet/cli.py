@@ -20,7 +20,7 @@ from stet.glossary import LearnedGlossary, glossary_path, load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline, style_review_enabled
 from stet.prompts import VALID_INTENSITIES, VALID_MODES
-from stet.report import estimate_book_run, format_run_estimate, validate_report_path, write_report
+from stet.report import DecisionLog, estimate_book_run, format_run_estimate, validate_report_path, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import discover_epubs, select_chapters, stet_version
@@ -319,6 +319,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.no_copy and not destination.is_file():
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
+            decisions = DecisionLog(destination, book, config.mode, config.target_language)
+            logger.info("Decision log: %s", decisions.path)
             manual = (
                 glossary_entries if glossary_entries is not None else load_glossary(glossary_path(book_source)).entries
             )
@@ -414,6 +416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output_dir=output,
                     fresh_copy=not args.no_copy,
                     publish_incrementally=True,
+                    decision_log=decisions,
                     intensity=config.edit_intensity,
                     mode=config.mode,
                     enable_guards=True,
@@ -452,6 +455,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 saved_report = write_report(pipeline.last_report.with_usage(usage), report_target, books=sources)
                 logger.info("Saved report %s", saved_report)
             logger.info("Saved %s", destination)
+            if (
+                config.mode == "translation"
+                and pipeline.last_report is not None
+                and (warning := pipeline.last_report.translation_warning())
+            ):
+                logger.warning("%s", warning)
         return 0
     except OpenAIError as exc:
         # Remote error bodies can contain request data or credentials.

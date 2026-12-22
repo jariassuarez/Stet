@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from stet.config import config_dir
+from stet.epub import language_to_bcp47
 from stet.guards import contains_term
 from stet.prompts import Mode, format_glossary_block
 from stet.utils import atomic_write_text
@@ -144,8 +145,18 @@ class LearnedGlossary:
         self._mode = mode
         self._manual = {term.casefold() for term in manual or {}}
         self.lock = threading.RLock()
-        self._entries = load_glossary(self.path).entries
+        self._french = mode == "translation" and (language_to_bcp47(language) or "").split("-")[0] == "fr"
+        self._entries = {k: self._canonical(v) for k, v in load_glossary(self.path).entries.items()}
         self.revision = 0
+
+    def _canonical(self, target: str) -> str:
+        # A previous sentence can supply an article or contraction, e.g. "au Palais Royal".
+        # Keep capitalized articles that are part of names such as "Le Havre".
+        if self._french:
+            core = re.sub(r"^(?:(?:au|aux|du|des|le|la|les|un|une|de|en|à) |[ld]['’])", "", target)
+            if core and core[0].isupper():
+                return core
+        return target
 
     @property
     def entries(self) -> dict[str, str]:
@@ -154,8 +165,7 @@ class LearnedGlossary:
 
     def relevant(self, text: str) -> dict[str, str]:
         """Only send terms used in this request, even for very long books."""
-        folded = text.casefold()
-        return {k: v for k, v in self.entries.items() if k.casefold() in folded and contains_term(text, k)}
+        return {k: v for k, v in self.entries.items() if k in text and contains_term(text, k, case_sensitive=True)}
 
     def forget(self, source: str | None = None) -> None:
         """Remove one learned spelling or clear the current book and language."""
@@ -173,15 +183,16 @@ class LearnedGlossary:
         with self.lock:
             known = self._manual | {k.casefold() for k in self._entries}
             new: dict[str, str] = {}
-            for source, target in proposed.items():
+            for source, suggested in proposed.items():
+                target = self._canonical(suggested)
                 if source.casefold() in known or not all(_valid_name(v) for v in (source, target)):
                     continue
                 if source.islower() or source.casefold() in _PRONOUNS:
                     continue
                 if self._mode == "correction" and source != target:
                     continue
-                matches = [i for i, p in enumerate(originals) if contains_term(p, source)]
-                if not any(source in originals[i] for i in matches):
+                matches = [i for i, p in enumerate(originals) if contains_term(p, source, case_sensitive=True)]
+                if not matches:
                     continue
                 if source.casefold() != target.casefold() and any(contains_term(originals[i], target) for i in matches):
                     continue

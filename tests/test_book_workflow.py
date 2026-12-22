@@ -875,10 +875,142 @@ def test_reedit_button_keeps_last_accepted_text_and_refreshes_review(tmp_path, a
             expected = second if accepted else first
             assert model.requests == (2 if accepted else 4)
             assert paragraphs(tmp_path / "out" / path.name) == expected
+            if not accepted:
+                history = (tmp_path / "out" / "book.epub.stet.log").read_text()
+                assert "attempt 3/3 re-edit rejected, output unchanged" in history
+                assert "kept_original" not in history
             table.focus()
             await pilot.press("enter")
             await pilot.pause()
             assert str(app.screen.query_one("#edited-0", Static).render()) == expected[0]
             assert model.requests == (2 if accepted else 4)
+
+    asyncio.run(scenario())
+
+
+def test_decision_log_records_every_rejection_before_retry_and_survives_restart(tmp_path):
+    path = make_book(tmp_path, "<p>Chapter 3</p><p>The private train arrived late.</p>")
+    log = tmp_path / "out" / "book.epub.stet.log"
+    target = ["Chapitre 3", "Le train privé est arrivé tard."]
+
+    class ObservedModel(Model):
+        def correct_with_feedback(self, text, feedback):
+            assert log.is_file()
+            assert log.read_text().count("rejected") == len(self.retries) + 1
+            return super().correct_with_feedback(text, feedback)
+
+    model = ObservedModel(
+        [paragraphs(path), target, target],
+        checks=[problem("private model payload", [1]), problem("private model payload", [0])],
+    )
+    output = run(path, model, language="French")
+    assert paragraphs(output) == paragraphs(path)
+    text = log.read_text()
+    assert "row 00" in text and "chapter 3" in text and "translation" in text
+    assert "attempt 1/3 rejected" in text and "untranslated" in text
+    assert "attempt 2/3 rejected" in text and "fidelity" in text and "omission" in text
+    assert "attempt 3/3 rejected" in text and "paragraph 0" in text and "paragraph 1" in text
+    assert "kept_original" in text and "private" not in text and "train" not in text
+    run(path, Model([target]), language="French")
+    assert log.read_text().startswith(text) and "accepted" in log.read_text()[len(text) :]
+
+
+def test_translation_glossary_log_and_console_explain_failure_without_prose(tmp_path):
+    from textual.widgets import RichLog
+
+    path = make_book(tmp_path, "<p>Mira saw the train arrive.</p>")
+    state = SessionState.from_config(
+        load_config(mode="translation", target_language="French"),
+        input_path=path,
+        output_dir=tmp_path / "out",
+        fidelity=False,
+    )
+    state.glossary = {"Mira": "Mirabelle"}
+    model = Model([["Marie vit arriver le train."]] * 3)
+
+    async def scenario():
+        app = StetApp(state, client_factory=lambda *a, **k: model)
+        async with app.run_test(size=(160, 50)) as pilot:
+            app.action_start_run()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            console = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "attempt 3/3 rejected" in console and "manual glossary" in console
+            assert "stet.log" in console
+            assert "Untranslated rows" in console
+            log = (tmp_path / "out" / "book.epub.stet.log").read_text()
+            assert log.count("manual glossary") == 3
+            assert "paragraph 0" in log and "kept_original" in log
+            assert all(word not in log + console for word in ("Mira", "Marie", "Mirabelle", "train"))
+
+    asyncio.run(scenario())
+
+
+def test_translation_repairs_only_glossary_paragraph_and_keeps_good_prose(tmp_path):
+    from stet.glossary import LearnedGlossary
+
+    path = make_book(tmp_path, "<p>The train arrived.</p><p>Mira opened the door.</p><p>The train stopped.</p>")
+    names = LearnedGlossary(path, "translation", "French")
+    names.learn(["Mira."], ["Mira."], {"Mira": "Mira"})
+    first = ["Le train est arrivé.", "Elle a ouvert la porte.", "Le train s'est arrêté."]
+    model = Model([first, ["Mira a ouvert la porte."]])
+    output = run(path, model, language="French")
+    assert paragraphs(output) == [first[0], "Mira a ouvert la porte.", first[2]]
+    assert len(model.retries) == 1
+    text, note = model.retries[0]
+    assert text.endswith("Mira opened the door.") and "The train stopped." not in text
+    assert "Paragraph 0" in note and "Mira" in note
+    log = (output.parent / "book.epub.stet.log").read_text()
+    assert "learned glossary" in log and "paragraph 1" in log and "accepted" in log
+    assert "Mira" not in log
+
+
+def test_learned_character_does_not_lock_lowercase_words_in_same_chapter(tmp_path):
+    from stet.glossary import LearnedGlossary
+
+    path = make_book(tmp_path, "<p>Rose was waiting outside.</p><p>She found a rose in the garden.</p>")
+    names = LearnedGlossary(path, "translation", "Spanish")
+    names.learn(["Rose came home."], ["Rose llegó a casa."], {"Rose": "Rose"})
+    target = ["Rose esperaba afuera.", "Encontró una rosa en el jardín."]
+    model = Model([target] * 3)
+    output = run(path, model)
+    assert paragraphs(output) == target
+    assert not model.retries
+    assert names.relevant("She found a rose.") == {}
+    assert names.relevant("Rose found a rose.") == {"Rose": "Rose"}
+
+
+def test_glossary_log_preserved_after_cancel(tmp_path):
+    from textual.widgets import RichLog
+
+    path = make_book(tmp_path, "<p>The train arrived.</p>")
+    state = SessionState.from_config(
+        load_config(mode="translation", target_language="French"),
+        input_path=path,
+        output_dir=tmp_path / "out",
+        fidelity=False,
+    )
+    waiting, release = threading.Event(), threading.Event()
+
+    class Editor(Model):
+        def correct_with_feedback(self, text, feedback):
+            waiting.set()
+            assert release.wait(5)
+            return ["Le train est arrivé."]
+
+    async def scenario():
+        app = StetApp(state, client_factory=lambda *a, **k: Editor([["The train arrived."]]))
+        async with app.run_test(size=(160, 50)) as pilot:
+            app.action_start_run()
+            try:
+                assert await asyncio.to_thread(waiting.wait, 4)
+                await pilot.press("ctrl+x")
+            finally:
+                release.set()
+                await app.workers.wait_for_complete()
+            assert "untranslated" in "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            text = (tmp_path / "out" / "book.epub.stet.log").read_text()
+            assert "attempt 1/3 rejected" in text and "untranslated" in text
+            assert "train" not in text and "accepted" not in text
 
     asyncio.run(scenario())

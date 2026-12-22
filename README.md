@@ -99,6 +99,10 @@ Correction enables style review and fidelity by default. Translation skips style
 
 In translation mode, Stet checks for copied prose and missing link or ruby labels before the fidelity check. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.
 
+**Why did Stet keep the original?** Open the decision log beside the output EPUB. For `output/book.epub`, follow it with `tail -f output/book.epub.stet.log`. Stet appends the reason for each rejected attempt, the affected paragraph when available, and the final outcome. The log survives cancellation and omits prose and model replies. Rows and paragraph indices start at zero.
+
+An automatic translation lists untranslated rows at the end. Use `/retry N` for one row or double-click it and select **Re-edit**. Resuming an interrupted automatic translation with matching settings retries retained originals and reuses accepted chapters.
+
 The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. Automatic runs update the output EPUB after each accepted chapter. You can open the book before the run finishes. If your reader caches the file, reopen it to see newer chapters. A cancellation or failure preserves the last successful update. Run again with the same settings to resume from the checkpoint. Manual review still waits for you to commit your choices.
 
 ## Configuration
@@ -125,7 +129,7 @@ Stet resolves settings with the following precedence: **CLI flags > Process envi
 | Output EPUB must be separate | Use an output directory that keeps the generated file separate from the source. |
 | Model request fails | Check the base URL, key, and exact loaded model name. Confirm that the server supports structured JSON Schema output. |
 | A model reaches its context limit | Use a model with a larger context window. Reduce `--max-chunk-tokens` to fit the source and result into the context window. |
-| Stet keeps the original text | Check the logs for rejected edits or use a model that can preserve paragraph count and satisfy the enabled checks. |
+| Stet keeps the original text | Check the adjacent `.epub.stet.log` for each rejection. For a glossary mismatch, inspect `/glossary` before using `/retry N`. |
 | Output EPUB is missing in `--no-copy` mode | Run once without `--no-copy` to create the output EPUB. |
 
 Stet is intended for unencrypted, text-based EPUBs. It edits prose inside existing markup. It has no OCR, DRM support, document-level reflow, full EPUB conformance validation, or guarantee that a model catches every change in meaning. Avoid simultaneous runs against the same output file.
