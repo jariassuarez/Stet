@@ -67,7 +67,7 @@ The chapter list uses EPUB navigation titles where available and filenames other
 
 During a run, double-click an active or completed chapter, or select its row and press `Enter`. The read-only viewer shows the original beside the current result. The editor fills in each chunk when the model responds. Review advances paragraph by paragraph. The viewer stays open as the chapter moves through checks, retries and acceptance. Press `Esc` to return to the table. The Console pane records each chapter’s stages and outcome, even if other chapters finish first.
 
-Automatic runs save each accepted chapter before marking it accepted. Double-click an accepted chapter or one marked `kept original` and choose **Re-edit** to try again from the source. During an automatic run, the next available worker takes the request before queued chapters. An idle console starts it immediately. Only an accepted replacement changes the output. Use `/retry N "feedback"` for custom instructions. In manual mode, wait for the review pause and open the row again to make changes.
+Automatic runs save each accepted chapter before marking it accepted. Double-click a row marked `accepted`, `translation failed` or `kept original` and choose **Re-edit** to try again from the source. During an automatic run, the next available worker takes the request before queued chapters. An idle console starts it immediately. Only an accepted replacement changes the output. Use `/retry N "feedback"` for custom instructions. In manual mode, wait for the review pause and open the row again to make changes.
 
 In the review screen, press `c` to toggle changed-only view and `f` to cycle through fidelity flags. **Edit** lets you type your own wording. Choose **Commit chapter** to publish your choices. To resume a paused review, open the same source with the same output, chapter selection, and editing settings, enable manual review, and run again. Changes typed in an open dialog become durable when you commit the chapter.
 
@@ -96,11 +96,11 @@ All runs automatically preserve numbers, enforce locked glossary terms, chunk lo
 
 Correction randomizes style-review A/B order. Translation bypasses style review, including on retries and in manual mode. Switching back to correction restores the previous preference. Fidelity remains independently configurable.
 
-## Diagnosing a retained original
+## Diagnosing a failed attempt
 
 Each rejection appears in the console and in the log beside the output EPUB. For example, `row 04 chapter 3 attempt 1/3 rejected — guard — learned glossary required form missing — paragraph 46` means the first attempt failed the automatic glossary check. Rows and paragraphs start at zero. The chapter number, when available, comes from the book. Use the row number in commands.
 
-For a missing name, inspect `/glossary` and correct the entry if necessary. Stet retries the affected translation paragraph in context and checks the chapter again. After three rejected attempts, the automatic run lists the rows still in the source language. Use `/retry 4` while idle or open the row and choose **Re-edit**. A failed replacement leaves the previous output intact. Resuming an interrupted automatic translation retries retained source chapters with matching settings.
+For a missing name, inspect `/glossary` and correct the entry if necessary. Stet retries each affected paragraph in context, then checks the chapter again. Failed translations appear in red. In a new partial EPUB these rows display a retry notice. If no translations pass, no new EPUB is published. An incomplete run lists the failed rows. Use `/retry 4` while idle or open the row and choose **Re-edit**. A failed replacement leaves the previous output intact. A matching automatic resume reuses accepted chapters and retries failed rows. Correction can still keep the original.
 
 ## Book glossary
 

@@ -12,7 +12,7 @@ from types import TracebackType
 from typing import Literal, Protocol, Self, TypedDict, runtime_checkable
 from urllib.parse import urlsplit
 
-from openai import APIConnectionError, APIError, OpenAI, RateLimitError
+from openai import APIConnectionError, APIError, LengthFinishReasonError, OpenAI, RateLimitError
 from openai.types.chat import ChatCompletion, ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
@@ -39,10 +39,18 @@ from stet.prompts import (
     format_glossary_block,
     name_discovery_rule,
 )
+from stet.utils import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
 _MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+class OutputLimitError(RuntimeError):
+    """A truncated model response is never usable as a candidate."""
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(f"{operation} reached the output token limit. Try a smaller chunk size.")
 
 
 class RequestCancelledError(Exception):
@@ -186,6 +194,7 @@ class _RequestOptions(TypedDict, total=False):
     temperature: float
     reasoning_effort: Literal["none"]
     logit_bias: dict[str, int]
+    max_tokens: int
 
 
 class OpenAILLMClient:
@@ -286,8 +295,13 @@ class OpenAILLMClient:
             raise RequestCancelledError("LLM request cancelled")
 
     @retry_api_call(max_retries=3)
-    def _request[T: BaseModel](self, system: str, prompt: str, schema: type[T], operation: str) -> T | None:
+    def _request[T: BaseModel](
+        self, system: str, prompt: str, schema: type[T], operation: str, *, editor_limit: int | None = None
+    ) -> T | None:
         self._check_cancelled()
+        options = self._options.copy()
+        if self._local_gemma:
+            options["max_tokens"] = editor_limit or (1536 if schema is GlossaryExtraction else 768)
         logger.debug("Sending %s request (%d characters)", operation, len(prompt))
         try:
             response: ParsedChatCompletion[T] | ChatCompletion
@@ -296,7 +310,7 @@ class OpenAILLMClient:
                     model=self._model,
                     messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
                     response_format=schema,
-                    **self._options,
+                    **options,
                 )
             else:
                 schema_hint = json.dumps(schema.model_json_schema(), separators=(",", ":"))
@@ -307,11 +321,16 @@ class OpenAILLMClient:
                 response = self._client.chat.completions.create(
                     model=self._model,
                     messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
-                    **self._options,
+                    **options,
                 )
+        except LengthFinishReasonError as exc:
+            self._record_usage(exc.completion)
+            raise OutputLimitError(operation) from None
         except ValidationError as exc:
             raise RuntimeError(f"Failed to parse {operation} response") from exc
         self._record_usage(response)
+        if response.choices and getattr(response.choices[0], "finish_reason", None) == "length":
+            raise OutputLimitError(operation)
         return _parse_reply(response, schema, operation)
 
     def _learned_terms(self, text: str) -> str:
@@ -357,9 +376,11 @@ class OpenAILLMClient:
         if previous and (target or fields):
             prompt = format_chunk_with_context([prompt], previous)
         operation = "re-correction" if feedback is not None else "correction"
+        # Allow for language expansion, paragraph keys and names. Exclude read-only context.
+        limit = min(6144, max(512, 2 * estimate_tokens(text) + 256))
         if fields:
             schema = translation_schema(len(fields), names=self._learned is not None)
-            result = self._request(system, prompt, schema, operation)
+            result = self._request(system, prompt, schema, operation, editor_limit=limit)
             if result is None:
                 return []
             values = [getattr(result, key) for key in fields]
@@ -367,8 +388,8 @@ class OpenAILLMClient:
                 return NamedChapter(paragraphs=values, names=getattr(result, "names", []))
             return values
         if self._learned is not None:
-            return self._request(system, prompt, NamedChapter, operation) or []
-        parsed = self._request(system, prompt, CorrectedChapter, operation)
+            return self._request(system, prompt, NamedChapter, operation, editor_limit=limit) or []
+        parsed = self._request(system, prompt, CorrectedChapter, operation, editor_limit=limit)
         return parsed.paragraphs if parsed is not None else []
 
     def _edit(self, text: str, feedback: str | None = None) -> list[str]:

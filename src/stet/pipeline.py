@@ -16,8 +16,8 @@ from typing import Literal
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
 from stet.glossary import LearnedGlossary
-from stet.guards import find_paragraph_guard_issue
-from stet.llm import RequestCancelledError
+from stet.guards import iter_paragraph_guard_issues
+from stet.llm import OutputLimitError, RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 from stet.prompts import EditIntensity, Mode
 from stet.report import ChapterOutcome, ChapterReport, DecisionLog, RunReport
@@ -35,6 +35,7 @@ PipelineStage = Literal[
     "attempt_rejected",
     "accepted",
     "kept_original",
+    "translation_failed",
     "skipped",
     "saving",
     "saved",
@@ -84,7 +85,7 @@ class ChapterReviewContext:
 @dataclass(frozen=True)
 class _EvaluationResult:
     reason: str = ""
-    repair_glossary: bool = False
+    repairs: dict[int, str] | None = None
     feedback: str | None = None
     flagged_paragraphs: list[int] | None = None
     guard_note: str | None = None
@@ -155,6 +156,7 @@ class BookCorrectionPipeline:
         )
         self._reedit_requests = reedit_requests if self._incremental else None
         self._published = False
+        self._pending_notices: set[int] = set()
         self._on_event = on_event
         self._on_chapter_ready = on_chapter_ready
         self._on_batch_wait = on_batch_wait
@@ -167,7 +169,7 @@ class BookCorrectionPipeline:
         if (
             self._decision_log
             and event.chapter_index is not None
-            and event.stage in ("accepted", "kept_original", "skipped", "attempt_rejected")
+            and event.stage in ("accepted", "kept_original", "translation_failed", "skipped", "attempt_rejected")
         ):
             decision: str = "rejected" if event.stage == "attempt_rejected" else event.stage
             if event.message == "resumed from checkpoint":
@@ -216,7 +218,7 @@ class BookCorrectionPipeline:
     def _guard_failure(self, chapter: Chapter, verdict: ReviewVerdict | None = None) -> _EvaluationResult | None:
         if not self._enable_guards:
             return None
-        issue = find_paragraph_guard_issue(
+        issues = iter_paragraph_guard_issues(
             chapter.paragraphs,
             chapter.corrected,
             intensity=self._intensity,
@@ -226,20 +228,36 @@ class BookCorrectionPipeline:
             source_language=chapter.source_language,
             target_language=self._target_language,
         )
-        if issue is None:
-            return None
-        idx, message = issue.paragraph_index, issue.feedback
-        reason = issue.reason
-        if issue.term:
-            origin = "manual" if issue.term in (self._glossary or {}) else "learned"
-            reason = f"{origin} glossary required form missing"
+        repairs: dict[int, str] = {}
+        reasons: list[str] = []
         stage = "post-review guard" if verdict is not None else "guard"
+        for issue in issues:
+            idx, message = issue.paragraph_index, issue.feedback
+            reason = issue.reason
+            if issue.term:
+                origin = "manual" if issue.term in (self._glossary or {}) else "learned"
+                reason = f"{origin} glossary required form missing"
+            if self._mode != "translation" or idx is None or chapter.corrected == chapter.paragraphs:
+                return _EvaluationResult(
+                    reason=f"{stage} — {reason}",
+                    feedback=message,
+                    flagged_paragraphs=[idx] if idx is not None else None,
+                    guard_note=message,
+                    review_verdict=verdict,
+                )
+            if issue.term:
+                message += " Keep the explicit name. Do not replace it with a pronoun."
+            repairs[idx] = f"{repairs[idx]} {message}" if idx in repairs else message
+            reasons.append(f"{reason} — paragraph {idx}")
+        if not repairs:
+            return None
+        feedback = " ".join(repairs.values())
         return _EvaluationResult(
-            reason=f"{stage} — {reason}",
-            repair_glossary=bool(issue.term) and self._mode == "translation",
-            feedback=message,
-            flagged_paragraphs=[idx] if idx is not None else None,
-            guard_note=message,
+            reason=f"{stage} — " + " | ".join(reasons),
+            repairs=repairs,
+            feedback=feedback,
+            flagged_paragraphs=list(repairs),
+            guard_note=feedback,
             review_verdict=verdict,
         )
 
@@ -310,6 +328,30 @@ class BookCorrectionPipeline:
             last_fidelity = self._run_fidelity(chapter, index, 3, total)
         return last_verdict, last_fidelity
 
+    def _edit_candidate(self, chapter: Chapter, evaluation: _EvaluationResult | None) -> None:
+        if evaluation is None or evaluation.feedback is None:
+            self._correction.correct(chapter)
+            return
+        last_fidelity = evaluation.fidelity_check
+        if isinstance(last_fidelity, ChunkedFidelityCheck):
+            self._correction.correct_with_feedback(
+                chapter, evaluation.feedback, feedback_by_start=last_fidelity.feedback_by_start
+            )
+        elif evaluation.repairs:
+            self._correction.correct_with_feedback(
+                chapter,
+                evaluation.feedback,
+                feedback_by_start=evaluation.repairs,
+                flagged_paragraphs=evaluation.flagged_paragraphs,
+                paragraph_only=True,
+            )
+        elif evaluation.flagged_paragraphs:
+            self._correction.correct_with_feedback(
+                chapter, evaluation.feedback, flagged_paragraphs=evaluation.flagged_paragraphs
+            )
+        else:
+            self._correction.correct_with_feedback(chapter, evaluation.feedback)
+
     def _correct_chapter(self, chapter: Chapter, index: int, total: int) -> ReviewDraft:
         self._check_cancelled()
         chapter.corrected = []
@@ -324,15 +366,34 @@ class BookCorrectionPipeline:
                 total=total,
             )
         )
-        self._correction.correct(chapter)
+        evaluation: _EvaluationResult | None = None
         feedback_history: list[str] = []
         last_guard: str | None = None
         last_verdict: ReviewVerdict | None = None
         last_fidelity: FidelityCheck | None = None
         for attempt in range(3):
             learned = self._learned
-            revision = learned.revision if learned else 0
-            evaluation = self._evaluate_attempt(chapter, index, attempt + 1, total)
+            try:
+                self._edit_candidate(chapter, evaluation)
+                revision = learned.revision if learned else 0
+                evaluation = self._evaluate_attempt(chapter, index, attempt + 1, total)
+            except OutputLimitError as exc:
+                if self._mode != "translation":
+                    raise
+                chapter.corrected = []
+                chapter.proposed_names.clear()
+                self._emit(
+                    PipelineEvent(
+                        stage="attempt_rejected", chapter_index=index, attempt=attempt + 1, total=total, reason=str(exc)
+                    )
+                )
+                logger.error("Chapter %d translation failed. %s", index, exc)
+                return ReviewDraft(
+                    outcome="translation_failed",
+                    attempts=attempt + 1,
+                    feedback_history=(*feedback_history, str(exc)),
+                    guard_note=str(exc),
+                )
             if learned and evaluation.feedback is None and not self._defer_save and self._on_chapter_review is None:
                 # Another worker may have settled on a spelling while these checks ran.
                 with learned.lock:
@@ -356,7 +417,7 @@ class BookCorrectionPipeline:
                     fidelity_check=last_fidelity,
                 )
             reason = evaluation.reason
-            if evaluation.flagged_paragraphs:
+            if evaluation.flagged_paragraphs and not evaluation.repairs:
                 reason += " — " + ", ".join(f"paragraph {i}" for i in evaluation.flagged_paragraphs)
             elif isinstance(last_fidelity, ChunkedFidelityCheck):
                 reason += " — affected chunks start at " + ", ".join(map(str, last_fidelity.feedback_by_start))
@@ -380,24 +441,10 @@ class BookCorrectionPipeline:
                         message=evaluation.feedback,
                     )
                 )
-                if isinstance(last_fidelity, ChunkedFidelityCheck):
-                    self._correction.correct_with_feedback(
-                        chapter, evaluation.feedback, feedback_by_start=last_fidelity.feedback_by_start
-                    )
-                elif evaluation.repair_glossary and evaluation.flagged_paragraphs:
-                    self._correction.correct_with_feedback(
-                        chapter,
-                        evaluation.feedback + " Keep the explicit name. Do not replace it with a pronoun.",
-                        flagged_paragraphs=evaluation.flagged_paragraphs,
-                        paragraph_only=True,
-                    )
-                elif evaluation.flagged_paragraphs:
-                    self._correction.correct_with_feedback(
-                        chapter, evaluation.feedback, flagged_paragraphs=evaluation.flagged_paragraphs
-                    )
-                else:
-                    self._correction.correct_with_feedback(chapter, evaluation.feedback)
-        logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
+        if self._mode == "translation":
+            logger.error("Chapter %d translation failed after three attempts. Retry required.", index)
+        else:
+            logger.warning("Keeping original text for chapter %d after three unsuccessful attempts", index)
         last_verdict, last_fidelity = self._populate_missing_verdicts_for_manual_review(
             chapter, index, total, last_verdict, last_fidelity
         )
@@ -405,7 +452,7 @@ class BookCorrectionPipeline:
         chapter.proposed_names.clear()
         chapter.corrected = []
         return ReviewDraft(
-            outcome="kept_original",
+            outcome="translation_failed" if self._mode == "translation" else "kept_original",
             attempts=3,
             feedback_history=tuple(feedback_history),
             candidate=last_candidate,
@@ -593,10 +640,18 @@ class BookCorrectionPipeline:
                     )
                     if self._review_checkpoint is not None:
                         self._review_checkpoint.record_review(index, res)
-                    elif store is not None:
-                        store.record(index, chapter.corrected)
+                    elif res.outcome == "translation_failed":
+                        if self._fresh_copy:
+                            self._pending_notices.add(index)
+                    else:
+                        self._pending_notices.discard(index)
+                        if store is not None:
+                            store.record(index, chapter.corrected)
                     if self._incremental:
-                        self._publish(book, [index])
+                        if res.outcome != "translation_failed":
+                            self._publish(book, [index])
+                        elif self._published and self._pending_notices:
+                            self._publish(book, [])
                     self._record_review_context(book, index, res)
                     if not reediting:
                         completed += 1
@@ -682,11 +737,16 @@ class BookCorrectionPipeline:
     def _publish(self, book: Book, indices: Sequence[int], *, final: bool = False) -> None:
         """Only the coordinator publishes. Subsequent writes build on the last complete EPUB."""
         self._check_cancelled()
-        if self._fresh_copy and not final and not any(book.chapters[i].corrected for i in indices):
+        if (
+            self._fresh_copy
+            and not final
+            and not self._published
+            and not any(book.chapters[i].corrected for i in indices)
+        ):
             # Unedited chapters already have their original bytes in a fresh copy.
             return
         fresh = self._fresh_copy and not self._published
-        if self._bilingual or self._target_language_metadata:
+        if self._bilingual or self._target_language_metadata or self._pending_notices:
             self._repo.replace_chapters(
                 book,
                 indices,
@@ -694,15 +754,18 @@ class BookCorrectionPipeline:
                 fresh_copy=fresh,
                 bilingual=self._bilingual,
                 target_language=self._target_language_metadata,
+                pending_translations=self._pending_notices.copy(),
             )
         else:
             self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=fresh)
+        self._pending_notices.clear()
         self._published = True
 
     def run(self, book: Book, initial: int = 0, final: int = 0, *, excluded: Collection[int] = ()) -> None:
         """Process the selected range using the configured publication policy."""
         indices = select_chapters(len(book.chapters), initial, final, excluded)
         self._published = False
+        self._pending_notices.clear()
         total = len(indices)
         book_name = Path(book.source_epub).name if book.source_epub else "(unnamed book)"
         if not indices:
@@ -763,11 +826,12 @@ class BookCorrectionPipeline:
 
         self._check_cancelled()
         elapsed = time.perf_counter() - start
+        failed = {i for i, report in chapter_reports.items() if report.status == "translation_failed"}
         if not self._defer_save:
-            if not self._published:
+            if not self._published and (not failed or any(r.status == "accepted" for r in chapter_reports.values())):
                 self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
-                self._publish(book, indices, final=True)
-            if store is not None:
+                self._publish(book, [i for i in indices if i not in failed] if failed else indices, final=True)
+            if store is not None and not failed:
                 store.clear(indices)
         total_elapsed = time.perf_counter() - start
         self.last_report = RunReport(
@@ -775,5 +839,5 @@ class BookCorrectionPipeline:
             elapsed_seconds=total_elapsed,
             chapters=tuple(chapter_reports[i] for i in indices if i in chapter_reports),
         )
-        if not self._defer_save:
+        if not self._defer_save and not failed:
             self._emit(PipelineEvent(stage="saved", completed=total, total=total, elapsed=total_elapsed))

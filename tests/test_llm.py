@@ -642,6 +642,7 @@ def test_local_gemma_disables_reasoning_for_all_roles(mocker, structured, mode):
         client.check_fidelity("Hello.", "Bonjour.")
         client.extract_glossary("Hello.")
     assert len(payloads) == 5
+    assert [p.get("max_tokens") for p in payloads] == [512, 512, 768, 768, 1536]
     assert all(p.get("reasoning_effort") == "none" for p in payloads)
     assert all(p.get("logit_bias") == {"98": -100, "100": -100} for p in payloads)
     assert all(("temperature" in p) == structured for p in payloads)
@@ -664,6 +665,7 @@ def test_unrelated_endpoints_keep_request_options(mocker, url, model):
         assert client.correct("OK") == ["OK"]
     assert "reasoning_effort" not in request.call_args.kwargs
     assert "logit_bias" not in request.call_args.kwargs
+    assert "max_tokens" not in request.call_args.kwargs
 
 
 def test_translation_sends_explicit_paragraph_boundaries_excluding_context(mocker):
@@ -828,3 +830,44 @@ def test_malformed_name_does_not_discard_valid_prose_or_other_names():
         assert schema.model_validate({"names": None, **prose}).model_dump() == {"names": [], **prose}
         with pytest.raises(ValueError):
             schema.model_validate({"names": entries})
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_local_gemma_editor_bounds_output_and_rejects_truncation(mocker, structured):
+    import httpx
+    from openai import OpenAI
+
+    payloads = []
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "example",
+                "model": "gemma-4-e4b",
+                "created": 0,
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {"role": "assistant", "content": '{"paragraphs":["private"]}'},
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 6144, "total_tokens": 6194},
+            },
+        )
+
+    def factory(**kwargs):
+        return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+    mocker.patch("stet.llm.OpenAI", factory)
+    with OpenAILLMClient(
+        "http://localhost:1235/v1", "test", "gemma-4-e4b", mode="translation", structured_output=structured
+    ) as client:
+        with pytest.raises(RuntimeError, match="output token limit") as exc:
+            client.correct("abc " * 4000)
+        assert "private" not in str(exc.value)
+        assert len(payloads) == 1 and payloads[0]["max_tokens"] == 6144
+        assert client.usage_snapshot().completion_tokens == 6144
