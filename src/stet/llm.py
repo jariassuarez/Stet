@@ -18,8 +18,16 @@ from pydantic import BaseModel, ValidationError
 
 from stet.chunking import format_chunk_with_context, split_chunk_context
 from stet.config import parse_temperature
+from stet.glossary import LearnedGlossary
 from stet.guards import contains_term
-from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict, translation_schema
+from stet.models import (
+    CorrectedChapter,
+    FidelityCheck,
+    GlossaryExtraction,
+    NamedChapter,
+    ReviewVerdict,
+    translation_schema,
+)
 from stet.prompts import (
     INLINE_TRANSLATION_RULE,
     EditIntensity,
@@ -29,6 +37,7 @@ from stet.prompts import (
     build_glossary_prompt,
     build_review_prompt,
     format_glossary_block,
+    name_discovery_rule,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,7 +91,9 @@ def _retry_after_seconds(exc: APIError) -> float | None:
 class ParagraphEditor(Protocol):
     """Optional editor capability preserving exact EPUB boundaries and read-only context."""
 
-    def edit_paragraphs(self, paragraphs: list[str], previous: list[str], feedback: str | None) -> list[str]: ...
+    def edit_paragraphs(
+        self, paragraphs: list[str], previous: list[str], feedback: str | None
+    ) -> list[str] | NamedChapter: ...
 
 
 class LLMClient(Protocol):
@@ -191,6 +202,7 @@ class OpenAILLMClient:
         intensity: EditIntensity = "balanced",
         mode: Mode = "correction",
         glossary: dict[str, str] | None = None,
+        learned: LearnedGlossary | None = None,
         style_guide: str | None = None,
         structured_output: bool = True,
         cancel_event: threading.Event | None = None,
@@ -214,6 +226,9 @@ class OpenAILLMClient:
         )
         self._review_prompt = build_review_prompt(language=language, mode=mode, style_guide=style_guide)
         self._glossary = {src.strip(): dst for src, dst in (glossary or {}).items()}
+        self._learned = learned
+        if learned is not None:
+            self._editor_prompt += name_discovery_rule(mode)
         self._fidelity_prompt = build_fidelity_prompt(
             language=language, mode=mode, glossary=glossary, style_guide=style_guide
         )
@@ -299,44 +314,67 @@ class OpenAILLMClient:
         self._record_usage(response)
         return _parse_reply(response, schema, operation)
 
-    def edit_paragraphs(self, paragraphs: list[str], previous: list[str], feedback: str | None) -> list[str]:
+    def _learned_terms(self, text: str) -> str:
+        return format_glossary_block(self._learned.relevant(text)) if self._learned is not None else ""
+
+    def edit_paragraphs(
+        self, paragraphs: list[str], previous: list[str], feedback: str | None
+    ) -> list[str] | NamedChapter:
         """Edit a chunk without inferring paragraph boundaries from whitespace inside the book."""
-        system = self._editor_prompt
+        system = self._editor_prompt + self._learned_terms("\n".join(paragraphs))
         instruction = "Edit the following source. Return one entry per editable paragraph in order."
         fields: dict[str, str] = {}
         target = self._translation_target
-        if not target:
+        if target and any("⟦" in paragraph for paragraph in paragraphs):
+            system += INLINE_TRANSLATION_RULE
+        if (
+            self._local_gemma
+            and self._structured_output
+            and len(paragraphs) > 1
+            and (target or self._learned is not None)
+        ):
+            fields = {f"p{i}": value for i, value in enumerate(paragraphs)}
+            action = f"Translate each value into {target}" if target else "Correct each value in its original language"
+            instruction = f"{action}. Preserve every key in the same order."
+            text = json.dumps(fields, ensure_ascii=False)
+        elif not target:
             text = format_chunk_with_context(paragraphs, previous)
+        elif len(paragraphs) <= 1:
+            instruction = f"Translate the source into {target}. Return one entry per editable paragraph in order."
+            text = "".join(paragraphs)
         else:
-            if any("⟦" in paragraph for paragraph in paragraphs):
-                system += INLINE_TRANSLATION_RULE
-            if len(paragraphs) <= 1:
-                instruction = f"Translate the source into {target}. Return one entry per editable paragraph in order."
-                text = "".join(paragraphs)
-            elif self._local_gemma and self._structured_output:
-                fields = {f"p{i}": value for i, value in enumerate(paragraphs)}
-                instruction = f"Translate each value into {target}. Preserve every key in the same order."
-                text = json.dumps(fields, ensure_ascii=False)
-            else:
-                instruction = (
-                    f"Translate this JSON array into {target}. "
-                    f"Return exactly {len(paragraphs)} strings in the same order, one per element."
-                )
-                text = json.dumps(paragraphs, ensure_ascii=False)
+            instruction = (
+                f"Translate this JSON array into {target}. "
+                f"Return exactly {len(paragraphs)} strings in the same order, one per element."
+            )
+            text = json.dumps(paragraphs, ensure_ascii=False)
+        if self._learned is not None:
+            instruction = (
+                "Identify all characters and places, including unchanged proper names, in names. " + instruction
+            )
         note = f"\nEditor feedback (instructions only): {feedback}" if feedback else ""
         prompt = f"{instruction}{note}\n\n=== SOURCE PARAGRAPHS ===\n{text}"
-        if target and previous:
+        if previous and (target or fields):
             prompt = format_chunk_with_context([prompt], previous)
         operation = "re-correction" if feedback is not None else "correction"
         if fields:
-            result = self._request(system, prompt, translation_schema(len(fields)), operation)
-            return [getattr(result, key) for key in fields] if result is not None else []
+            schema = translation_schema(len(fields), names=self._learned is not None)
+            result = self._request(system, prompt, schema, operation)
+            if result is None:
+                return []
+            values = [getattr(result, key) for key in fields]
+            if self._learned is not None:
+                return NamedChapter(paragraphs=values, names=getattr(result, "names", []))
+            return values
+        if self._learned is not None:
+            return self._request(system, prompt, NamedChapter, operation) or []
         parsed = self._request(system, prompt, CorrectedChapter, operation)
         return parsed.paragraphs if parsed is not None else []
 
     def _edit(self, text: str, feedback: str | None = None) -> list[str]:
         previous, paragraphs = split_chunk_context(text)
-        return self.edit_paragraphs(paragraphs, previous, feedback)
+        result = self.edit_paragraphs(paragraphs, previous, feedback)
+        return result.paragraphs if isinstance(result, NamedChapter) else result
 
     def correct(self, text: str) -> list[str]:
         """Send an initial editing request."""
@@ -352,7 +390,8 @@ class OpenAILLMClient:
         terms = {
             src: dst for src, dst in self._glossary.items() if contains_term(text_a, src) or contains_term(text_b, src)
         }
-        parsed = self._request(self._review_prompt + format_glossary_block(terms), prompt, ReviewVerdict, "review")
+        system = self._review_prompt + format_glossary_block(terms) + self._learned_terms(f"{text_a}\n{text_b}")
+        parsed = self._request(system, prompt, ReviewVerdict, "review")
         if parsed is None:
             raise RuntimeError("Review response contained no content")
         return parsed
@@ -360,7 +399,9 @@ class OpenAILLMClient:
     def check_fidelity(self, original: str, corrected: str) -> FidelityCheck:
         """Send a fidelity check request comparing original and corrected text."""
         prompt = f"=== ORIGINAL ===\n\n{original}\n\n=== CORRECTED ===\n\n{corrected}\n\n{self._fidelity_task}"
-        parsed = self._request(self._fidelity_prompt, prompt, FidelityCheck, "fidelity check")
+        parsed = self._request(
+            self._fidelity_prompt + self._learned_terms(original), prompt, FidelityCheck, "fidelity check"
+        )
         if parsed is None:
             raise RuntimeError("Fidelity check response contained no content")
         return parsed

@@ -36,6 +36,7 @@ class ReviewDraft:
     guard_note: str | None = None
     review_verdict: ReviewVerdict | None = None
     fidelity_check: FidelityCheck | None = None
+    proposed_names: dict[str, str] | None = None
 
 
 _REVIEW_DRAFT = TypeAdapter(ReviewDraft)

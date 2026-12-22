@@ -1,9 +1,9 @@
 """Pydantic models for structured LLM responses."""
 
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, OnErrorOmit, create_model
 
 
 class CorrectedChapter(BaseModel):
@@ -12,10 +12,31 @@ class CorrectedChapter(BaseModel):
     paragraphs: list[str]
 
 
+class DiscoveredName(BaseModel):
+    kind: Literal["character", "place"]
+    source: str
+    target: str
+
+
+# Discovery is optional. A malformed suggestion must not invalidate an otherwise usable edit.
+_NameList = Annotated[
+    list[OnErrorOmit[DiscoveredName]],
+    BeforeValidator(lambda value: value if isinstance(value, list) else []),
+]
+
+
+class NamedChapter(BaseModel):
+    names: _NameList = Field(default_factory=list)
+    paragraphs: list[str]
+
+
 @lru_cache(maxsize=32)
-def translation_schema(count: int) -> type[BaseModel]:
+def translation_schema(count: int, *, names: bool = False) -> type[BaseModel]:
     """Reserve one required string for each paragraph, including repeated short lines."""
-    fields: dict[str, Any] = {f"p{i}": (str, ...) for i in range(count)}
+    fields: dict[str, Any] = {}
+    if names:
+        fields["names"] = (_NameList, Field(default_factory=list))
+    fields.update({f"p{i}": (str, ...) for i in range(count)})
     return create_model("Translation", __config__=ConfigDict(extra="forbid"), **fields)
 
 

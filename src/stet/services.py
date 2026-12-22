@@ -8,8 +8,9 @@ from collections.abc import Callable
 
 from stet.chunking import chunk_paragraph_ranges, format_chunk_with_context
 from stet.domain import Chapter
+from stet.guards import contains_term
 from stet.llm import LLMClient, ParagraphEditor, RequestCancelledError
-from stet.models import FidelityCheck, ReviewVerdict
+from stet.models import FidelityCheck, NamedChapter, ReviewVerdict
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,9 @@ class CorrectionService:
             return [(0, len(chapter.paragraphs))]
         return chunk_paragraph_ranges(chapter.paragraphs, max_tokens=self._max_chunk_tokens)
 
-    def _edit_chunk(self, paragraphs: list[str], start: int, end: int, feedback: str | None) -> list[str]:
+    def _edit_chunk(
+        self, paragraphs: list[str], start: int, end: int, feedback: str | None
+    ) -> list[str] | NamedChapter:
         chunk = paragraphs[start:end]
         previous = paragraphs[max(0, start - self._chunk_overlap) : start]
         if isinstance(self._llm, ParagraphEditor):
@@ -127,22 +130,31 @@ class CorrectionService:
         flagged = {i for i in flagged_paragraphs or [] if 0 <= i < len(chapter.paragraphs)}
         aligned = len(chapter.corrected) == len(chapter.paragraphs)
         merged: list[str] = []
+        old_names, chapter.proposed_names = chapter.proposed_names, {}
         for start, end in ranges:
             _raise_if_cancelled(self._cancel_event)
             note = feedback
+            reuse = False
             if feedback_by_start is not None:
-                if aligned and start not in feedback_by_start:
-                    merged.extend(chapter.corrected[start:end])
-                    continue
+                reuse = aligned and start not in feedback_by_start
                 note = feedback_by_start.get(start, feedback)
             elif feedback is not None and len(ranges) > 1:
                 local = sorted(i - start for i in flagged if start <= i < end)
-                if aligned and flagged and not local:
-                    merged.extend(chapter.corrected[start:end])
-                    continue
+                reuse = aligned and bool(flagged) and not local
                 note = _localize_chunk_feedback(feedback, start, end, local)
-            result = self._edit_chunk(chapter.paragraphs, start, end, note)
+            if reuse:
+                merged.extend(chapter.corrected[start:end])
+                source = "\n".join(chapter.paragraphs[start:end])
+                for name, target in old_names.items():
+                    if contains_term(source, name):
+                        chapter.proposed_names.setdefault(name, target)
+                continue
+            response = self._edit_chunk(chapter.paragraphs, start, end, note)
+            result = response.paragraphs if isinstance(response, NamedChapter) else response
             if len(result) == end - start:
+                if isinstance(response, NamedChapter):
+                    for entry in response.names:
+                        chapter.proposed_names[entry.source.strip()] = entry.target.strip()
                 if self._on_progress is not None:
                     self._on_progress(chapter, start, tuple(result))
             elif len(ranges) > 1:

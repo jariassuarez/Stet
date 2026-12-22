@@ -390,3 +390,22 @@ def test_progress_reports_aligned_chunks_and_review_choices_without_partial_publ
     model.correct.side_effect = [["misaligned"]]
     CorrectionService(model, on_progress=capture).correct(chapter)
     assert not updates
+
+
+def test_retry_replaces_only_the_reedited_chunks_name_proposals():
+    from stet.models import DiscoveredName, NamedChapter
+
+    class Editor:
+        def edit_paragraphs(self, paragraphs, previous, feedback):
+            name = paragraphs[0].split()[0]
+            proposals = [] if feedback else [DiscoveredName(kind="character", source=name, target=name)]
+            return NamedChapter(paragraphs=paragraphs, names=proposals)
+
+    service = CorrectionService(Editor(), max_chunk_tokens=1)
+    chapter = Chapter(["Mira walked home.", "Clara walked home."])
+    service.correct(chapter)
+    assert chapter.proposed_names == {"Mira": "Mira", "Clara": "Clara"}
+    service.correct_with_feedback(chapter, "Retry", flagged_paragraphs=[1])
+    assert chapter.proposed_names == {"Mira": "Mira"}
+    service.correct_with_feedback(chapter, "Retry")
+    assert chapter.proposed_names == {}

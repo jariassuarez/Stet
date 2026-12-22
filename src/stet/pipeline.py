@@ -3,14 +3,19 @@
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Sequence
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Literal
 
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
+from stet.glossary import LearnedGlossary
 from stet.guards import find_paragraph_guard_issue
 from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
@@ -34,6 +39,11 @@ PipelineStage = Literal[
     "saved",
     "cancelled",
 ]
+
+
+def style_review_enabled(mode: Mode, opinion: bool) -> bool:
+    """Only compare alternatives written in the same language during correction."""
+    return mode == "correction" and opinion
 
 
 class PipelineCancelledError(RequestCancelledError):
@@ -96,6 +106,7 @@ class BookCorrectionPipeline:
         mode: Mode = "correction",
         enable_guards: bool = False,
         glossary: dict[str, str] | None = None,
+        learned: LearnedGlossary | None = None,
         resume: bool = False,
         settings_hash: str = "",
         review_checkpoint: CheckpointStore | None = None,
@@ -104,6 +115,7 @@ class BookCorrectionPipeline:
         target_language: str = "",
         defer_save: bool = False,
         publish_incrementally: bool = False,
+        reedit_requests: SimpleQueue[int] | None = None,
         on_event: Callable[[PipelineEvent], None] | None = None,
         on_chapter_ready: Callable[[ChapterReviewContext], None] | None = None,
         on_batch_wait: Callable[[list[int]], bool] | None = None,
@@ -116,7 +128,7 @@ class BookCorrectionPipeline:
         self._review = review_service
         self._repo = repository
         self._max_workers = max_workers
-        self._opinion = opinion
+        self._opinion = style_review_enabled(mode, opinion)
         self._fidelity = fidelity
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
@@ -124,6 +136,7 @@ class BookCorrectionPipeline:
         self._mode = mode
         self._enable_guards = enable_guards
         self._glossary = glossary
+        self._learned = learned
         self._resume = resume
         self._settings_hash = settings_hash
         self._review_checkpoint = review_checkpoint
@@ -134,6 +147,7 @@ class BookCorrectionPipeline:
         self._incremental = (
             publish_incrementally and not defer_save and on_chapter_review is None and on_batch_wait is None
         )
+        self._reedit_requests = reedit_requests if self._incremental else None
         self._published = False
         self._on_event = on_event
         self._on_chapter_ready = on_chapter_ready
@@ -185,11 +199,14 @@ class BookCorrectionPipeline:
     def _guard_failure(self, chapter: Chapter, verdict: ReviewVerdict | None = None) -> _EvaluationResult | None:
         if not self._enable_guards:
             return None
+        terms = self._glossary
+        if self._learned is not None:
+            terms = self._learned.relevant("\n".join(chapter.paragraphs)) | (terms or {})
         issue = find_paragraph_guard_issue(
             chapter.paragraphs,
             chapter.corrected,
             intensity=self._intensity,
-            glossary=self._glossary,
+            glossary=terms,
             mode=self._mode,
             source_language=chapter.source_language,
             target_language=self._target_language,
@@ -221,8 +238,8 @@ class BookCorrectionPipeline:
         verdict: ReviewVerdict | None = None
         if self._opinion:
             verdict = self._run_review(chapter, index, attempt, total)
-            # Review can reinstate untranslated prose or an original that violates the glossary.
-            if (self._glossary or self._mode == "translation") and (failure := self._guard_failure(chapter, verdict)):
+            # Review can reinstate an original that violates the glossary.
+            if (self._glossary or self._learned) and (failure := self._guard_failure(chapter, verdict)):
                 return failure
 
         fidelity: FidelityCheck | None = None
@@ -283,7 +300,17 @@ class BookCorrectionPipeline:
         last_verdict: ReviewVerdict | None = None
         last_fidelity: FidelityCheck | None = None
         for attempt in range(3):
+            learned = self._learned
+            revision = learned.revision if learned else 0
             evaluation = self._evaluate_attempt(chapter, index, attempt + 1, total)
+            if learned and evaluation.feedback is None and not self._defer_save and self._on_chapter_review is None:
+                # Another worker may have settled on a spelling while these checks ran.
+                with learned.lock:
+                    self._check_cancelled()
+                    if learned.revision != revision:
+                        evaluation = self._guard_failure(chapter, evaluation.review_verdict) or evaluation
+                    if evaluation.feedback is None:
+                        learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
             last_guard = evaluation.guard_note
             last_verdict = evaluation.review_verdict
             last_fidelity = evaluation.fidelity_check
@@ -293,6 +320,7 @@ class BookCorrectionPipeline:
                     attempts=attempt + 1,
                     feedback_history=tuple(feedback_history),
                     candidate=tuple(chapter.corrected),
+                    proposed_names=chapter.proposed_names or None,
                     guard_note=last_guard,
                     review_verdict=last_verdict,
                     fidelity_check=last_fidelity,
@@ -326,6 +354,7 @@ class BookCorrectionPipeline:
             chapter, index, total, last_verdict, last_fidelity
         )
         last_candidate = tuple(chapter.corrected)
+        chapter.proposed_names.clear()
         chapter.corrected = []
         return ReviewDraft(
             outcome="kept_original",
@@ -405,6 +434,7 @@ class BookCorrectionPipeline:
                 if restored is None:
                     restored = list(draft.candidate) if draft.outcome == "accepted" else []
                 res = draft
+                chapter.proposed_names = dict(draft.proposed_names or {})
             elif idx in store.chapters:
                 restored = store.chapters[idx]
                 outcome: ChapterOutcome = (
@@ -457,17 +487,54 @@ class BookCorrectionPipeline:
     ) -> tuple[int, int]:
         self._check_cancelled()
         executor = ThreadPoolExecutor(max_workers=self._max_workers)
-        futures = {executor.submit(self._correct_chapter, book.chapters[i], i, total): i for i in batch}
-        pending = set(futures)
+        waiting = deque(batch)
+        futures: dict[Future[ReviewDraft], tuple[int, Chapter]] = {}
         try:
-            while pending:
-                done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                for future in futures:
-                    if future not in done:
-                        continue
+            while True:
+                self._check_cancelled()
+                # Reserve the next free worker for a requested re-edit, even on very long books.
+                while len(futures) < self._max_workers:
+                    retry = None
+                    if self._reedit_requests is not None:
+                        with suppress(Empty):
+                            retry = self._reedit_requests.get_nowait()
+                    if retry is not None:
+                        if retry not in self.chapter_reviews or any(i == retry for i, _ in futures.values()):
+                            continue
+                        index = retry
+                        # Keep the accepted chapter intact until a replacement passes.
+                        candidate = copy(book.chapters[index])
+                        candidate.proposed_names = {}
+                    elif waiting:
+                        index = waiting.popleft()
+                        candidate = book.chapters[index]
+                    else:
+                        break
+                    futures[executor.submit(self._correct_chapter, candidate, index, total)] = index, candidate
+                if not futures:
+                    break
+                done, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
+                for future in done:
                     res = future.result()
-                    index = futures[future]
+                    index, candidate = futures.pop(future)
                     chapter = book.chapters[index]
+                    reediting = candidate is not chapter
+                    if reediting:
+                        if res.outcome != "accepted":
+                            previous = attempt_outcomes[index]
+                            self._emit(
+                                PipelineEvent(
+                                    stage=previous.outcome,
+                                    chapter_index=index,
+                                    attempt=previous.attempts,
+                                    completed=completed,
+                                    total=total,
+                                    message="re-edit rejected",
+                                )
+                            )
+                            continue
+                        chapter.corrected = candidate.corrected
+                        chapter.proposed_names = candidate.proposed_names
                     attempt_outcomes[index] = res
                     chapter_reports[index] = self._chapter_report(
                         chapter, index, res.outcome, res.attempts, res.feedback_history
@@ -479,7 +546,8 @@ class BookCorrectionPipeline:
                     if self._incremental:
                         self._publish(book, [index])
                     self._record_review_context(book, index, res)
-                    completed += 1
+                    if not reediting:
+                        completed += 1
                     completed_tokens += estimate_tokens("\n\n".join(chapter.paragraphs))
                     elapsed = time.perf_counter() - start
                     tok_per_sec = completed_tokens / elapsed if elapsed else 0.0

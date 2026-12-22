@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stet"
-version = "0.7.0"
-description = "Edit translated EPUBs with OpenAI-compatible language models"
+version = "0.8.0"
+description = "Correct or translate EPUBs with OpenAI-compatible language models"
 readme = "README.md"
 requires-python = ">=3.12"
 classifiers = [

@@ -812,3 +812,125 @@ def test_incremental_epub_handles_out_of_order_results_and_cancellation(
     assert output.chapters[1].paragraphs[0].startswith("Edited ")
     assert output.chapters[0].paragraphs[0].startswith("Edited ") is not cancel_after_first
     assert not list(dest.parent.glob(".stet-*"))
+
+
+def test_accepted_names_enforced_before_next_chapter_and_rejected_names_discarded(tmp_path, monkeypatch, mocker):
+    from stet.glossary import LearnedGlossary
+    from stet.models import DiscoveredName, NamedChapter
+    from stet.services import CorrectionService, ReviewService
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    book = Book()
+    book.chapters = [Chapter(["Mira entered London."]), Chapter(["Mira visited London."]), Chapter(["Bob left."])]
+    learned = LearnedGlossary(tmp_path / "book.epub", "translation", "French")
+    prior = []
+
+    class Editor:
+        def edit_paragraphs(self, paragraphs, previous, feedback):
+            prior.append((dict(learned.entries), bool(feedback)))
+            if "Bob" in paragraphs[0]:
+                return NamedChapter(
+                    paragraphs=["Bob left."], names=[DiscoveredName(kind="character", source="Bob", target="Bob")]
+                )
+            place = "Londres" if "entered" in paragraphs[0] or feedback else "London"
+            return NamedChapter(
+                paragraphs=[f"Mira arrive à {place}."],
+                names=[
+                    DiscoveredName(kind="place", source="London", target=place),
+                    DiscoveredName(kind="character", source="Mira", target="Mira"),
+                ],
+            )
+
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(Editor()),
+        ReviewService(Editor()),
+        mocker.Mock(),
+        max_workers=1,
+        mode="translation",
+        target_language="French",
+        enable_guards=True,
+        opinion=False,
+        fidelity=False,
+        learned=learned,
+    )
+    pipeline.run(book)
+    assert prior[:3] == [
+        ({}, False),
+        ({"Mira": "Mira", "London": "Londres"}, False),
+        ({"Mira": "Mira", "London": "Londres"}, True),
+    ]
+    assert learned.entries == {"Mira": "Mira", "London": "Londres"}
+    assert book.chapters[1].corrected == ["Mira arrive à Londres."]
+    assert book.chapters[2].corrected == []
+
+
+def test_parallel_acceptance_retries_a_conflicting_translation(tmp_path, monkeypatch, mocker):
+    from stet.glossary import LearnedGlossary
+    from stet.models import DiscoveredName, FidelityCheck, NamedChapter
+    from stet.services import CorrectionService, ReviewService
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    book = Book()
+    book.chapters = [Chapter(["Mira entered London."]), Chapter(["Mira visited London."])]
+    learned = LearnedGlossary(tmp_path / "book.epub", "translation", "French")
+    barrier = threading.Barrier(2)
+
+    class Model:
+        def edit_paragraphs(self, paragraphs, previous, feedback):
+            place = learned.entries["London"] if feedback else ("Londres" if "entered" in paragraphs[0] else "London")
+            return NamedChapter(
+                paragraphs=[f"Mira arrive à {place}."],
+                names=[DiscoveredName(kind="place", source="London", target=place)],
+            )
+
+        def check_fidelity(self, original, corrected):
+            if not learned.entries:
+                barrier.wait(timeout=5)
+            return FidelityCheck(has_issues=False, issues="", recommendation="")
+
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(Model()),
+        ReviewService(Model()),
+        mocker.Mock(),
+        max_workers=2,
+        mode="translation",
+        target_language="French",
+        enable_guards=True,
+        opinion=False,
+        fidelity=True,
+        learned=learned,
+    )
+    pipeline.run(book)
+    assert sorted(ch.attempts for ch in pipeline.last_report.chapters) == [1, 2]
+    assert all(ch.corrected == [f"Mira arrive à {learned.entries['London']}."] for ch in book.chapters)
+
+
+def test_translation_skips_style_review_including_manual_diagnostics(mocker):
+    from stet.models import FidelityCheck
+    from stet.services import CorrectionService, ReviewService
+
+    book = Book()
+    book.chapters = [Chapter(["The train arrived late."]), Chapter(["The train arrived late."])]
+    model = mocker.Mock(spec=["correct", "correct_with_feedback", "review", "check_fidelity"])
+    model.correct.side_effect = [["Le train est arrivé en retard."], ["The train arrived late."]]
+    model.correct_with_feedback.return_value = ["The train arrived late."]
+    model.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+    model.review.side_effect = AssertionError("style reviewer called during translation")
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(model),
+        ReviewService(model),
+        mocker.Mock(),
+        max_workers=1,
+        mode="translation",
+        target_language="French",
+        enable_guards=True,
+        opinion=True,
+        fidelity=True,
+        defer_save=True,
+        on_batch_wait=lambda _: True,
+    )
+    pipeline.run(book)
+    assert pipeline.chapter_reviews[0].auto_outcome == "accepted"
+    assert pipeline.chapter_reviews[1].auto_outcome == "kept_original"
+    model.review.assert_not_called()
+    assert model.check_fidelity.called
