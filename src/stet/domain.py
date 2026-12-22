@@ -9,6 +9,7 @@ class Chapter:
         self.corrected: list[str] = []
         self.source_path: str = source_path
         self.title: str = ""
+        self.source_language: str = ""
 
 
 class Book:
