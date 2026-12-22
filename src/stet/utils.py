@@ -7,6 +7,13 @@ from collections.abc import Collection, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+_INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def is_xml_text(text: str) -> bool:
+    """Return whether text contains only XML 1.0 characters."""
+    return _INVALID_XML.search(text) is None
+
 
 def stet_version() -> str:
     """Return the installed Stet package version, or 'dev' for an uninstalled checkout."""

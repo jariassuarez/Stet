@@ -33,13 +33,14 @@ def test_estimate_book_run_counts_chunks_tokens_and_requests():
     assert estimate.editable_chapters == 2
     assert estimate.paragraphs == 5
     assert estimate.chunks == 4  # 1 chunk for ch0 + 3 chunks for ch1
-    assert estimate.min_requests == 13  # 4 chunks * (editor + fidelity) + 5 paragraph reviews
+    assert estimate.min_requests == 8
+    assert estimate.requests_with_review == 13  # 4 chunks * (editor + fidelity) + 5 paragraph reviews
     assert estimate.estimated_input_tokens > 0
 
     text = format_run_estimate(estimate)
     assert "sample-novel.epub" in text
     assert "4 chunk" in text
-    assert "13" in text
+    assert "8–13" in text
 
 
 def test_estimate_book_run_respects_range_and_disabled_checks():
@@ -48,7 +49,7 @@ def test_estimate_book_run_respects_range_and_disabled_checks():
 
     assert estimate.selected_chapters == 1
     assert estimate.chunks == 1
-    assert estimate.min_requests == 1
+    assert estimate.min_requests == estimate.requests_with_review == 1
 
 
 def test_render_and_write_markdown_and_json_reports(tmp_path):
@@ -122,3 +123,15 @@ def test_render_markdown_report_escapes_table_cells_and_flattens_feedback():
     assert r"| 0 | `ch\|0&#96;x.xhtml` | kept_original | 2 | 1 / 3 |" in md
     assert "1. Paragraph 1 dropped number 42. Second line here." in md
     assert "2. Note more" in md
+
+
+def test_report_refuses_epub_alias(tmp_path):
+    import pytest
+
+    book = tmp_path / "book.epub"
+    book.write_bytes(b"sample")
+    alias = tmp_path / "report.md"
+    alias.symlink_to(book)
+    with pytest.raises(ValueError, match="EPUB"):
+        write_report(RunReport("book.epub", 0, ()), alias)
+    assert alias.is_symlink()

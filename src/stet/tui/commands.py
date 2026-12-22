@@ -379,9 +379,9 @@ def _cmd_preset(app: "StetApp", args: list[str]) -> None:
     if not _require_idle(app, "apply preset"):
         return
     preset = resolve_provider_preset(args[0])
-    app.state.editor_base_url = preset.base_url
-    if preset.default_api_key:
+    if preset.default_api_key or preset.base_url != app.state.editor_base_url:
         app.state.editor_api_key = preset.default_api_key
+    app.state.editor_base_url = preset.base_url
     if preset.default_model:
         app.state.editor_model = preset.default_model
     app._refresh_ui()
@@ -412,7 +412,8 @@ def _cmd_report(app: "StetApp", args: list[str]) -> None:
         return
     if args:
         target = Path(" ".join(args))
-        saved = write_report(app._last_report, target)
+        books = [app.state.book_path] if app.state.book_path is not None else []
+        saved = write_report(app._last_report, target, books=books)
         app._write_log(f"[green]Saved run report to[/] {escape_markup(str(saved))}")
         return
     rep = app._last_report

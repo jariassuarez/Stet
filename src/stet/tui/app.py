@@ -19,7 +19,7 @@ from stet.checkpoint import CheckpointStore, file_sha256, settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
 from stet.domain import Book
-from stet.epub import EpubParser
+from stet.epub import EpubParser, translation_hint
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
@@ -460,6 +460,7 @@ class StetApp(App[int]):
                     settings_hash=checkpoint_settings,
                     review_checkpoint=review_checkpoint,
                     bilingual=snap.bilingual,
+                    target_language=snap.target_language,
                     target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=snap.manual_review,
                     on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
@@ -612,6 +613,53 @@ class StetApp(App[int]):
         self._cancel_event = threading.Event()
         self._retry_chapter_worker(index, feedback, self.state.snapshot(), self._cancel_event)
 
+    def _evaluate_single_chapter(
+        self,
+        book: Book,
+        index: int,
+        snap: SessionState,
+        cancel_event: threading.Event,
+        *,
+        feedback: str | None = None,
+    ) -> ChapterReviewContext | None:
+        """Run the same checks for a retry or a single manual review, deferring publication."""
+        chunk_limit = snap.max_chunk_tokens or None
+        with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
+            pipeline = BookCorrectionPipeline(
+                CorrectionService(
+                    clients.editor,
+                    initial_feedback=feedback or "",
+                    max_chunk_tokens=chunk_limit,
+                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                    cancel_event=cancel_event,
+                ),
+                ReviewService(
+                    clients.reviewer,
+                    clients.fidelity,
+                    randomize_order=True,
+                    max_chunk_tokens=chunk_limit,
+                    cancel_event=cancel_event,
+                ),
+                EpubRepository(),
+                max_workers=1,
+                opinion=snap.opinion,
+                fidelity=snap.fidelity,
+                output_dir=snap.output_dir,
+                fresh_copy=not snap.no_copy,
+                intensity=snap.edit_intensity,
+                enable_guards=True,
+                glossary=snap.glossary or None,
+                resume=False,
+                bilingual=snap.bilingual,
+                target_language=snap.target_language,
+                target_language_metadata=snap.target_language if snap.update_language else None,
+                defer_save=True,
+                on_batch_wait=(lambda _batch: True) if feedback is None else None,
+                cancel_event=cancel_event,
+            )
+            pipeline.run(book, index, index + 1)
+        return pipeline.chapter_reviews.get(index)
+
     @work(thread=True)
     def _retry_chapter_worker(
         self, index: int, feedback: str, snap: SessionState, cancel_event: threading.Event
@@ -625,27 +673,17 @@ class StetApp(App[int]):
             if not chapter.paragraphs:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
                 return
-            with open_editor_client(self._client_factory, snap, cancel_event=cancel_event) as editor:
-                service = CorrectionService(
-                    editor,
-                    max_chunk_tokens=snap.max_chunk_tokens or None,
-                    chunk_overlap=DEFAULT_CHUNK_OVERLAP,
-                    cancel_event=cancel_event,
-                )
-                if feedback:
-                    service.correct_with_feedback(chapter, feedback)
-                else:
-                    service.correct(chapter)
-            if len(chapter.corrected) != len(chapter.paragraphs):
+            ctx = self._evaluate_single_chapter(book, index, snap, cancel_event, feedback=feedback)
+            if ctx is None or ctx.auto_outcome != "accepted":
                 self.call_from_thread(
-                    self._on_run_finished,
-                    f"[yellow]Retry for chapter {index:02d} returned {len(chapter.corrected)}/{len(chapter.paragraphs)} "
-                    "paragraphs; output not updated.[/]",
+                    self._on_run_finished, f"[yellow]Retry for chapter {index:02d} rejected. Output unchanged.[/]"
                 )
                 return
             repo = EpubRepository()
             dest = repo.output_path(book, snap.output_dir)
             fresh = (not snap.no_copy) and (not dest.is_file())
+            if cancel_event.is_set():
+                raise PipelineCancelledError("Retry cancelled")
             repo.replace_chapters(
                 book,
                 [index],
@@ -655,6 +693,8 @@ class StetApp(App[int]):
                 target_language=snap.target_language if snap.update_language else None,
             )
             self.call_from_thread(self._on_chapter_retried, index, dest)
+        except PipelineCancelledError:
+            self.call_from_thread(self._on_run_finished, "[yellow]Retry cancelled. Output unchanged.[/]")
         except Exception as exc:
             self.call_from_thread(self._on_run_finished, format_worker_error("Chapter retry", exc))
 
@@ -687,6 +727,7 @@ class StetApp(App[int]):
                 chapter.corrected,
                 intensity=snap.edit_intensity,
                 glossary=snap.glossary or None,
+                is_translation=translation_hint(chapter.source_language, snap.target_language),
             )
             self.call_from_thread(
                 self._open_diff_modal,
@@ -821,40 +862,7 @@ class StetApp(App[int]):
             return
         try:
             book = EpubParser().parse(str(snap.book_path))
-            chunk_limit = snap.max_chunk_tokens or None
-            with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
-                pipeline = BookCorrectionPipeline(
-                    CorrectionService(
-                        clients.editor,
-                        max_chunk_tokens=chunk_limit,
-                        chunk_overlap=DEFAULT_CHUNK_OVERLAP,
-                        cancel_event=cancel_event,
-                    ),
-                    ReviewService(
-                        clients.reviewer,
-                        clients.fidelity,
-                        randomize_order=True,
-                        max_chunk_tokens=chunk_limit,
-                        cancel_event=cancel_event,
-                    ),
-                    EpubRepository(),
-                    max_workers=1,
-                    opinion=snap.opinion,
-                    fidelity=snap.fidelity,
-                    output_dir=snap.output_dir,
-                    fresh_copy=not snap.no_copy,
-                    intensity=snap.edit_intensity,
-                    enable_guards=True,
-                    glossary=snap.glossary or None,
-                    resume=False,
-                    bilingual=snap.bilingual,
-                    target_language_metadata=snap.target_language if snap.update_language else None,
-                    defer_save=True,
-                    on_batch_wait=lambda _batch: True,
-                    cancel_event=cancel_event,
-                )
-                pipeline.run(book, index, index + 1)
-            ctx = pipeline.chapter_reviews.get(index)
+            ctx = self._evaluate_single_chapter(book, index, snap, cancel_event)
             if ctx is None:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
                 return

@@ -82,6 +82,8 @@ class EpubRepository:
                 self.save_copy(book, output_dir)
             return
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if not any(chapter.corrected and chapter.corrected != chapter.paragraphs for chapter in chapters.values()):
+            target_language = None
         lang_code = language_to_bcp47(target_language) if target_language else None
         if target_language and lang_code is None:
             logger.warning("Unrecognized language %r; skipping OPF <dc:language> update", target_language)
