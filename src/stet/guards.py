@@ -4,6 +4,7 @@ import difflib
 import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation
+from typing import NamedTuple
 
 from stet.epub import inline_phrases, inline_text, language_to_bcp47, translation_hint
 from stet.prompts import EditIntensity, Mode
@@ -107,14 +108,14 @@ def _is_latin_word_char(ch: str) -> bool:
     return ch.isalpha() and ord(ch) < 0x0250
 
 
-def contains_term(text: str, term: str) -> bool:
+def contains_term(text: str, term: str, *, case_sensitive: bool = False) -> bool:
     """Match a glossary term using Latin word boundaries while allowing adjacent CJK text."""
     if not term:
         return False
     escaped = re.escape(term)
     prefix = f"(?<![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[0]) or term[0].isdigit()) else ""
     suffix = f"(?![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[-1]) or term[-1].isdigit()) else ""
-    return re.search(f"{prefix}{escaped}{suffix}", text, re.IGNORECASE) is not None
+    return re.search(f"{prefix}{escaped}{suffix}", text, 0 if case_sensitive else re.IGNORECASE) is not None
 
 
 def _dominant_latin_language(text: str) -> str | None:
@@ -247,25 +248,35 @@ def _copied_prose(original: str, candidate: str, target: str) -> bool:
     return not code or _dominant_latin_language(original) != code.partition("-")[0]
 
 
+class GuardIssue(NamedTuple):
+    """Separate private corrective feedback from a safe, human-readable diagnostic."""
+
+    paragraph_index: int | None
+    feedback: str
+    reason: str
+    term: str | None = None
+
+
 def find_paragraph_guard_issue(
     originals: list[str],
     edited: list[str],
     *,
     intensity: EditIntensity = "balanced",
     glossary: dict[str, str] | None = None,
+    learned_glossary: dict[str, str] | None = None,
     enforce_similarity: bool = True,
     is_translation: bool | None = None,
     mode: Mode | None = None,
     source_language: str = "",
     target_language: str = "",
-) -> tuple[int | None, str] | None:
-    """Run fast deterministic drift checks across aligned paragraphs.
-
-    Returns ``(paragraph_index, feedback)`` for the first offending paragraph (or ``(None, feedback)``
-    for a chapter-level count mismatch), or ``None`` if valid.
-    """
+) -> GuardIssue | None:
+    """Return the first rejected paragraph, its editor feedback and a safe diagnostic."""
     if len(originals) != len(edited):
-        return (None, "Return one result per input paragraph, using an empty string for a removed watermark.")
+        return GuardIssue(
+            None,
+            "Return one result per input paragraph, using an empty string for a removed watermark.",
+            f"paragraph count mismatch (expected {len(originals)}, got {len(edited)})",
+        )
 
     joined_orig = " ".join(originals)
     joined_edit = " ".join(edited)
@@ -296,10 +307,11 @@ def find_paragraph_guard_issue(
     # Prevent models from wiping out a chapter by returning empty strings for non-watermark paragraphs.
     blanked_indices = [i for i, (o, n) in enumerate(zip(originals, edited, strict=True)) if o.strip() and not n.strip()]
     if len(originals) >= 3 and len(blanked_indices) > len(originals) / 2:
-        return (
+        return GuardIssue(
             blanked_indices[0],
             f"Too many paragraphs ({len(blanked_indices)}/{len(originals)}) were blanked out; "
             "only remove genuine watermarks and preserve all story paragraphs.",
+            f"blanked {len(blanked_indices)} of {len(originals)} paragraphs",
         )
 
     for idx, (orig, new) in enumerate(zip(originals, edited, strict=True)):
@@ -307,7 +319,11 @@ def find_paragraph_guard_issue(
         if mode == "translation":
             plain = inline_text(orig, new)
             if plain is None:
-                return idx, f"Paragraph {idx} must preserve each numbered ⟦1:phrase⟧ marker around its translation."
+                return GuardIssue(
+                    idx,
+                    f"Paragraph {idx} must preserve each numbered ⟦1:phrase⟧ marker around its translation.",
+                    "missing or damaged inline marker",
+                )
             if is_translation:
                 copied_label = any(
                     _copied_prose(a, b, target_language)
@@ -318,10 +334,11 @@ def find_paragraph_guard_issue(
         new_clean = new.strip()
         if not new_clean:
             if len(orig_clean) > _MAX_WATERMARK_CHARS:
-                return (
+                return GuardIssue(
                     idx,
                     f"Paragraph {idx} was deleted ({len(orig_clean)} chars); "
                     "only use empty strings for short watermarks, not story paragraphs.",
+                    "deleted a long paragraph",
                 )
             # Intentional watermark removal slot.
             continue
@@ -331,53 +348,78 @@ def find_paragraph_guard_issue(
             and _dominant_script(orig_clean) != _dominant_script(new_clean)
             and (sum(c.isalpha() for c in orig_clean) >= 5 and any(c.isalpha() for c in new_clean))
         ):
-            return idx, f"Paragraph {idx} changed script. Correct the existing language without translating."
+            return GuardIssue(
+                idx,
+                f"Paragraph {idx} changed script. Correct the existing language without translating.",
+                "writing system changed",
+            )
         if (
             mode == "translation"
             and is_translation
             and (copied_label or _copied_prose(orig_clean, new_clean, target_language))
         ):
-            return idx, (
+            return GuardIssue(
+                idx,
                 f"Paragraph {idx} appears untranslated. Translate all source prose into {target_language}, "
-                "including headings and text inside numbered markers."
+                "including headings and text inside numbered markers.",
+                "untranslated inline label" if copied_label else "untranslated source prose",
             )
 
         missing_nums = _missing_numbers(orig_clean, new_clean)
         if missing_nums:
             listed = ", ".join(missing_nums[:4])
-            return (idx, f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.")
+            return GuardIssue(
+                idx,
+                f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.",
+                f"{len(missing_nums)} missing or altered numeric values",
+            )
 
-        if glossary:
-            for source_term, target_term in glossary.items():
+        for terms, sensitive in ((glossary, False), (learned_glossary, True)):
+            if not terms:
+                continue
+            for source_term, target_term in terms.items():
                 src = source_term.strip()
                 dst = target_term.strip()
-                if src and dst and contains_term(orig_clean, src) and not contains_term(new_clean, dst):
-                    return (idx, f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.")
+                if (
+                    src
+                    and dst
+                    and contains_term(orig_clean, src, case_sensitive=sensitive)
+                    and not contains_term(new_clean, dst)
+                ):
+                    return GuardIssue(
+                        idx,
+                        f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.",
+                        "required form missing",
+                        src,
+                    )
 
         if len(orig_clean) < _MIN_CHECK_CHARS:
             continue
 
         length_ratio = len(new_clean) / len(orig_clean)
         if length_ratio < min_ratio:
-            return (
+            return GuardIssue(
                 idx,
                 f"Paragraph {idx} was shortened too much ({length_ratio:.0%} of original length); "
                 "do not summarize or omit details.",
+                f"length {length_ratio:.0%} below minimum {min_ratio:.0%}",
             )
         if length_ratio > max_ratio:
-            return (
+            return GuardIssue(
                 idx,
                 f"Paragraph {idx} expanded too much ({length_ratio:.0%} of original length); "
                 "do not add new details or commentary.",
+                f"length {length_ratio:.0%} above maximum {max_ratio:.0%}",
             )
 
         if sim_floor > 0.0:
             sim = paragraph_similarity(orig_clean, new_clean)
             if sim < sim_floor:
-                return (
+                return GuardIssue(
                     idx,
                     f"Paragraph {idx} was rewritten too heavily for {intensity} intensity "
                     f"(similarity {sim:.0%}); stay closer to the original phrasing and structure.",
+                    f"similarity {sim:.0%} below minimum {sim_floor:.0%}",
                 )
 
     return None
@@ -389,6 +431,7 @@ def check_paragraph_guards(
     *,
     intensity: EditIntensity = "balanced",
     glossary: dict[str, str] | None = None,
+    learned_glossary: dict[str, str] | None = None,
     enforce_similarity: bool = True,
     is_translation: bool | None = None,
     mode: Mode | None = None,
@@ -404,10 +447,11 @@ def check_paragraph_guards(
         edited,
         intensity=intensity,
         glossary=glossary,
+        learned_glossary=learned_glossary,
         enforce_similarity=enforce_similarity,
         is_translation=is_translation,
         mode=mode,
         source_language=source_language,
         target_language=target_language,
     )
-    return issue[1] if issue is not None else None
+    return issue.feedback if issue is not None else None

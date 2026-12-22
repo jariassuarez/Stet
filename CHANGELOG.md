@@ -6,6 +6,8 @@ Correction remains the default. To translate a book, select `/mode translation` 
 
 - Skip the paragraph style reviewer in translation mode so it cannot replace translated passages with the source. Keep fidelity checks and manual review available.
 - Learn character and place names from accepted chapters and manual commits. View saved terms with `/glossary`. Manual entries take precedence, and learned translations stay separate by target language.
+- Record the reason for every rejected attempt and the final decision in `<output>.epub.stet.log`. List untranslated rows when an automatic translation finishes. Retry those rows when resuming an interrupted translation.
+- Match learned names by source capitalization and allow French articles to change with the sentence. Repair a missing glossary form in its paragraph and check the whole chapter again.
 - Double-click a completed chapter and choose **Re-edit** during or after an automatic run. Keep the previous result if the replacement fails.
 - Open active and completed chapters while processing continues. Follow the colored rows and console messages as each chapter moves through editing and review.
 - Read the output EPUB as chapters finish. Automatic runs publish after each accepted chapter. Manual review still waits for your commit.

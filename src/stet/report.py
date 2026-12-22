@@ -1,17 +1,58 @@
 """Dry-run estimation and post-run audit reports."""
 
 import json
+import os
+import re
+import stat
+import threading
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from stet.chunking import chunk_paragraph_ranges
 from stet.domain import Book
+from stet.epub import language_to_bcp47
 from stet.llm import TokenUsage
+from stet.prompts import Mode
 from stet.utils import atomic_write_text, estimate_tokens, select_chapters
 
 ChapterOutcome = Literal["accepted", "kept_original", "skipped"]
+
+
+class DecisionLog:
+    """Append one private, text-free decision per line as workers finish attempts."""
+
+    def __init__(self, destination: Path, book: Book, mode: Mode, language: str, *, reedit: bool = False) -> None:
+        self.path = destination.with_name(destination.name + ".stet.log")
+        self._book = book
+        self._lock = threading.Lock()
+        self._mode = mode
+        self._reedit = reedit
+        self._language = language_to_bcp47(language) or "unknown"
+
+    def record(self, index: int, attempt: int, decision: str, reason: str = "") -> None:
+        if self._reedit and decision == "kept_original":
+            decision = "re-edit rejected, output unchanged"
+        chapter = self._book.chapters[index]
+        heading = chapter.paragraphs[0] if chapter.paragraphs else ""
+        number = re.search(r"\b(?:chapter|chapitre)\s+([0-9]{1,6})\b", chapter.title or heading, re.I)
+        label = f"row {index:02d}" + (f" chapter {number[1]}" if number else "")
+        step = f"attempt {attempt}/3 " if attempt else ""
+        detail = f" — {reason}" if reason else ""
+        stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+        line = f"{stamp} {self._mode} {self._language} {label} {step}{decision}{detail}\n"
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            if self.path.is_symlink():
+                raise ValueError("Decision log cannot be a symbolic link")
+            with os.fdopen(os.open(self.path, flags, 0o600), "a", encoding="utf-8") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Decision log requires a separate regular file")
+                handle.write(line)
 
 
 @dataclass(frozen=True)
@@ -61,6 +102,13 @@ class RunReport:
     @property
     def skipped_count(self) -> int:
         return sum(1 for chapter in self.chapters if chapter.status == "skipped")
+
+    def translation_warning(self) -> str:
+        """List source fallbacks by console row so a reader can retry them."""
+        rows = [str(ch.chapter_index) for ch in self.chapters if ch.status == "kept_original"]
+        if not rows:
+            return ""
+        return f"Untranslated rows ({len(rows)}): {', '.join(rows)}. See the decision log for reasons."
 
     def with_usage(self, usage: TokenUsage) -> "RunReport":
         """Return a copy of this report with recorded API token usage attached."""
@@ -218,6 +266,8 @@ def render_json_report(report: RunReport) -> str:
 def validate_report_path(path: Path, books: Collection[Path] = ()) -> None:
     """Reserve EPUB filenames for books, including aliases through symlinks."""
     resolved = path.resolve()
+    if any(p.name.lower().endswith(".epub.stet.log") for p in (path, resolved)):
+        raise ValueError("Report path must be separate from the decision log")
     if (
         path.suffix.lower() == ".epub"
         or resolved.suffix.lower() == ".epub"

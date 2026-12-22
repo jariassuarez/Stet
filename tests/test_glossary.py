@@ -140,3 +140,32 @@ def test_auto_glossary_never_maps_two_distinct_characters_to_each_other(tmp_path
     names = LearnedGlossary(tmp_path / "Book.epub", "translation", "French")
     names.learn(["Mira saw Clara."], ["Mira vit Clara."], {"Mira": "Clara", "Clara": "Mira"})
     assert names.entries == {}
+
+
+def test_learned_french_place_ignores_contextual_article_in_existing_and_new_entries(tmp_path, monkeypatch):
+    from stet.glossary import LearnedGlossary
+    from stet.guards import check_paragraph_guards
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "book.epub"
+    names = LearnedGlossary(path, "translation", "French")
+    save_glossary(Glossary({"Royal Palace": "au Palais Royal", "Le Havre": "Le Havre"}), names.path)
+    names = LearnedGlossary(path, "translation", "French")
+    names.learn(
+        ["They arrived at Stone Bridge."],
+        ["Ils sont arrivés au Pont de Pierre."],
+        {"Stone Bridge": "au Pont de Pierre"},
+    )
+    assert names.entries == {"Royal Palace": "Palais Royal", "Le Havre": "Le Havre", "Stone Bridge": "Pont de Pierre"}
+    source = ["They walked out of the Royal Palace."]
+    target = ["Ils sont sortis du Palais Royal."]
+    assert (
+        check_paragraph_guards(source, target, mode="translation", target_language="French", glossary=names.entries)
+        is None
+    )
+    assert check_paragraph_guards(
+        source, ["Ils sont sortis du Château."], mode="translation", target_language="French", glossary=names.entries
+    )
+    assert check_paragraph_guards(
+        source, target, mode="translation", target_language="French", glossary={"Royal Palace": "au Palais Royal"}
+    )
