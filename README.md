@@ -24,7 +24,9 @@ Run `stet` with no arguments in an interactive terminal to open Stet's full-scre
 uv run --locked stet
 ```
 
-From the console you can use keyboard shortcuts or `/` slash commands:
+In the command bar, press ↑ and ↓ to browse the current session’s commands. Press Enter to submit the displayed command.
+
+The console supports keyboard shortcuts and `/` slash commands.
 
 - `Ctrl+B` or `/book [path]` — Select an EPUB, chapter range, output directory, and `--no-copy` update mode.
 - `Ctrl+K` or `/model [name]` — Configure provider base URLs, masked API keys, models (with automatic `/models` fetching and **Apply to all**), and per-role temperatures.

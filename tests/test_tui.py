@@ -1383,3 +1383,45 @@ def test_cancel_then_reopen_chapter_with_bracketed_diff(minimal_epub_path, tmp_p
             assert str(app.screen.query_one("#edited-0", Static).render()) == edited
 
     asyncio.run(scenario())
+
+
+def test_command_history_restores_draft_and_leaves_table_navigation_alone(tmp_path, minimal_epub_path):
+    from textual.widgets import DataTable, Input
+
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario():
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path)
+        app = StetApp(state)
+        async with app.run_test(size=(140, 48)) as pilot:
+            prompt = app.query_one("#command-input", Input)
+            await pilot.press("up", "down")
+            assert prompt.value == ""
+            for line in ("/workers 1", "/workers 2", "   "):
+                prompt.value = line
+                await pilot.press("enter")
+            prompt.value = "/lang"
+            await pilot.press("up")
+            assert prompt.value == "/workers 2"
+            assert prompt.cursor_position == len(prompt.value)
+            await pilot.press("up", "up")
+            assert prompt.value == "/workers 1"
+            assert state.max_workers == 2
+            await pilot.press("down")
+            assert prompt.value == "/workers 2"
+            await pilot.press("down", "down")
+            assert prompt.value == "/lang"
+            await pilot.press("up", "backspace", "3", "enter")
+            assert state.max_workers == 3
+            await pilot.press("up")
+            assert prompt.value == "/workers 3"
+            await pilot.press("up")
+            assert prompt.value == "/workers 2"
+            table = app.query_one("#chapters", DataTable)
+            table.focus()
+            await pilot.press("down")
+            assert table.cursor_row == 1
+            assert prompt.value == "/workers 2"
+
+    asyncio.run(scenario())

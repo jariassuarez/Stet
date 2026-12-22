@@ -21,6 +21,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 
 | Shortcut | Action |
 | --- | --- |
+| `↑` / `↓` | In the command bar, recall older or newer commands for editing. Down past the newest restores your draft. History lasts until you quit. |
 | `Ctrl+B` | Open **Book & Output** picker (directory scanner, EPUB path, output dir, chapter range, `--no-copy`) |
 | `Ctrl+K` | Open **Providers, API Keys & Models** modal (Editor, Reviewer, Fidelity tabs) |
 | `Ctrl+O` | Open **Editing & Translation Options** modal (language, intensity, temperature, workers, checks) |

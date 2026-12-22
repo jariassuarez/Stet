@@ -44,6 +44,44 @@ from stet.utils import select_chapters, stet_version
 __all__ = ["SLASH_COMMANDS", "ClientFactory", "StetApp"]
 
 
+class _CommandInput(Input):
+    """Recall submitted commands only in this prompt and only for this session."""
+
+    BINDINGS = [
+        Binding("up", "history(-1)", "Previous command", show=False),
+        Binding("down", "history(1)", "Next command", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="Type a /command or use ↑ and ↓ for history (/book, /glossary, /run, /help)...",
+            suggester=SuggestFromList(SLASH_COMMANDS, case_sensitive=False),
+            id="command-input",
+        )
+        self._commands: list[str] = []
+        self._position = 0
+        self._draft = ""
+
+    async def action_submit(self) -> None:
+        command = self.value.strip()
+        if command:
+            self._commands.append(command)
+        self._position = len(self._commands)
+        self._draft = ""
+        await super().action_submit()
+
+    def action_history(self, step: int) -> None:
+        end = len(self._commands)
+        position = self._position + step
+        if not 0 <= position <= end:
+            return
+        if self._position == end:
+            self._draft = self.value
+        self._position = position
+        self.value = self._draft if position == end else self._commands[position]
+        self.cursor_position = len(self.value)
+
+
 class StetApp(App[int]):
     """Interactive terminal console for configuring and running Stet."""
 
@@ -99,11 +137,7 @@ class StetApp(App[int]):
             yield Static("idle", id="metrics")
         with Horizontal(id="command-box"):
             yield Static(">", id="command-prefix")
-            yield Input(
-                placeholder="Type a /command (/book, /model, /options, /mode, /language, /intensity, /temp, /run, /help)...",
-                suggester=SuggestFromList(SLASH_COMMANDS, case_sensitive=False),
-                id="command-input",
-            )
+            yield _CommandInput()
         yield Footer()
 
     def on_mount(self) -> None:
