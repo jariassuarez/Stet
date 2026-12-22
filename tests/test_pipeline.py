@@ -749,3 +749,66 @@ class TestBookCorrectionPipeline:
         assert ctx.review_verdict == verdict
         assert ctx.edited == tuple(chapter.paragraphs)
         mock_review.review.assert_called_once()
+
+
+@pytest.mark.parametrize("cancel_after_first", [False, True])
+def test_incremental_epub_handles_out_of_order_results_and_cancellation(
+    tmp_path, minimal_epub_path, cancel_after_first
+):
+    from stet.epub import EpubParser
+    from stet.pipeline import PipelineCancelledError
+    from stet.repository import EpubRepository
+    from stet.services import CorrectionService, ReviewService
+
+    book = EpubParser().parse(minimal_epub_path)
+    dest = tmp_path / "out" / Path(minimal_epub_path).name
+    released = threading.Event()
+    cancel = threading.Event()
+    completed = []
+
+    class Editor:
+        def correct(self, text):
+            if "Beginning" in text:
+                assert released.wait(5)
+            return ["Edited " + p for p in text.split("\n\n")]
+
+    def observe(event):
+        if event.stage != "accepted":
+            return
+        completed.append(event.chapter_index)
+        output = EpubParser().parse(str(dest))
+        assert output.chapters[1].paragraphs[0].startswith("Edited ")
+        if len(completed) == 1:
+            assert output.chapters[0].paragraphs == book.chapters[0].paragraphs
+            if cancel_after_first:
+                cancel.set()
+            released.set()
+
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(Editor()),
+        ReviewService(Editor()),
+        EpubRepository(),
+        max_workers=2,
+        opinion=False,
+        fidelity=False,
+        output_dir=str(dest.parent),
+        fresh_copy=True,
+        publish_incrementally=True,
+        on_event=observe,
+        cancel_event=cancel,
+        resume=False,
+    )
+    try:
+        if cancel_after_first:
+            with pytest.raises(PipelineCancelledError):
+                pipeline.run(book)
+            assert completed == [1]
+        else:
+            pipeline.run(book)
+            assert completed == [1, 0]
+    finally:
+        released.set()
+    output = EpubParser().parse(str(dest))
+    assert output.chapters[1].paragraphs[0].startswith("Edited ")
+    assert output.chapters[0].paragraphs[0].startswith("Edited ") is not cancel_after_first
+    assert not list(dest.parent.glob(".stet-*"))
