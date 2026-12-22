@@ -37,6 +37,11 @@ PipelineStage = Literal[
 ]
 
 
+def style_review_enabled(mode: Mode, opinion: bool) -> bool:
+    """Only compare alternatives written in the same language during correction."""
+    return mode == "correction" and opinion
+
+
 class PipelineCancelledError(RequestCancelledError):
     """Raised when a pipeline run is cooperatively cancelled."""
 
@@ -118,7 +123,7 @@ class BookCorrectionPipeline:
         self._review = review_service
         self._repo = repository
         self._max_workers = max_workers
-        self._opinion = opinion
+        self._opinion = style_review_enabled(mode, opinion)
         self._fidelity = fidelity
         self._output_dir = output_dir
         self._fresh_copy = fresh_copy
@@ -227,10 +232,8 @@ class BookCorrectionPipeline:
         verdict: ReviewVerdict | None = None
         if self._opinion:
             verdict = self._run_review(chapter, index, attempt, total)
-            # Review can reinstate untranslated prose or an original that violates the glossary.
-            if (self._glossary or self._learned or self._mode == "translation") and (
-                failure := self._guard_failure(chapter, verdict)
-            ):
+            # Review can reinstate an original that violates the glossary.
+            if (self._glossary or self._learned) and (failure := self._guard_failure(chapter, verdict)):
                 return failure
 
         fidelity: FidelityCheck | None = None

@@ -70,7 +70,7 @@ HELP_TEXT = (
     "  [cyan]/workers[/] <N>           Set max parallel chapters\n"
     "  [cyan]/range[/] <start> [end]   Set chapter range (0-based)\n"
     "  [cyan]/skip[/] [N ...|clear]   Set or clear excluded chapters (0-based)\n"
-    "  [cyan]/opinion[/] <on|off>      Toggle style review\n"
+    "  [cyan]/opinion[/] <on|off>      Toggle style review for correction\n"
     "  [cyan]/fidelity[/] <on|off>     Toggle fidelity check\n"
     "  [cyan]/glossary[/] [add|rm|scan|clear] Show or edit learned and manual terms\n"
     "  [cyan]/style[/] [text|file <path>|clear] Set custom editing/translation style rules\n"
@@ -251,6 +251,9 @@ def _cmd_range(app: "StetApp", args: list[str]) -> None:
 
 
 def _cmd_opinion(app: "StetApp", args: list[str]) -> None:
+    if app.state.mode == "translation":
+        app._write_log("[dim]Style review is off for translation. Switch to correction to configure it.[/]")
+        return
     if not args:
         app._write_log(f"Style review: {'on' if app.state.opinion else 'off'}")
         return
@@ -436,7 +439,7 @@ def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
         app.state.initial,
         app.state.final,
         max_chunk_tokens=app.state.max_chunk_tokens or None,
-        opinion=app.state.opinion,
+        opinion=app.state.style_review,
         fidelity=app.state.fidelity,
         excluded=app.state.excluded,
     )

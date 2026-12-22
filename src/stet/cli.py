@@ -18,7 +18,7 @@ from stet.config import PROVIDER_PRESETS, Config, load_config, load_style_guide
 from stet.epub import EpubParser
 from stet.glossary import LearnedGlossary, glossary_path, load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
-from stet.pipeline import BookCorrectionPipeline
+from stet.pipeline import BookCorrectionPipeline, style_review_enabled
 from stet.prompts import VALID_INTENSITIES, VALID_MODES
 from stet.report import estimate_book_run, format_run_estimate, validate_report_path, write_report
 from stet.repository import EpubRepository
@@ -88,7 +88,9 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help="Maximum estimated input tokens per chapter chunk (0 disables chunking)",
     )
-    parser.add_argument("--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review")
+    parser.add_argument(
+        "--opinion", action=argparse.BooleanOptionalAction, default=None, help="Style review in correction mode only"
+    )
     parser.add_argument("--fidelity", action=argparse.BooleanOptionalAction, default=None, help="Fidelity check")
     parser.add_argument("--no-copy", action="store_true", help="Update the existing output EPUB")
     parser.add_argument(
@@ -260,7 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 excluded=tuple(args.skip_chapter),
             )
 
-        use_opinion = config.opinion if args.opinion is None else args.opinion
+        use_opinion = style_review_enabled(config.mode, config.opinion if args.opinion is None else args.opinion)
         use_fidelity = config.fidelity if args.fidelity is None else args.fidelity
         use_structured = config.structured_output if args.structured_output is None else args.structured_output
 

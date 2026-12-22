@@ -903,3 +903,34 @@ def test_parallel_acceptance_retries_a_conflicting_translation(tmp_path, monkeyp
     pipeline.run(book)
     assert sorted(ch.attempts for ch in pipeline.last_report.chapters) == [1, 2]
     assert all(ch.corrected == [f"Mira arrive à {learned.entries['London']}."] for ch in book.chapters)
+
+
+def test_translation_skips_style_review_including_manual_diagnostics(mocker):
+    from stet.models import FidelityCheck
+    from stet.services import CorrectionService, ReviewService
+
+    book = Book()
+    book.chapters = [Chapter(["The train arrived late."]), Chapter(["The train arrived late."])]
+    model = mocker.Mock(spec=["correct", "correct_with_feedback", "review", "check_fidelity"])
+    model.correct.side_effect = [["Le train est arrivé en retard."], ["The train arrived late."]]
+    model.correct_with_feedback.return_value = ["The train arrived late."]
+    model.check_fidelity.return_value = FidelityCheck(has_issues=False, issues="", recommendation="")
+    model.review.side_effect = AssertionError("style reviewer called during translation")
+    pipeline = BookCorrectionPipeline(
+        CorrectionService(model),
+        ReviewService(model),
+        mocker.Mock(),
+        max_workers=1,
+        mode="translation",
+        target_language="French",
+        enable_guards=True,
+        opinion=True,
+        fidelity=True,
+        defer_save=True,
+        on_batch_wait=lambda _: True,
+    )
+    pipeline.run(book)
+    assert pipeline.chapter_reviews[0].auto_outcome == "accepted"
+    assert pipeline.chapter_reviews[1].auto_outcome == "kept_original"
+    model.review.assert_not_called()
+    assert model.check_fidelity.called

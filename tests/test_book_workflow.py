@@ -146,9 +146,9 @@ def test_chunk_counts_cannot_cancel_out(tmp_path):
 def test_review_must_respect_locked_terms(tmp_path):
     path = make_book(tmp_path, "<p>Mr Fox left.</p><p>See you!</p>")
     glossary = tmp_path / "terms.json"
-    glossary.write_text(json.dumps({"Mr Fox": "Sr. Zorro"}))
-    model = Model([["Se fue el Sr. Zorro.", "¡Hasta luego!"]] * 3, prefer=["Mr Fox left.", "¡Hasta luego!"])
-    output = run(path, model, "--glossary", str(glossary))
+    glossary.write_text(json.dumps({"Mr Fox": "Mr. Fox"}))
+    model = Model([["Mr. Fox left.", "See you."]] * 3, prefer=["Mr Fox left.", "See you."])
+    output = run(path, model, "--glossary", str(glossary), mode="correction", language="English")
     actual = paragraphs(output)
     assert actual == paragraphs(path)
     assert len(model.retries) == 2
@@ -452,21 +452,22 @@ def test_cli_default_correction_even_if_language_differs(tmp_path):
     assert paragraphs(tmp_path / "out" / path.name) == paragraphs(path)
 
 
-def test_translation_retries_copied_prose_after_review(tmp_path):
+def test_translation_skips_style_reviewer_even_with_opinion_enabled(tmp_path):
+    path = make_book(tmp_path, "<p>The train arrived late.</p><p>It was raining.</p>")
+    target = ["Le train est arrivé en retard.", "Il pleuvait."]
+    model = Model([target] * 3, prefer=paragraphs(path))
+    output = run(path, model, "--opinion", language="French")
+    assert paragraphs(output) == target
+    assert model.requests == 2  # one editor and one fidelity call
+    assert not model.retries
+
+
+def test_translation_retries_copied_prose_before_fidelity(tmp_path):
     source = "The train arrived late."
     path = make_book(tmp_path, f"<p>{source}</p><p>It was raining.</p>")
-    first = ["El tren llegó tarde.", "Llovía."]
+    first = [source, "Llovía."]
     second = ["El tren llegó con retraso.", "Llovía."]
     model = Model([first, second], prefer=[source, "Llovía."])
-    # The reviewer reinstates the source once and prefers the next translation.
-    old_review = model.review
-
-    def review(a, b):
-        if second[0] in (a, b):
-            model.prefer = second
-        return old_review(a, b)
-
-    model.review = review
     output = run(path, model)
     assert paragraphs(output) == second
     assert len(model.retries) == 1
@@ -574,7 +575,7 @@ def test_tui_mode_estimates_marked_input_and_forgets_stale_review(tmp_path):
         async with app.run_test(size=(110, 52)):
             with patch.object(app, "_write_log") as log:
                 execute_command(app, "/estimate")
-                expected = estimate_book_run(EpubParser().parse(str(path), protect_inline=True))
+                expected = estimate_book_run(EpubParser().parse(str(path), protect_inline=True), opinion=False)
                 assert format_run_estimate(expected) in log.call_args.args[0]
             app._last_book = EpubParser().parse(str(path))
             execute_command(app, "/language Portuguese")

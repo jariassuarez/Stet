@@ -17,6 +17,7 @@ from stet.glossary import (
     load_glossary,
     save_glossary,
 )
+from stet.pipeline import style_review_enabled
 from stet.prompts import EditIntensity, Mode
 from stet.utils import discover_epubs, select_chapters
 
@@ -216,6 +217,10 @@ class SessionState:
         if self.book_path is None:
             return None
         return save_glossary(Glossary(entries=dict(self.glossary)), glossary_path(self.book_path))
+
+    @property
+    def style_review(self) -> bool:
+        return style_review_enabled(self.mode, self.opinion)
 
     def effective_reviewer(self) -> tuple[str, str, str, float | None]:
         """Return resolved (base_url, api_key, model, temperature) for the reviewer."""

@@ -4,6 +4,7 @@
 
 Correction remains the default. To translate a book, select `/mode translation` in the console or pass `--mode translation --language French` on the command line.
 
+- Skip the paragraph style reviewer in translation mode so it cannot replace translated passages with the source. Keep fidelity checks and manual review available.
 - Learn character and place names from accepted chapters and manual commits. View saved terms with `/glossary`. Manual entries take precedence, and learned translations stay separate by target language.
 - Open active and completed chapters while processing continues. Follow the colored rows and console messages as each chapter moves through editing and review.
 - Read the output EPUB as chapters finish. Automatic runs publish after each accepted chapter. Manual review still waits for your commit.

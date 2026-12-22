@@ -44,7 +44,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/workers <N>` | Set maximum chapters processed concurrently (`>= 1`) |
 | `/range <start> [end]` | Set zero-based chapter range (`end = 0` means through the end) |
 | `/skip [N ...\|clear]` | Replace the list of excluded zero-based chapter indices, clear it, or show it with no arguments |
-| `/opinion <on\|off>` | Enable or disable the style-review pass |
+| `/opinion <on\|off>` | Enable or disable style review in correction mode. Translation skips this pass. |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
 | `/glossary [add\|rm\|scan [--ai]\|clear]` | Show learned and manual terms, manage entries, or scan the book |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
@@ -92,7 +92,9 @@ When manually editing translations, keep each numbered link or ruby marker, such
 | `balanced` *(default)* | Produces natural, idiomatic prose in the target language, restructuring awkward sentences while preserving meaning, tone, and facts. |
 | `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
 
-All runs automatically preserve numbers, enforce locked glossary terms, randomize style-review A/B presentation order to avoid position bias, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
+All runs automatically preserve numbers, enforce locked glossary terms, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
+
+Correction randomizes style-review A/B order. Translation bypasses style review, including on retries and in manual mode. Switching back to correction restores the previous preference. Fidelity remains independently configurable.
 
 ## Book glossary
 

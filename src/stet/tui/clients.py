@@ -100,7 +100,7 @@ def open_role_clients(
         )
         reviewer = editor
         fidelity = editor
-        if state.opinion:
+        if state.style_review:
             reviewer = stack.enter_context(
                 client_factory(rev_url, rev_key, rev_model, temperature=rev_temp, **common_kwargs)
             )

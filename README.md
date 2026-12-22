@@ -6,7 +6,7 @@ Stet corrects and polishes EPUBs, including books that have already been transla
 
 Use Python 3.12 or newer and uv 0.11 or newer. Stet requires a model endpoint that supports Chat Completions with JSON Schema structured responses. The default configuration targets a local server such as LM Studio.
 
-For local Gemma 4 E4B, Stet requests direct answers in all roles and suppresses the model’s thinking tokens. A long French translation can still take thousands of output tokens. Optional style review makes a separate request for each changed, nonempty paragraph.
+For local Gemma 4 E4B, Stet requests direct answers in all roles and suppresses the model’s thinking tokens. A long French translation can still take thousands of output tokens. Translation skips style review. In correction mode, optional style review makes a separate request for each changed, nonempty paragraph.
 
 ```bash
 git clone https://github.com/jariassuarez/Stet.git
@@ -84,7 +84,7 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--dry-run` | Estimate chapters, chunks, tokens, and requests for one successful pass. The range covers zero to all paragraphs needing review and excludes retries and resume savings |
 | `--report PATH` | Write a post-run audit report to a separate path outside the EPUB files (`.json` for JSON, otherwise Markdown) with chapter outcomes, retry feedback, and API token usage |
 | `--resume`, `--no-resume` | Automatically checkpoint completed chapters and resume interrupted runs (enabled by default) |
-| `--no-opinion` | Skip style review |
+| `--no-opinion` | Skip style review in correction mode |
 | `--no-fidelity` | Skip the separate fidelity check |
 | `--no-copy` | Update the existing output EPUB |
 | `--tui`, `--no-tui` | Force launching or bypassing the interactive console |
@@ -95,9 +95,9 @@ For correction, set `--language` to the language the book already uses (English 
 
 Stet learns character and place names as chapters are accepted, or when you commit a manual review. Type `/glossary` during a run to see saved names and manual entries. Correction keeps original spellings. Translation remembers the form used for each target language, such as `London -> Londres` for French. Discovery uses the editor response and costs some extra tokens without a separate model request. You can override an entry with `/glossary add Source=Target`.
 
-Both checks are enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
+Correction enables style review and fidelity by default. Translation skips style review even with `--opinion` and keeps the separate fidelity check enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
 
-In translation mode, Stet checks for copied prose and missing link or ruby labels before and after review. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.
+In translation mode, Stet checks for copied prose and missing link or ruby labels before the fidelity check. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.
 
 The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. Automatic runs update the output EPUB after each accepted chapter. You can open the book before the run finishes. If your reader caches the file, reopen it to see newer chapters. A cancellation or failure preserves the last successful update. Run again with the same settings to resume from the checkpoint. Manual review still waits for you to commit your choices.
 
@@ -124,7 +124,7 @@ Stet resolves settings with the following precedence: **CLI flags > Process envi
 | No EPUB files found | Supply a readable `.epub` file or directory with `--input` or `/book`. |
 | Output EPUB must be separate | Use an output directory that keeps the generated file separate from the source. |
 | Model request fails | Check the base URL, key, and exact loaded model name. Confirm that the server supports structured JSON Schema output. |
-| A model reaches its context limit | Use a model with a larger context window. Stet sends a full chapter in each request, and the review and fidelity requests contain both versions. |
+| A model reaches its context limit | Use a model with a larger context window. Reduce `--max-chunk-tokens` to fit the source and result into the context window. |
 | Stet keeps the original text | Check the logs for rejected edits or use a model that can preserve paragraph count and satisfy the enabled checks. |
 | Output EPUB is missing in `--no-copy` mode | Run once without `--no-copy` to create the output EPUB. |
 

@@ -182,7 +182,7 @@ class StetApp(App[int]):
 
         _, _, rev_model, _ = self.state.effective_reviewer()
         _, _, fid_model, _ = self.state.effective_fidelity()
-        rev_desc = f"on ({escape_markup(rev_model)})" if self.state.opinion else "off"
+        rev_desc = f"on ({escape_markup(rev_model)})" if self.state.style_review else "off"
         fid_desc = f"on ({escape_markup(fid_model)})" if self.state.fidelity else "off"
         mode_desc = "update (--no-copy)" if self.state.no_copy else "fresh copy"
         manual_suffix = " · [cyan]Manual review: on[/]" if self.state.manual_review else ""
@@ -355,7 +355,7 @@ class StetApp(App[int]):
             targets.append(([role], url, key, model))
 
         add_target("Editor", self.state.editor_base_url, self.state.editor_api_key, self.state.editor_model)
-        if self.state.opinion:
+        if self.state.style_review:
             rev_url, rev_key, rev_model, _ = self.state.effective_reviewer()
             add_target("Reviewer", rev_url, rev_key, rev_model)
         if self.state.fidelity:
@@ -497,7 +497,7 @@ class StetApp(App[int]):
                 style_guide=snap.style_guide or None,
                 structured_output=snap.structured_output,
                 editor=(snap.editor_base_url, snap.editor_model, snap.editor_temperature),
-                reviewer=(review_url, review_model, review_temp) if snap.opinion else None,
+                reviewer=(review_url, review_model, review_temp) if snap.style_review else None,
                 fidelity=(fidelity_url, fidelity_model, fidelity_temp) if snap.fidelity else None,
             )
             review_checkpoint = None
@@ -558,7 +558,7 @@ class StetApp(App[int]):
                     ),
                     repository,
                     max_workers=snap.max_workers,
-                    opinion=snap.opinion,
+                    opinion=snap.style_review,
                     fidelity=snap.fidelity,
                     output_dir=snap.output_dir,
                     fresh_copy=not snap.no_copy,
@@ -795,7 +795,7 @@ class StetApp(App[int]):
                 ),
                 EpubRepository(),
                 max_workers=1,
-                opinion=snap.opinion,
+                opinion=snap.style_review,
                 fidelity=snap.fidelity,
                 output_dir=snap.output_dir,
                 fresh_copy=not snap.no_copy,
