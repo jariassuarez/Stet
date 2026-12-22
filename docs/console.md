@@ -96,6 +96,12 @@ All runs automatically preserve numbers, enforce locked glossary terms, chunk lo
 
 Correction randomizes style-review A/B order. Translation bypasses style review, including on retries and in manual mode. Switching back to correction restores the previous preference. Fidelity remains independently configurable.
 
+## Diagnosing a retained original
+
+Each rejection appears in the console and in the log beside the output EPUB. For example, `row 04 chapter 3 attempt 1/3 rejected — guard — learned glossary required form missing — paragraph 46` means the first attempt failed the automatic glossary check. Rows and paragraphs start at zero. The chapter number, when available, comes from the book. Use the row number in commands.
+
+For a missing name, inspect `/glossary` and correct the entry if necessary. Stet retries the affected translation paragraph in context and checks the chapter again. After three rejected attempts, the automatic run lists the rows still in the source language. Use `/retry 4` while idle or open the row and choose **Re-edit**. A failed replacement leaves the previous output intact. Resuming an interrupted automatic translation retries retained source chapters with matching settings.
+
 ## Book glossary
 
 Type `/glossary` or `glossary` to print the current mappings, even during a run. Stet learns character and place names from accepted chapters. Manual review saves names on commit. Earlier runs may have no saved names. In that case the console shows possible names from the opening pages when available. These suggestions do not affect editing.

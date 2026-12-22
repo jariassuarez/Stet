@@ -135,3 +135,31 @@ def test_report_refuses_epub_alias(tmp_path):
     with pytest.raises(ValueError, match="EPUB"):
         write_report(RunReport("book.epub", 0, ()), alias)
     assert alias.is_symlink()
+
+
+def test_decision_log_refuses_aliases_of_the_book(tmp_path):
+    import pytest
+
+    from stet.report import DecisionLog
+
+    source = tmp_path / "source.epub"
+    source.write_bytes(b"untouched")
+    log = DecisionLog(tmp_path / "out.epub", _sample_book(), "translation", "French")
+    log.path.symlink_to(source)
+    with pytest.raises(ValueError, match="symbolic link"):
+        log.record(0, 1, "accepted")
+    log.path.unlink()
+    log.path.hardlink_to(source)
+    with pytest.raises(ValueError, match="separate regular file"):
+        log.record(0, 1, "accepted")
+    assert source.read_bytes() == b"untouched"
+
+
+def test_report_cannot_overwrite_decision_history(tmp_path):
+    import pytest
+
+    log = tmp_path / "book.epub.stet.log"
+    log.write_text("attempt 3/3 rejected")
+    with pytest.raises(ValueError, match="decision log"):
+        write_report(RunReport("book.epub", 0, ()), log)
+    assert log.read_text() == "attempt 3/3 rejected"

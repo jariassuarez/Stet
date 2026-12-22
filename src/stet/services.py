@@ -115,9 +115,10 @@ class CorrectionService:
         *,
         flagged_paragraphs: list[int] | None = None,
         feedback_by_start: dict[int, str] | None = None,
+        paragraph_only: bool = False,
     ) -> None:
         """Re-edit failed ranges, retaining feedback in the coordinate system of its request."""
-        self._edit(chapter, feedback, flagged_paragraphs, feedback_by_start)
+        self._edit(chapter, feedback, flagged_paragraphs, feedback_by_start, paragraph_only)
 
     def _edit(
         self,
@@ -125,10 +126,15 @@ class CorrectionService:
         feedback: str | None,
         flagged_paragraphs: list[int] | None = None,
         feedback_by_start: dict[int, str] | None = None,
+        paragraph_only: bool = False,
     ) -> None:
         ranges = self._chunk_ranges(chapter) or [(0, 0)]
         flagged = {i for i in flagged_paragraphs or [] if 0 <= i < len(chapter.paragraphs)}
         aligned = len(chapter.corrected) == len(chapter.paragraphs)
+        if paragraph_only and flagged and aligned:
+            # Isolate a missing translated name without regenerating the surrounding prose.
+            boundaries = sorted({0, len(chapter.paragraphs), *flagged, *(i + 1 for i in flagged)})
+            ranges = list(zip(boundaries[:-1], boundaries[1:], strict=True))
         merged: list[str] = []
         old_names, chapter.proposed_names = chapter.proposed_names, {}
         for start, end in ranges:
