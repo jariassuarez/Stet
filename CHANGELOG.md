@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.8.0
+
+Correction remains the default. To translate a book, select `/mode translation` in the console or pass `--mode translation --language French` on the command line.
+
+- Learn character and place names from accepted chapters and manual commits. View saved terms with `/glossary`. Manual entries take precedence, and learned translations stay separate by target language.
+- Open active and completed chapters while processing continues. Follow the colored rows and console messages as each chapter moves through editing and review.
+- Read the output EPUB as chapters finish. Automatic runs publish after each accepted chapter. Manual review still waits for your commit.
+- Recall commands with ↑ and ↓. Reopen chapters after cancellation without bracketed text breaking the review screen.
+- Keep paragraphs aligned and suppress reasoning on local Gemma 4 E4B. Improve checks for copied prose, numbers, links and ruby text, and send retry feedback to the affected paragraphs.
+
+**Upgrading from v0.7.0**  Finish any in-progress run before upgrading if you need to resume its checkpoint. Checkpoints are version-specific. To continue from a known chapter in an existing output EPUB, use `--no-copy --initial N` with the same source and output directory. Chapter numbers start at zero.
+
 ## v0.7.0
 
 - Filter manual review to changed paragraphs, jump between fidelity flags, and revise proposed text before committing.
