@@ -6,6 +6,8 @@ Stet corrects and polishes EPUBs, including books that have already been transla
 
 Use Python 3.12 or newer and uv 0.11 or newer. Stet requires a model endpoint that supports Chat Completions with JSON Schema structured responses. The default configuration targets a local server such as LM Studio.
 
+For local Gemma 4 E4B, Stet requests direct answers in all roles and suppresses the model’s thinking tokens. A long French translation can still take thousands of output tokens. Optional style review makes a separate request for each changed, nonempty paragraph.
+
 ```bash
 git clone https://github.com/jariassuarez/Stet.git
 cd Stet
@@ -27,7 +29,7 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 - `Ctrl+B` or `/book [path]` — Select an EPUB, chapter range, output directory, and `--no-copy` update mode.
 - `Ctrl+K` or `/model [name]` — Configure provider base URLs, masked API keys, models (with automatic `/models` fetching and **Apply to all**), and per-role temperatures.
 - `Ctrl+O` or `/options` — Choose correction or translation, language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
-- `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
+- `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics. Yellow rows are in progress. Green rows are finished. Check the status for the outcome.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
 - `/mode <correction|translation>`, `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/skip [N ...|clear]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
 

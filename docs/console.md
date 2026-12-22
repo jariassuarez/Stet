@@ -12,7 +12,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 
 - **Top bar**: Displays the installed Stet version, current mode, active editor model, masked API key (`sk••••1234`), target language, edit intensity, and temperature.
 - **Session summary**: Shows the selected EPUB, chapter count, selected chapter range, output directory, and active pipeline checks/workers.
-- **Chapters pane**: Live table of chapters in the selected range showing status (`ready`, `queued`, `editing...`, `reviewing...`, `fidelity...`, `re-editing`, `accepted`, `kept original`, `skipped`) and attempt count.
+- **Chapters pane**: Live table of chapters in the selected range showing status (`ready`, `queued`, `editing...`, `reviewing...`, `fidelity...`, `re-editing`, `accepted`, `kept original`, `skipped`) and attempt count. All columns turn yellow during processing, including retries. Green indicates processing finished, including skipped chapters and chapters that kept the original. Check the status to see which result was selected. In manual review, look for `committed` to confirm publication.
 - **Console pane**: Scrollable activity log for command output, `/test` endpoint checks, run summaries, and errors (API keys and raw provider error bodies are never logged).
 - **Progress bar & metrics**: Real-time chapter progress, elapsed seconds, and estimated input tokens/second.
 - **Command bar (`>`)**: Type `/` slash commands with inline tab/suggestion autocomplete and press `Enter`.
