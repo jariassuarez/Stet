@@ -25,6 +25,7 @@ class RunEstimate:
     chunks: int
     estimated_input_tokens: int
     min_requests: int
+    requests_with_review: int
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ def estimate_book_run(
         else:
             chunks += len(chunk_paragraph_ranges(chapter.paragraphs, max_tokens=max_chunk_tokens))
 
-    min_requests = chunks * editor_and_fidelity + (paragraphs if opinion else 0)
+    min_requests = chunks * editor_and_fidelity
 
     book_name = Path(book.source_epub).name if book.source_epub else "(unnamed book)"
     return RunEstimate(
@@ -112,17 +113,21 @@ def estimate_book_run(
         chunks=chunks,
         estimated_input_tokens=estimated_input_tokens,
         min_requests=min_requests,
+        requests_with_review=min_requests + (paragraphs if opinion else 0),
     )
 
 
 def format_run_estimate(estimate: RunEstimate) -> str:
     """Format a RunEstimate as a concise human-readable summary."""
+    requests = f"{estimate.min_requests:,}"
+    if estimate.requests_with_review > estimate.min_requests:
+        requests += f"–{estimate.requests_with_review:,}"
     return (
         f"Dry-run estimate for {estimate.book_name}: "
         f"{estimate.editable_chapters}/{estimate.selected_chapters} editable chapter(s), "
         f"{estimate.paragraphs:,} paragraph(s), {estimate.chunks:,} chunk(s), "
         f"~{estimate.estimated_input_tokens:,} estimated input tokens, "
-        f"at least {estimate.min_requests:,} model request(s)."
+        f"{requests} model request(s) for one successful pass without resume or retries."
     )
 
 
@@ -210,7 +215,19 @@ def render_json_report(report: RunReport) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
-def write_report(report: RunReport, path: Path) -> Path:
+def validate_report_path(path: Path, books: Collection[Path] = ()) -> None:
+    """Reserve EPUB filenames for books, including aliases through symlinks."""
+    resolved = path.resolve()
+    if (
+        path.suffix.lower() == ".epub"
+        or resolved.suffix.lower() == ".epub"
+        or any(resolved == book.resolve() for book in books)
+    ):
+        raise ValueError("Report path must be separate from EPUB files")
+
+
+def write_report(report: RunReport, path: Path, *, books: Collection[Path] = ()) -> Path:
     """Atomically write a RunReport as JSON (.json) or Markdown (all other extensions)."""
+    validate_report_path(path, books)
     content = render_json_report(report) if path.suffix.lower() == ".json" else render_markdown_report(report)
     return atomic_write_text(path, content, prefix=".report-")

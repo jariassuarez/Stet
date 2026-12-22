@@ -20,7 +20,7 @@ from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES
-from stet.report import estimate_book_run, format_run_estimate, write_report
+from stet.report import estimate_book_run, format_run_estimate, validate_report_path, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
 from stet.utils import discover_epubs, select_chapters, stet_version
@@ -311,6 +311,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(format_run_estimate(estimate))
                 continue
 
+            report_target = None
+            if args.report is not None:
+                report_target = (
+                    args.report / f"{book_source.stem}.md"
+                    if args.report.is_dir()
+                    else (
+                        args.report.with_name(f"{book_source.stem}-{args.report.name}")
+                        if len(sources) > 1
+                        else args.report
+                    )
+                )
+                validate_report_path(report_target, sources)
+
             cancel_event = threading.Event()
             destination = repository.output_path(book, output)
             if args.no_copy and not destination.is_file():
@@ -389,6 +402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     resume=args.resume,
                     settings_hash=checkpoint_settings,
                     bilingual=args.bilingual,
+                    target_language=config.target_language,
                     target_language_metadata=config.target_language if args.update_language else None,
                     cancel_event=cancel_event,
                 )
@@ -414,17 +428,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     usage.completion_tokens,
                     usage.total_tokens,
                 )
-            if args.report is not None and pipeline.last_report is not None:
-                report_target = (
-                    args.report / f"{book_source.stem}.md"
-                    if args.report.is_dir()
-                    else (
-                        args.report.with_name(f"{book_source.stem}-{args.report.name}")
-                        if len(sources) > 1
-                        else args.report
-                    )
-                )
-                saved_report = write_report(pipeline.last_report.with_usage(usage), report_target)
+            if report_target is not None and pipeline.last_report is not None:
+                saved_report = write_report(pipeline.last_report.with_usage(usage), report_target, books=sources)
                 logger.info("Saved report %s", saved_report)
             logger.info("Saved %s", destination)
         return 0
