@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import TypeAdapter, ValidationError
 
 from stet.models import FidelityCheck, ReviewVerdict
-from stet.utils import atomic_write_text, stet_version
+from stet.utils import atomic_write_text, is_xml_text, stet_version
 
 
 def checkpoint_path(output_epub: Path) -> Path:
@@ -94,10 +94,12 @@ class CheckpointStore:
                 index = int(key)
                 if field == "reviews":
                     try:
-                        store.reviews[index] = _REVIEW_DRAFT.validate_python(value)
+                        draft = _REVIEW_DRAFT.validate_python(value)
+                        if all(map(is_xml_text, draft.candidate)):
+                            store.reviews[index] = draft
                     except ValidationError:
                         continue
-                elif isinstance(value, list) and all(isinstance(p, str) for p in value):
+                elif isinstance(value, list) and all(isinstance(p, str) and is_xml_text(p) for p in value):
                     target = store.chapters if field == "chapters" else store.decisions
                     target[index] = list(value)
         return store

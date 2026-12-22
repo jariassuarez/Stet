@@ -85,6 +85,15 @@ def language_to_bcp47(language: str) -> str | None:
     return None
 
 
+def translation_hint(source: str, target: str) -> bool | None:
+    """Compare declared primary languages, leaving unknown languages to the guards."""
+    src = language_to_bcp47(source)
+    dst = language_to_bcp47(target)
+    if not src or not dst or src in {"mul", "und", "zxx"}:
+        return None
+    return src.partition("-")[0] != dst.partition("-")[0]
+
+
 def update_opf_language(opf_bytes: bytes, language_code: str) -> bytes:
     """Update (or add) <dc:language> inside an OPF XML document."""
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
@@ -110,6 +119,11 @@ class TextSlot:
     element: etree._Element
     attribute: str
     text: str
+
+    @property
+    def owner(self) -> etree._Element | None:
+        """Tail text is part of the parent, outside the preceding element."""
+        return self.element.getparent() if self.attribute == "tail" else self.element
 
 
 @dataclass
@@ -198,7 +212,7 @@ class ChapterExtractor:
         if not isinstance(element.tag, str):
             return
         tag = etree.QName(element).localname.lower()
-        if tag in {"head", "script", "style", "noscript", "svg", "math"}:
+        if tag in {"head", "script", "style", "noscript", "svg", "math", "rt", "rp", "rtc"}:
             return
         if tag in cls.BLOCK_TAGS or tag in {"br", "hr"}:
             yield None
@@ -221,7 +235,11 @@ class ChapterExtractor:
     @staticmethod
     def from_bytes(content: bytes, filename: str, source_path: str) -> Chapter:
         document = ChapterDocument.parse(content, filename)
-        return Chapter([text for text, _ in document.paragraphs()], source_path)
+        chapter = Chapter([text for text, _ in document.paragraphs()], source_path)
+        root = document.tree.getroot()
+        if root is not None:
+            chapter.source_language = root.get("{http://www.w3.org/XML/1998/namespace}lang") or root.get("lang") or ""
+        return chapter
 
 
 class ChapterHtmlSerializer:
@@ -291,7 +309,7 @@ class ChapterHtmlSerializer:
     def _insert_bilingual_source(
         slots: list[TextSlot], original: str, last_anchor: dict[etree._Element, etree._Element]
     ) -> None:
-        anchor: etree._Element | None = slots[0].element
+        anchor = slots[0].owner
         # Comments, processing instructions, and entities have a non-string
         # tag; walk up to the markup element that owns them.
         while anchor is not None and not isinstance(anchor.tag, str):
@@ -376,8 +394,44 @@ class ChapterHtmlSerializer:
                 if cursor < end:
                     slot_index += 1
                     slot_end += len(slots[slot_index].text)
-        for slot, parts in zip(slots, pieces, strict=True):
-            setattr(slot.element, slot.attribute, "".join(parts))
+        mapped = ["".join(parts) for parts in pieces]
+        if replacement.strip() and len(slots) > 1:
+            ChapterHtmlSerializer._keep_link_text(slots, mapped)
+        for slot, value in zip(slots, mapped, strict=True):
+            setattr(slot.element, slot.attribute, value)
+
+    @staticmethod
+    def _keep_link_text(slots: list[TextSlot], mapped: list[str]) -> None:
+        """Keep a clickable label when a rewrite moves all text outside a link."""
+        links: dict[etree._Element, list[int]] = {}
+        for index, slot in enumerate(slots):
+            owner = slot.owner
+            while owner is not None:
+                if isinstance(owner.tag, str) and etree.QName(owner).localname.lower() == "a":
+                    if owner.get("href"):
+                        links.setdefault(owner, []).append(index)
+                    break
+                owner = owner.getparent()
+
+        linked = {idx for indices in links.values() for idx in indices}
+        for indices in links.values():
+            if any(mapped[i].strip() for i in indices) or not any(slots[i].text.strip() for i in indices):
+                continue
+            # Transfer an adjacent word without changing the paragraph or stealing another link's label.
+            left, right = indices[0], indices[-1]
+            if right + 1 < len(slots) and right + 1 not in linked:
+                match = re.match(r"\s*\S+", mapped[right + 1])
+                if match:
+                    mapped[right] += match[0]
+                    mapped[right + 1] = mapped[right + 1][match.end() :]
+                    continue
+            if left and left - 1 not in linked:
+                match = re.search(r"\S+\s*$", mapped[left - 1])
+                if match:
+                    mapped[left] = match[0] + mapped[left]
+                    mapped[left - 1] = mapped[left - 1][: match.start()]
+                    continue
+            raise ValueError("Cannot preserve link text after editing")
 
 
 class EpubParser:
@@ -406,17 +460,17 @@ class EpubParser:
         return None
 
     @staticmethod
-    def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str], tuple[str, str]]:
+    def _parse_opf(opf_path: str | IO[bytes]) -> tuple[dict[str, str], list[str], tuple[str, str, str]]:
         """Parse the OPF manifest and spine."""
         try:
             parser = etree.XMLParser(resolve_entities=False, no_network=True)
             tree = etree.parse(opf_path, parser)
         except (etree.XMLSyntaxError, OSError):
             logger.debug("Failed to parse OPF: %s", opf_path)
-            return {}, [], ("", "")
+            return {}, [], ("", "", "")
         root = tree.getroot()
         if root is None:
-            return {}, [], ("", "")
+            return {}, [], ("", "", "")
         ns = {"opf": "http://www.idpf.org/2007/opf"}
 
         manifest = root.find("opf:manifest", ns)
@@ -453,7 +507,7 @@ class EpubParser:
 
         logger.debug("OPF parsed: %d manifest item(s), %d spine ref(s)", len(manifest_map), len(spine_refs))
         ncx_href = manifest_map.get(spine.get("toc", ""), "") if spine is not None else ""
-        return manifest_map, spine_refs, (nav_href, ncx_href)
+        return manifest_map, spine_refs, (nav_href, ncx_href, root.findtext(f".//{{{_DC_NS}}}language") or "")
 
     @staticmethod
     def _archive_path(href: str, directory: str = "") -> str | None:
@@ -507,7 +561,7 @@ class EpubParser:
                     titles.setdefault(target, title)
         return titles
 
-    def _chapter_paths(self, archive: zipfile.ZipFile) -> tuple[list[str], dict[str, str]]:
+    def _chapter_paths(self, archive: zipfile.ZipFile) -> tuple[list[str], dict[str, str], str]:
         names = [item.filename for item in archive.infolist() if not item.is_dir()]
         entries = set(names)
         if len(entries) != len(names):
@@ -515,11 +569,12 @@ class EpubParser:
         candidates = {name for name in entries if name.lower().endswith((".html", ".htm", ".xhtml"))}
         opf_path = self.find_opf_archive_path(archive)
         titles: dict[str, str] = {}
+        language = ""
         if opf_path is not None:
             with archive.open(opf_path) as opf:
-                manifest, spine, navigation = self._parse_opf(opf)
+                manifest, spine, (nav, ncx, language) = self._parse_opf(opf)
             directory = posixpath.dirname(opf_path)
-            for href in reversed(navigation):
+            for href in (ncx, nav):
                 nav_path = self._archive_path(href, directory)
                 if nav_path is not None:
                     titles.update(self._navigation_titles(archive, nav_path))
@@ -528,20 +583,21 @@ class EpubParser:
                 ordered = (self._archive_path(manifest.get(ref, ""), directory) for ref in spine)
                 resolved = list(dict.fromkeys(path for path in ordered if path is not None and path in candidates))
                 if resolved:
-                    return resolved, titles
+                    return resolved, titles, language
 
         logger.debug("No usable spine found, sorting HTML documents by filename")
-        return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path)), titles
+        return sorted(candidates, key=lambda path: (natural_sort_key(posixpath.basename(path)), path)), titles, language
 
     def parse(self, epub_file: str) -> Book:
         """Read chapter documents from an EPUB archive in reading order."""
         book = Book()
         book.source_epub = epub_file
         with zipfile.ZipFile(epub_file) as archive:
-            paths, titles = self._chapter_paths(archive)
+            paths, titles, language = self._chapter_paths(archive)
             for path in paths:
                 chapter = ChapterExtractor.from_bytes(archive.read(path), path, path)
                 chapter.title = titles.get(path, "")
+                chapter.source_language = chapter.source_language or language
                 book.chapters.append(chapter)
         logger.debug("Parsed %s with %d chapter(s)", epub_file, len(book.chapters))
         return book

@@ -217,3 +217,11 @@ def test_manual_review_resumes_pending_without_reediting(tmp_path, mocker, minim
     second_pipeline.run(reopened)
     assert len(calls) == 2
     assert second_pipeline.chapter_reviews[1].edited[0].startswith("Edited ")
+
+
+def test_checkpoint_ignores_invalid_xml_in_saved_results(tmp_path):
+    path = tmp_path / "checkpoint.json"
+    store = CheckpointStore(path, "abc")
+    store.record(0, ["valid"])
+    store.record(1, ["bad\x00text"])
+    assert CheckpointStore.load(path, "abc").chapters == {0: ["valid"]}

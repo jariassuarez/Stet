@@ -11,14 +11,15 @@ from typing import Literal
 
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
+from stet.epub import translation_hint
 from stet.guards import find_paragraph_guard_issue
 from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 from stet.prompts import EditIntensity
 from stet.report import ChapterOutcome, ChapterReport, RunReport
 from stet.repository import EpubRepository
-from stet.services import CorrectionService, ReviewService
-from stet.utils import estimate_tokens, select_chapters, validate_chapter_range
+from stet.services import ChunkedFidelityCheck, CorrectionService, ReviewService
+from stet.utils import estimate_tokens, is_xml_text, select_chapters, validate_chapter_range
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,7 @@ class BookCorrectionPipeline:
         review_checkpoint: CheckpointStore | None = None,
         bilingual: bool = False,
         target_language_metadata: str | None = None,
+        target_language: str = "",
         defer_save: bool = False,
         on_event: Callable[[PipelineEvent], None] | None = None,
         on_chapter_ready: Callable[[ChapterReviewContext], None] | None = None,
@@ -125,6 +127,7 @@ class BookCorrectionPipeline:
         self._review_checkpoint = review_checkpoint
         self._bilingual = bilingual
         self._target_language_metadata = target_language_metadata
+        self._target_language = target_language or target_language_metadata or ""
         self._defer_save = defer_save
         self._on_event = on_event
         self._on_chapter_ready = on_chapter_ready
@@ -173,33 +176,46 @@ class BookCorrectionPipeline:
         )
         return self._review.check_fidelity(chapter)
 
+    def _guard_failure(self, chapter: Chapter, verdict: ReviewVerdict | None = None) -> _EvaluationResult | None:
+        if not self._enable_guards:
+            return None
+        issue = find_paragraph_guard_issue(
+            chapter.paragraphs,
+            chapter.corrected,
+            intensity=self._intensity,
+            glossary=self._glossary,
+            is_translation=translation_hint(chapter.source_language, self._target_language),
+        )
+        if issue is None:
+            return None
+        idx, message = issue
+        return _EvaluationResult(
+            feedback=message,
+            flagged_paragraphs=[idx] if idx is not None else None,
+            guard_note=message,
+            review_verdict=verdict,
+        )
+
     def _evaluate_attempt(self, chapter: Chapter, index: int, attempt: int, total: int) -> _EvaluationResult:
         self._check_cancelled()
-        if not any(paragraph.strip() for paragraph in chapter.corrected):
-            return _EvaluationResult(feedback="Return the chapter text with its original paragraphs.")
         if len(chapter.corrected) != len(chapter.paragraphs):
             return _EvaluationResult(
                 feedback="Return one result per input paragraph, using an empty string for a removed watermark."
             )
-        if self._enable_guards:
-            guard_issue = find_paragraph_guard_issue(
-                chapter.paragraphs,
-                chapter.corrected,
-                intensity=self._intensity,
-                glossary=self._glossary,
-            )
-            if guard_issue is not None:
-                para_idx, message = guard_issue
-                return _EvaluationResult(
-                    feedback=message,
-                    flagged_paragraphs=[para_idx] if para_idx is not None else None,
-                    guard_note=message,
-                )
+        if not all(map(is_xml_text, chapter.corrected)):
+            chapter.corrected = []
+            return _EvaluationResult(feedback="Remove invalid XML control characters from the edited text.")
+        if not any(paragraph.strip() for paragraph in chapter.corrected):
+            return _EvaluationResult(feedback="Return the chapter text with its original paragraphs.")
+        if failure := self._guard_failure(chapter):
+            return failure
 
         verdict: ReviewVerdict | None = None
         if self._opinion:
-            # Select the better-written version independently for every paragraph.
             verdict = self._run_review(chapter, index, attempt, total)
+            # Review can reinstate an original that violates a required glossary mapping.
+            if self._glossary and (failure := self._guard_failure(chapter, verdict)):
+                return failure
 
         fidelity: FidelityCheck | None = None
         if self._fidelity:
@@ -287,7 +303,11 @@ class BookCorrectionPipeline:
                         message=evaluation.feedback,
                     )
                 )
-                if evaluation.flagged_paragraphs:
+                if isinstance(last_fidelity, ChunkedFidelityCheck):
+                    self._correction.correct_with_feedback(
+                        chapter, evaluation.feedback, feedback_by_start=last_fidelity.feedback_by_start
+                    )
+                elif evaluation.flagged_paragraphs:
                     self._correction.correct_with_feedback(
                         chapter, evaluation.feedback, flagged_paragraphs=evaluation.flagged_paragraphs
                     )
@@ -594,6 +614,15 @@ class BookCorrectionPipeline:
         self._check_cancelled()
         if self._on_chapter_review is not None:
             self._apply_manual_reviews(book, indices, total, start, chapter_reports, attempt_outcomes)
+        elif self._on_batch_wait is not None:
+            # The console publishes decisions during each pause, including any restored decisions.
+            for idx in self.chapter_reviews:
+                chapter = book.chapters[idx]
+                draft = attempt_outcomes[idx]
+                changed = chapter.corrected and chapter.corrected != chapter.paragraphs
+                chapter_reports[idx] = self._chapter_report(
+                    chapter, idx, "accepted" if changed else "kept_original", draft.attempts, draft.feedback_history
+                )
 
         self._check_cancelled()
         elapsed = time.perf_counter() - start
