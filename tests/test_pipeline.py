@@ -931,6 +931,6 @@ def test_translation_skips_style_review_including_manual_diagnostics(mocker):
     )
     pipeline.run(book)
     assert pipeline.chapter_reviews[0].auto_outcome == "accepted"
-    assert pipeline.chapter_reviews[1].auto_outcome == "kept_original"
+    assert pipeline.chapter_reviews[1].auto_outcome == "translation_failed"
     model.review.assert_not_called()
     assert model.check_fidelity.called

@@ -282,6 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repository = EpubRepository()
         style_guide = config.style_guide or None
         chunk_limit = config.max_chunk_tokens or None
+        incomplete = False
         for book_source in sources:
             book = EpubParser().parse(str(book_source), protect_inline=config.mode == "translation")
             if not book.chapters:
@@ -454,14 +455,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if report_target is not None and pipeline.last_report is not None:
                 saved_report = write_report(pipeline.last_report.with_usage(usage), report_target, books=sources)
                 logger.info("Saved report %s", saved_report)
-            logger.info("Saved %s", destination)
             if (
                 config.mode == "translation"
                 and pipeline.last_report is not None
                 and (warning := pipeline.last_report.translation_warning())
             ):
-                logger.warning("%s", warning)
-        return 0
+                logger.error("%s", warning)
+                incomplete = True
+            else:
+                logger.info("Saved %s", destination)
+        return 1 if incomplete else 0
     except OpenAIError as exc:
         # Remote error bodies can contain request data or credentials.
         logger.error(

@@ -3,6 +3,7 @@
 import difflib
 import re
 from collections import Counter
+from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
@@ -257,7 +258,7 @@ class GuardIssue(NamedTuple):
     term: str | None = None
 
 
-def find_paragraph_guard_issue(
+def iter_paragraph_guard_issues(
     originals: list[str],
     edited: list[str],
     *,
@@ -269,14 +270,15 @@ def find_paragraph_guard_issue(
     mode: Mode | None = None,
     source_language: str = "",
     target_language: str = "",
-) -> GuardIssue | None:
-    """Return the first rejected paragraph, its editor feedback and a safe diagnostic."""
+) -> Iterator[GuardIssue]:
+    """Yield violations in chapter order with separate editor feedback and safe diagnostics."""
     if len(originals) != len(edited):
-        return GuardIssue(
+        yield GuardIssue(
             None,
             "Return one result per input paragraph, using an empty string for a removed watermark.",
             f"paragraph count mismatch (expected {len(originals)}, got {len(edited)})",
         )
+        return
 
     joined_orig = " ".join(originals)
     joined_edit = " ".join(edited)
@@ -307,23 +309,25 @@ def find_paragraph_guard_issue(
     # Prevent models from wiping out a chapter by returning empty strings for non-watermark paragraphs.
     blanked_indices = [i for i, (o, n) in enumerate(zip(originals, edited, strict=True)) if o.strip() and not n.strip()]
     if len(originals) >= 3 and len(blanked_indices) > len(originals) / 2:
-        return GuardIssue(
-            blanked_indices[0],
+        yield GuardIssue(
+            None,
             f"Too many paragraphs ({len(blanked_indices)}/{len(originals)}) were blanked out; "
             "only remove genuine watermarks and preserve all story paragraphs.",
             f"blanked {len(blanked_indices)} of {len(originals)} paragraphs",
         )
+        return
 
     for idx, (orig, new) in enumerate(zip(originals, edited, strict=True)):
         copied_label = False
         if mode == "translation":
             plain = inline_text(orig, new)
             if plain is None:
-                return GuardIssue(
+                yield GuardIssue(
                     idx,
                     f"Paragraph {idx} must preserve each numbered ⟦1:phrase⟧ marker around its translation.",
                     "missing or damaged inline marker",
                 )
+                continue
             if is_translation:
                 copied_label = any(
                     _copied_prose(a, b, target_language)
@@ -334,7 +338,7 @@ def find_paragraph_guard_issue(
         new_clean = new.strip()
         if not new_clean:
             if len(orig_clean) > _MAX_WATERMARK_CHARS:
-                return GuardIssue(
+                yield GuardIssue(
                     idx,
                     f"Paragraph {idx} was deleted ({len(orig_clean)} chars); "
                     "only use empty strings for short watermarks, not story paragraphs.",
@@ -348,7 +352,7 @@ def find_paragraph_guard_issue(
             and _dominant_script(orig_clean) != _dominant_script(new_clean)
             and (sum(c.isalpha() for c in orig_clean) >= 5 and any(c.isalpha() for c in new_clean))
         ):
-            return GuardIssue(
+            yield GuardIssue(
                 idx,
                 f"Paragraph {idx} changed script. Correct the existing language without translating.",
                 "writing system changed",
@@ -358,7 +362,7 @@ def find_paragraph_guard_issue(
             and is_translation
             and (copied_label or _copied_prose(orig_clean, new_clean, target_language))
         ):
-            return GuardIssue(
+            yield GuardIssue(
                 idx,
                 f"Paragraph {idx} appears untranslated. Translate all source prose into {target_language}, "
                 "including headings and text inside numbered markers.",
@@ -368,7 +372,7 @@ def find_paragraph_guard_issue(
         missing_nums = _missing_numbers(orig_clean, new_clean)
         if missing_nums:
             listed = ", ".join(missing_nums[:4])
-            return GuardIssue(
+            yield GuardIssue(
                 idx,
                 f"Paragraph {idx} dropped or altered numbers ({listed}); preserve all original numbers.",
                 f"{len(missing_nums)} missing or altered numeric values",
@@ -386,7 +390,7 @@ def find_paragraph_guard_issue(
                     and contains_term(orig_clean, src, case_sensitive=sensitive)
                     and not contains_term(new_clean, dst)
                 ):
-                    return GuardIssue(
+                    yield GuardIssue(
                         idx,
                         f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.",
                         "required form missing",
@@ -398,14 +402,14 @@ def find_paragraph_guard_issue(
 
         length_ratio = len(new_clean) / len(orig_clean)
         if length_ratio < min_ratio:
-            return GuardIssue(
+            yield GuardIssue(
                 idx,
                 f"Paragraph {idx} was shortened too much ({length_ratio:.0%} of original length); "
                 "do not summarize or omit details.",
                 f"length {length_ratio:.0%} below minimum {min_ratio:.0%}",
             )
         if length_ratio > max_ratio:
-            return GuardIssue(
+            yield GuardIssue(
                 idx,
                 f"Paragraph {idx} expanded too much ({length_ratio:.0%} of original length); "
                 "do not add new details or commentary.",
@@ -415,14 +419,12 @@ def find_paragraph_guard_issue(
         if sim_floor > 0.0:
             sim = paragraph_similarity(orig_clean, new_clean)
             if sim < sim_floor:
-                return GuardIssue(
+                yield GuardIssue(
                     idx,
                     f"Paragraph {idx} was rewritten too heavily for {intensity} intensity "
                     f"(similarity {sim:.0%}); stay closer to the original phrasing and structure.",
                     f"similarity {sim:.0%} below minimum {sim_floor:.0%}",
                 )
-
-    return None
 
 
 def check_paragraph_guards(
@@ -442,7 +444,7 @@ def check_paragraph_guards(
 
     Returns actionable feedback naming the first offending paragraph, or None if valid.
     """
-    issue = find_paragraph_guard_issue(
+    issues = iter_paragraph_guard_issues(
         originals,
         edited,
         intensity=intensity,
@@ -454,4 +456,5 @@ def check_paragraph_guards(
         source_language=source_language,
         target_language=target_language,
     )
+    issue = next(issues, None)
     return issue.feedback if issue is not None else None

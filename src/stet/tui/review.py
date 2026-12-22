@@ -92,7 +92,11 @@ class LiveChapterModal(ModalScreen[bool]):
     def refresh_progress(self, changed: range | None = None) -> None:
         total = len(self._originals)
         status = self.progress.status
-        self.query_one("#reedit-btn", Button).display = self._can_reedit and status in ("accepted", "kept original")
+        self.query_one("#reedit-btn", Button).display = self._can_reedit and status in (
+            "accepted",
+            "kept original",
+            "translation failed",
+        )
         if self.progress.stage in ("editing", "re_editing", "reviewing"):
             status += f" · {self.progress.completed}/{total} paragraphs"
         self.query_one("#live-status", Static).update(status)

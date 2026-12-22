@@ -98,7 +98,8 @@ class Model:
         return next(self.checks, FidelityCheck(has_issues=False, issues="", recommendation=""))
 
 
-def run(path, model, *args, language="Spanish", mode="translation"):
+def run(path, model, *args, language="Spanish", mode="translation", expected_status=0):
+    before = path.read_bytes()
     out = path.parent / "out"
     with patch.object(cli, "OpenAILLMClient", return_value=model):
         result = cli.main(
@@ -116,7 +117,8 @@ def run(path, model, *args, language="Spanish", mode="translation"):
                 *args,
             ]
         )
-    assert result == 0
+    assert result == expected_status
+    assert path.read_bytes() == before
     return out / path.name
 
 
@@ -138,8 +140,8 @@ def test_chunk_counts_cannot_cancel_out(tmp_path):
     path = make_book(tmp_path, "<p>Open it.</p><p>Go away.</p><p>Come in.</p><p>Stop it.</p>")
     first = [["Ábrelo."], ["Entra.", "Entra.", "Para."]]
     model = Model(first * 3)
-    output = run(path, model, "--max-chunk-tokens", "4", "--no-opinion", "--no-fidelity")
-    assert paragraphs(output) == paragraphs(path), model.retries
+    output = run(path, model, "--max-chunk-tokens", "4", "--no-opinion", "--no-fidelity", expected_status=1)
+    assert not output.exists(), model.retries
     assert model.retries
 
 
@@ -365,8 +367,9 @@ def test_opf_language_without_chapter_language_guides_translation(tmp_path):
 
 def test_rejected_translation_keeps_source_language(tmp_path):
     path = make_book(tmp_path, "<p>Wait 42 days.</p>")
-    output = run(path, Model([["Espera."]] * 3), "--update-language")
-    with zipfile.ZipFile(output) as archive:
+    output = run(path, Model([["Espera."]] * 3), "--update-language", expected_status=1)
+    assert not output.exists()
+    with zipfile.ZipFile(path) as archive:
         assert ET.fromstring(archive.read("package.opf")).findtext(".//{*}language") == "en"
 
 
@@ -467,23 +470,30 @@ def test_translation_retries_copied_prose_before_fidelity(tmp_path):
     path = make_book(tmp_path, f"<p>{source}</p><p>It was raining.</p>")
     first = [source, "Llovía."]
     second = ["El tren llegó con retraso.", "Llovía."]
-    model = Model([first, second], prefer=[source, "Llovía."])
+    model = Model([first, [second[0]]], prefer=[source, "Llovía."])
     output = run(path, model)
     assert paragraphs(output) == second
     assert len(model.retries) == 1
     assert "Spanish" in model.retries[0][1]
+    assert "It was raining" not in model.retries[0][0]
 
 
 def test_translation_retries_untranslated_paragraph_even_without_model_checks(tmp_path):
     path = make_book(
         tmp_path, "<p>The train arrived.</p><p>The passengers stepped onto the platform.</p><p>It was raining.</p>"
     )
-    model = Model([["Llegó el tren.", "The passengers stepped onto the platform.", "Llovía."]] * 3)
-    output = run(path, model, "--no-opinion", "--no-fidelity")
+    model = Model(
+        [
+            ["Llegó el tren.", "The passengers stepped onto the platform.", "Llovía."],
+            ["The passengers stepped onto the platform."],
+            ["The passengers stepped onto the platform."],
+        ]
+    )
+    output = run(path, model, "--no-opinion", "--no-fidelity", expected_status=1)
     assert len(model.retries) == 2
-    assert paragraphs(output) == paragraphs(path)
+    assert not output.exists()
     report = json.loads((tmp_path / "report.json").read_text())
-    assert report["chapters"][0]["status"] == "kept_original"
+    assert report["chapters"][0]["status"] == "translation_failed"
 
 
 def test_translation_keeps_names_numbers_and_target_text(tmp_path):
@@ -518,10 +528,10 @@ def test_translation_preserves_whole_link_and_bilingual_source(tmp_path):
 def test_translation_rejects_lost_or_empty_markers(tmp_path, bad):
     path = make_book(tmp_path, '<p><a href="#n">The train</a> arrives.</p>')
     model = Model([[bad]] * 3)
-    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French", expected_status=1)
     assert len(model.retries) == 2
     assert "⟦1:The train⟧ arrives." in model.retries[0][0]
-    assert paragraphs(output) == paragraphs(path)
+    assert not output.exists()
 
 
 def test_correction_refuses_script_switch(tmp_path):
@@ -542,9 +552,9 @@ def test_translation_detects_copied_prose_with_stale_target_metadata(tmp_path):
 def test_translation_preserves_unmarked_numbers_in_link(tmp_path):
     path = make_book(tmp_path, '<p><a href="#n">Room 1</a> is open.</p>')
     model = Model([["⟦1:La chambre⟧ est ouverte."]] * 3)
-    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French", expected_status=1)
     assert len(model.retries) == 2
-    assert paragraphs(output) == paragraphs(path)
+    assert not output.exists()
 
 
 def test_translation_retries_english_inside_translated_link(tmp_path):
@@ -903,14 +913,16 @@ def test_decision_log_records_every_rejection_before_retry_and_survives_restart(
         [paragraphs(path), target, target],
         checks=[problem("private model payload", [1]), problem("private model payload", [0])],
     )
-    output = run(path, model, language="French")
-    assert paragraphs(output) == paragraphs(path)
+    output = run(path, model, language="French", expected_status=1)
+    assert not output.exists()
     text = log.read_text()
     assert "row 00" in text and "chapter 3" in text and "translation" in text
     assert "attempt 1/3 rejected" in text and "untranslated" in text
     assert "attempt 2/3 rejected" in text and "fidelity" in text and "omission" in text
     assert "attempt 3/3 rejected" in text and "paragraph 0" in text and "paragraph 1" in text
-    assert "kept_original" in text and "private" not in text and "train" not in text
+    assert (
+        "translation_failed" in text and "kept_original" not in text and "private" not in text and "train" not in text
+    )
     run(path, Model([target]), language="French")
     assert log.read_text().startswith(text) and "accepted" in log.read_text()[len(text) :]
 
@@ -937,10 +949,20 @@ def test_translation_glossary_log_and_console_explain_failure_without_prose(tmp_
             console = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
             assert "attempt 3/3 rejected" in console and "manual glossary" in console
             assert "stet.log" in console
-            assert "Untranslated rows" in console
+            assert "Untranslated rows" in console and "Translation incomplete" in console
+            assert not (tmp_path / "out" / "book.epub").exists()
+            from textual.widgets import DataTable
+
+            table = app.query_one("#chapters", DataTable)
+            assert table.get_row("0")[2].plain == "translation failed"
+            assert all(cell.style == "red" for cell in table.get_row("0"))
+            app._populate_chapter_table()
+            assert all(cell.style == "red" for cell in table.get_row("0"))
+            app.handle_command("/commit")
+            assert not (tmp_path / "out" / "book.epub").exists()
             log = (tmp_path / "out" / "book.epub.stet.log").read_text()
             assert log.count("manual glossary") == 3
-            assert "paragraph 0" in log and "kept_original" in log
+            assert "paragraph 0" in log and "translation_failed" in log and "kept_original" not in log
             assert all(word not in log + console for word in ("Mira", "Marie", "Mirabelle", "train"))
 
     asyncio.run(scenario())
@@ -1014,3 +1036,116 @@ def test_glossary_log_preserved_after_cancel(tmp_path):
             assert "train" not in text and "accepted" not in text
 
     asyncio.run(scenario())
+
+
+def test_translation_repairs_every_bad_paragraph_in_one_pass(tmp_path):
+    from stet.glossary import LearnedGlossary
+
+    path = make_book(
+        tmp_path,
+        "<p>Mira arrived.</p><p>The train stopped.</p><p>Leo left.</p><p>Wait 42 days.</p><p>Mira and Leo met.</p>",
+    )
+    terms = LearnedGlossary(path, "translation", "French")
+    terms.learn(["Mira and Leo"], ["Mira et Leo"], {"Mira": "Mira", "Leo": "Leo"})
+    first = ["Elle arriva.", "Le train s’arrêta.", "Il partit.", "Attendez.", "Ils se rencontrèrent."]
+    target = ["Mira arriva.", first[1], "Leo partit.", "Attendez 42 jours.", "Mira et Leo se rencontrèrent."]
+    model = Model([first, [target[0]], [target[2]], [target[3]], [target[4]]])
+    output = run(path, model, language="French")
+    assert paragraphs(output) == target
+    assert len(model.retries) == 4
+    notes = [note for _, note in model.retries]
+    assert all("Paragraph 0" in note for note in notes)
+    assert "Mira" in notes[0] and "Leo" not in notes[0]
+    assert "Leo" in notes[1] and "Mira" not in notes[1]
+    assert "42" in notes[2] and "Leo" not in notes[2]
+    assert "Mira" in notes[3] and "Leo" in notes[3]
+    log = (output.parent / "book.epub.stet.log").read_text()
+    assert "attempt 2/3 accepted" in log
+    assert all(f"paragraph {i}" in log for i in [0, 2, 3, 4])
+    assert "Mira" not in log and "Leo" not in log
+
+
+def test_failed_translation_stays_pending_and_resumes_only_failed_row(tmp_path, minimal_epub_path):
+    from pathlib import Path
+
+    from stet.checkpoint import checkpoint_path
+
+    path = Path(minimal_epub_path)
+    before = path.read_bytes()
+    target = ["Chapitre 1", "La nuit était sombre.", "Le vent hurlait.", "Une silhouette apparut."]
+    second = ["Chapitre 2", "Le matin révéla la vérité.", "Tout avait changé.", "Un trésor caché fut découvert."]
+    model = Model([target, [], [], []])
+    args = [
+        "--input",
+        str(path),
+        "--output",
+        str(tmp_path / "out"),
+        "--mode",
+        "translation",
+        "--language",
+        "French",
+        "--max-workers",
+        "1",
+        "--report",
+        str(tmp_path / "summary.json"),
+    ]
+    with patch.object(cli, "OpenAILLMClient", return_value=model):
+        assert cli.main(args) == 1
+    dest = tmp_path / "out" / path.name
+    chapters = EpubParser().parse(str(dest)).chapters
+    assert chapters[0].paragraphs == target
+    assert len(chapters[1].paragraphs) == 1 and "/retry 1" in chapters[1].paragraphs[0]
+    report = json.loads((tmp_path / "summary.json").read_text())
+    assert report["summary"]["translation_failed"] == 1 and report["summary"]["kept_original"] == 0
+    assert report["chapters"][1]["status"] == "translation_failed"
+    assert json.loads(checkpoint_path(dest).read_text())["chapters"] == {"0": target}
+    retry = Model([second])
+    with patch.object(cli, "OpenAILLMClient", return_value=retry):
+        assert cli.main(args) == 0
+    assert retry.requests == 2
+    assert [c.paragraphs for c in EpubParser().parse(str(dest)).chapters] == [target, second]
+    assert not checkpoint_path(dest).exists()
+    assert path.read_bytes() == before
+
+
+def test_rejected_translation_never_replaces_existing_output(tmp_path):
+    path = make_book(tmp_path, "<p>The train arrived.</p>")
+    dest = run(path, Model([["Le train est arrivé."]]), language="French")
+    before = dest.read_bytes()
+    for extra in ([], ["--no-copy"]):
+        with patch.object(cli, "OpenAILLMClient", return_value=Model([paragraphs(path)] * 3)):
+            assert (
+                cli.main(
+                    [
+                        "--input",
+                        str(path),
+                        "--output",
+                        str(dest.parent),
+                        "--mode",
+                        "translation",
+                        "--language",
+                        "French",
+                        *extra,
+                    ]
+                )
+                == 1
+            )
+        assert dest.read_bytes() == before
+
+
+def test_translation_output_limit_is_logged_without_repeating_request(tmp_path):
+    from stet import llm
+
+    path = make_book(tmp_path, "<p>The train arrived.</p>")
+
+    class TruncatedModel(Model):
+        def correct(self, text):
+            self.requests += 1
+            raise llm.OutputLimitError("correction")
+
+    model = TruncatedModel([])
+    output = run(path, model, language="French", expected_status=1)
+    assert model.requests == 1 and not output.exists()
+    log = (output.parent / "book.epub.stet.log").read_text()
+    assert "attempt 1/3 rejected" in log and "output token limit" in log
+    assert "translation_failed" in log

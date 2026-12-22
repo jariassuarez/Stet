@@ -18,7 +18,7 @@ from stet.llm import TokenUsage
 from stet.prompts import Mode
 from stet.utils import atomic_write_text, estimate_tokens, select_chapters
 
-ChapterOutcome = Literal["accepted", "kept_original", "skipped"]
+ChapterOutcome = Literal["accepted", "kept_original", "translation_failed", "skipped"]
 
 
 class DecisionLog:
@@ -33,7 +33,7 @@ class DecisionLog:
         self._language = language_to_bcp47(language) or "unknown"
 
     def record(self, index: int, attempt: int, decision: str, reason: str = "") -> None:
-        if self._reedit and decision == "kept_original":
+        if self._reedit and decision in ("kept_original", "translation_failed"):
             decision = "re-edit rejected, output unchanged"
         chapter = self._book.chapters[index]
         heading = chapter.paragraphs[0] if chapter.paragraphs else ""
@@ -103,12 +103,16 @@ class RunReport:
     def skipped_count(self) -> int:
         return sum(1 for chapter in self.chapters if chapter.status == "skipped")
 
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for chapter in self.chapters if chapter.status == "translation_failed")
+
     def translation_warning(self) -> str:
-        """List source fallbacks by console row so a reader can retry them."""
-        rows = [str(ch.chapter_index) for ch in self.chapters if ch.status == "kept_original"]
+        """List failed translations by console row so a reader can retry them."""
+        rows = [str(ch.chapter_index) for ch in self.chapters if ch.status == "translation_failed"]
         if not rows:
             return ""
-        return f"Untranslated rows ({len(rows)}): {', '.join(rows)}. See the decision log for reasons."
+        return f"Translation incomplete. Untranslated rows ({len(rows)}): {', '.join(rows)}. See the decision log for reasons."
 
     def with_usage(self, usage: TokenUsage) -> "RunReport":
         """Return a copy of this report with recorded API token usage attached."""
@@ -193,7 +197,7 @@ def render_markdown_report(report: RunReport) -> str:
         f"- **Elapsed:** {report.elapsed_seconds:.1f}s",
         f"- **Chapters:** {len(report.chapters)} total "
         f"({report.accepted_count} accepted, {report.kept_original_count} kept_original, "
-        f"{report.skipped_count} skipped)",
+        f"{report.failed_count} translation_failed, {report.skipped_count} skipped)",
     ]
     if report.usage.requests or report.usage.total_tokens:
         lines.append(
@@ -240,6 +244,7 @@ def render_json_report(report: RunReport) -> str:
             "accepted": report.accepted_count,
             "kept_original": report.kept_original_count,
             "skipped": report.skipped_count,
+            "translation_failed": report.failed_count,
         },
         "usage": {
             "requests": report.usage.requests,

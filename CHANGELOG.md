@@ -6,13 +6,13 @@ Correction remains the default. To translate a book, select `/mode translation` 
 
 - Skip the paragraph style reviewer in translation mode so it cannot replace translated passages with the source. Keep fidelity checks and manual review available.
 - Learn character and place names from accepted chapters and manual commits. View saved terms with `/glossary`. Manual entries take precedence, and learned translations stay separate by target language.
-- Record the reason for every rejected attempt and the final decision in `<output>.epub.stet.log`. List untranslated rows when an automatic translation finishes. Retry those rows when resuming an interrupted translation.
-- Match learned names by source capitalization and allow French articles to change with the sentence. Repair a missing glossary form in its paragraph and check the whole chapter again.
+- Record the reason for every rejected attempt and the final decision in `<output>.epub.stet.log`. Mark failed translations in red and retry them on compatible resume. A fresh partial EPUB shows a retry notice for a failed chapter. The CLI exits with status 1 for an incomplete translation.
+- Match learned names by source capitalization and allow French articles to change with the sentence. Repair all locally flagged translation paragraphs in a pass and check the whole chapter again.
 - Double-click a completed chapter and choose **Re-edit** during or after an automatic run. Keep the previous result if the replacement fails.
 - Open active and completed chapters while processing continues. Follow the colored rows and console messages as each chapter moves through editing and review.
 - Read the output EPUB as chapters finish. Automatic runs publish after each accepted chapter. Manual review still waits for your commit.
 - Recall commands with ↑ and ↓. Reopen chapters after cancellation without bracketed text breaking the review screen.
-- Keep paragraphs aligned and suppress reasoning on local Gemma 4 E4B. Improve checks for copied prose, numbers, links and ruby text, and send retry feedback to the affected paragraphs.
+- Keep paragraphs aligned and suppress reasoning on local Gemma 4 E4B. Bound editor output to 6,144 tokens per request and reject truncated responses. Improve checks for copied prose, numbers, links and ruby text, and send retry feedback to the affected paragraphs.
 
 **Upgrading from v0.7.0**  Finish any in-progress run before upgrading if you need to resume its checkpoint. Checkpoints are version-specific. To continue from a known chapter in an existing output EPUB, use `--no-copy --initial N` with the same source and output directory. Chapter numbers start at zero.
 

@@ -6,11 +6,11 @@ import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
 from stet.models import FidelityCheck, ReviewVerdict
+from stet.report import ChapterOutcome
 from stet.utils import atomic_write_text, is_xml_text, stet_version
 
 
@@ -29,7 +29,7 @@ def settings_fingerprint(**settings: object) -> str:
 class ReviewDraft:
     """A candidate and its diagnostics, pending a human decision."""
 
-    outcome: Literal["accepted", "kept_original", "skipped"]
+    outcome: ChapterOutcome
     attempts: int
     feedback_history: tuple[str, ...] = ()
     candidate: tuple[str, ...] = ()
