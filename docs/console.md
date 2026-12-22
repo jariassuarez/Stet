@@ -25,7 +25,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `Ctrl+K` | Open **Providers, API Keys & Models** modal (Editor, Reviewer, Fidelity tabs) |
 | `Ctrl+O` | Open **Editing & Translation Options** modal (language, intensity, temperature, workers, checks) |
 | `Ctrl+R` | Start processing the selected book |
-| `Ctrl+X` | Gracefully cancel an active run (preserves any existing output EPUB) |
+| `Ctrl+X` | Cancel an active run and keep chapters already saved |
 | `Ctrl+Q` | Quit Stet |
 | `Esc` | Close the active modal dialog |
 
@@ -63,6 +63,10 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/quit` | Exit Stet |
 
 The chapter list uses EPUB navigation titles where available and filenames otherwise. Use `/skip 0 4` to leave chapters 0 and 4 untouched by a run or estimate. Indices always refer to the original reading order.
+
+During a run, double-click an active or completed chapter, or select its row and press `Enter`. The read-only viewer shows the original beside the current result. The editor fills in each chunk when the model responds. Review advances paragraph by paragraph. The viewer stays open as the chapter moves through checks, retries and acceptance. Press `Esc` to return to the table. The Console pane records each chapter’s stages and outcome, even if other chapters finish first.
+
+Automatic runs save each accepted chapter before marking it accepted. In manual mode, wait for the review pause and open the row again to make changes.
 
 In the review screen, press `c` to toggle changed-only view and `f` to cycle through fidelity flags. **Edit** lets you type your own wording. Choose **Commit chapter** to publish your choices. To resume a paused review, open the same source with the same output, chapter selection, and editing settings, enable manual review, and run again. Changes typed in an open dialog become durable when you commit the chapter.
 
