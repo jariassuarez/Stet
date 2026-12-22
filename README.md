@@ -6,7 +6,7 @@ Stet corrects and polishes EPUBs, including books that have already been transla
 
 Use Python 3.12 or newer and uv 0.11 or newer. Stet requires a model endpoint that supports Chat Completions with JSON Schema structured responses. The default configuration targets a local server such as LM Studio.
 
-For local Gemma 4 E4B, Stet requests direct answers in all roles and suppresses the model’s thinking tokens. A long French translation can still take thousands of output tokens. Translation skips style review. In correction mode, optional style review makes a separate request for each changed, nonempty paragraph.
+For local Gemma 4 E4B, Stet requests direct answers in all roles and suppresses the model’s thinking tokens. A long translation can still take thousands of output tokens. Stet requests at most 6,144 output tokens per local Gemma editor call, with smaller budgets for short paragraphs. Review and fidelity calls request at most 768 each. Translation skips style review. In correction mode, optional style review makes a separate request for each changed, nonempty paragraph.
 
 ```bash
 git clone https://github.com/jariassuarez/Stet.git
@@ -99,11 +99,11 @@ Correction enables style review and fidelity by default. Translation skips style
 
 In translation mode, Stet checks for copied prose and missing link or ruby labels before the fidelity check. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.
 
-**Why did Stet keep the original?** Open the decision log beside the output EPUB. For `output/book.epub`, follow it with `tail -f output/book.epub.stet.log`. Stet appends the reason for each rejected attempt, the affected paragraph when available, and the final outcome. The log survives cancellation and omits prose and model replies. Rows and paragraph indices start at zero.
+**Why did an attempt fail?** Open the decision log beside the output EPUB. For `output/book.epub`, follow it with `tail -f output/book.epub.stet.log`. Stet appends the reason for each rejected attempt, the affected paragraph when available, and the final outcome. The log survives cancellation and omits prose and model replies. Rows and paragraph indices start at zero.
 
-An automatic translation lists untranslated rows at the end. Use `/retry N` for one row or double-click it and select **Re-edit**. Resuming an interrupted automatic translation with matching settings retries retained originals and reuses accepted chapters.
+Failed translations appear in red. The CLI exits with status 1 if any remain. In a fresh partial EPUB, the failed chapter shows a retry notice. With `--no-copy`, an existing chapter stays untouched. If no translation succeeds, Stet leaves the destination alone. Use `/retry N` for one row or double-click it and select **Re-edit**. Run again with matching settings and resume enabled to retry pending translations and reuse accepted chapters.
 
-The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. Automatic runs update the output EPUB after each accepted chapter. You can open the book before the run finishes. If your reader caches the file, reopen it to see newer chapters. A cancellation or failure preserves the last successful update. Run again with the same settings to resume from the checkpoint. Manual review still waits for you to commit your choices.
+The editor makes up to three content attempts for a chapter. Correction retains the original after three rejections. Translation repairs all locally flagged paragraphs in each pass and checks the combined result. A truncated translation fails immediately so the same oversized request is not repeated. Automatic runs update the output EPUB after each accepted chapter. You can open the book before the run finishes. If your reader caches the file, reopen it to see newer chapters. A cancellation or failure preserves the last successful update. Run again with the same settings to resume from the checkpoint. Manual review still waits for you to commit your choices.
 
 ## Configuration
 
@@ -129,7 +129,7 @@ Stet resolves settings with the following precedence: **CLI flags > Process envi
 | Output EPUB must be separate | Use an output directory that keeps the generated file separate from the source. |
 | Model request fails | Check the base URL, key, and exact loaded model name. Confirm that the server supports structured JSON Schema output. |
 | A model reaches its context limit | Use a model with a larger context window. Reduce `--max-chunk-tokens` to fit the source and result into the context window. |
-| Stet keeps the original text | Check the adjacent `.epub.stet.log` for each rejection. For a glossary mismatch, inspect `/glossary` before using `/retry N`. |
+| Stet rejects a chapter | Check the adjacent `.epub.stet.log` for each rejection. For a glossary mismatch, inspect `/glossary` before using `/retry N`. |
 | Output EPUB is missing in `--no-copy` mode | Run once without `--no-copy` to create the output EPUB. |
 
 Stet is intended for unencrypted, text-based EPUBs. It edits prose inside existing markup. It has no OCR, DRM support, document-level reflow, full EPUB conformance validation, or guarantee that a model catches every change in meaning. Avoid simultaneous runs against the same output file.

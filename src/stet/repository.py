@@ -64,10 +64,12 @@ class EpubRepository:
         fresh_copy: bool = False,
         bilingual: bool = False,
         target_language: str | None = None,
+        pending_translations: Iterable[int] = (),
     ) -> None:
         """Apply selected chapter decisions together, including restoring rejected edits."""
         indices = list(chapter_indices)
-        for index in indices:
+        pending = set(pending_translations)
+        for index in [*indices, *pending]:
             if not 0 <= index < len(book.chapters):
                 raise IndexError(f"Chapter index {index} out of range")
         destination = self.output_path(book, output_dir)
@@ -77,7 +79,8 @@ class EpubRepository:
             raise FileNotFoundError(f"{label} not found: {baseline}")
 
         chapters = {book.chapters[index].source_path: book.chapters[index] for index in indices}
-        if not chapters:
+        notices = {book.chapters[i].source_path: i for i in pending}
+        if not chapters and not notices:
             if fresh_copy:
                 self.save_copy(book, output_dir)
             return
@@ -94,7 +97,7 @@ class EpubRepository:
             zipfile.ZipFile(baseline) as current,
             zipfile.ZipFile(temporary, "w") as updated,
         ):
-            missing = chapters.keys() - set(current.namelist())
+            missing = (chapters.keys() | notices.keys()) - set(current.namelist())
             if missing:
                 raise ValueError(f"Chapter(s) missing from output EPUB: {', '.join(sorted(missing))}")
 
@@ -112,7 +115,12 @@ class EpubRepository:
             updated.comment = current.comment
             for entry in current.infolist():
                 chapter = chapters.get(entry.filename)
-                if chapter is not None:
+                if entry.filename in notices:
+                    content = ChapterHtmlSerializer.pending_translation(
+                        source.read(entry.filename), entry.filename, notices[entry.filename]
+                    )
+                    updated.writestr(copy(entry), content)
+                elif chapter is not None:
                     content = ChapterHtmlSerializer.update(source.read(entry.filename), chapter, bilingual=bilingual)
                     updated.writestr(copy(entry), content)
                 elif opf_path is not None and lang_code is not None and entry.filename == opf_path:

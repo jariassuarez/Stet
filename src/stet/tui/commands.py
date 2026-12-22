@@ -460,7 +460,7 @@ def _cmd_report(app: "StetApp", args: list[str]) -> None:
     app._write_log(
         f"[bold]Last run ({escape_markup(rep.book_name)}):[/] "
         f"{rep.accepted_count} accepted, {rep.kept_original_count} kept original, "
-        f"{rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
+        f"{rep.failed_count} failed, {rep.skipped_count} skipped in {rep.elapsed_seconds:.1f}s "
         f"({rep.usage.total_tokens:,} tokens / {rep.usage.requests:,} requests)."
     )
 

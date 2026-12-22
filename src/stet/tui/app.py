@@ -234,6 +234,8 @@ class StetApp(App[int]):
 
     def _chapter_cells(self, index: int, status: str, attempt: str = "-", color: str = "") -> tuple[Text, ...]:
         values = (f"{index:02d}", self.state.chapter_titles[index], status, attempt)
+        if status == "translation failed":
+            color = "red"
         return tuple(Text(value, style=color) for value in values)
 
     def _set_chapter_row(self, index: int, status: str, attempt: str = "-", *, done: bool = False) -> None:
@@ -612,13 +614,13 @@ class StetApp(App[int]):
                 )
             else:
                 warning = report.translation_warning() if report and snap.mode == "translation" else ""
-                self.call_from_thread(
-                    self._on_run_finished,
-                    f"[bold green]Saved {escape_markup(str(destination))}[/]{usage_suffix} "
+                summary = (
+                    f"[bold red]{warning}[/] Use /retry N to try a row again.{usage_suffix}"
+                    if warning
+                    else f"[bold green]Saved {escape_markup(str(destination))}[/]{usage_suffix} "
                     "[dim](double-click any chapter to inspect diffs & verdicts)[/]"
-                    + (f"\n[bold yellow]{warning}[/] Use /retry N to try a row again." if warning else ""),
-                    True,
                 )
+                self.call_from_thread(self._on_run_finished, summary, True)
         except PipelineCancelledError:
             self.call_from_thread(
                 self._on_run_finished, "[yellow]Run cancelled. Saved chapters remain in the output.[/]"
@@ -642,7 +644,7 @@ class StetApp(App[int]):
                 f"{escape_markup(event.reason)}"
             )
             return
-        done = event.stage in ("accepted", "kept_original", "skipped")
+        done = event.stage in ("accepted", "kept_original", "translation_failed", "skipped")
         if event.chapter_index is not None and event.chapter_index in self._row_keys:
             stage_labels = {
                 "editing": "editing...",
@@ -651,6 +653,7 @@ class StetApp(App[int]):
                 "re_editing": f"re-editing ({event.attempt}/3)...",
                 "accepted": "accepted",
                 "kept_original": "kept original",
+                "translation_failed": "translation failed",
                 "skipped": "skipped",
             }
             label = (
@@ -908,7 +911,7 @@ class StetApp(App[int]):
                 store = CheckpointStore.load(
                     checkpoint_path(dest), file_sha256(snap.book_path), settings_hash=_checkpoint_settings(snap)
                 )
-                if index in store.chapters:
+                if store.chapters:
                     store.record(index, chapter.corrected)
             if learned := snap.learned_glossary():
                 learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
@@ -1032,7 +1035,7 @@ class StetApp(App[int]):
                 chapter = self._last_book.chapters[index]
                 if live is None:
                     live = LiveChapter(self._chapter_results[index][0])
-                    live.values = dict(enumerate(chapter.corrected or chapter.paragraphs))
+                    live.values = dict(enumerate(ctx.edited if ctx else chapter.corrected or chapter.paragraphs))
                 self.push_screen(
                     LiveChapterModal(
                         index, tuple(chapter.paragraphs), live, can_reedit=self._reedit_requests is not None
@@ -1052,6 +1055,13 @@ class StetApp(App[int]):
         self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
 
     def _commit_chapters(self, book: Book, indices: list[int], *, label: str) -> None:
+        if self.state.mode == "translation":
+            for idx in indices:
+                ctx = self._chapter_reviews.get(idx)
+                if ctx and ctx.auto_outcome == "translation_failed" and not book.chapters[idx].corrected:
+                    raise ValueError(
+                        f"Translation failed for row {idx}. Use /retry {idx} or edit it before committing."
+                    )
         repo = EpubRepository()
         dest = repo.output_path(book, self.state.output_dir)
         fresh = self._fresh_commit_pending or ((not self.state.no_copy) and (not dest.is_file()))

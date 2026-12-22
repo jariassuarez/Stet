@@ -132,7 +132,7 @@ class CorrectionService:
         flagged = {i for i in flagged_paragraphs or [] if 0 <= i < len(chapter.paragraphs)}
         aligned = len(chapter.corrected) == len(chapter.paragraphs)
         if paragraph_only and flagged and aligned:
-            # Isolate a missing translated name without regenerating the surrounding prose.
+            # Split out every rejected paragraph and reuse the intervals between them.
             boundaries = sorted({0, len(chapter.paragraphs), *flagged, *(i + 1 for i in flagged)})
             ranges = list(zip(boundaries[:-1], boundaries[1:], strict=True))
         merged: list[str] = []
@@ -144,6 +144,8 @@ class CorrectionService:
             if feedback_by_start is not None:
                 reuse = aligned and start not in feedback_by_start
                 note = feedback_by_start.get(start, feedback)
+                if paragraph_only and not reuse and note:
+                    note = _localize_chunk_feedback(note, start, end, [0])
             elif feedback is not None and len(ranges) > 1:
                 local = sorted(i - start for i in flagged if start <= i < end)
                 reuse = aligned and bool(flagged) and not local

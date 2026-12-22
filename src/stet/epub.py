@@ -333,6 +333,17 @@ class ChapterHtmlSerializer:
         )
 
     @staticmethod
+    def pending_translation(content: bytes, source_path: str, index: int) -> bytes:
+        """Leave anchors and markup in place but show a retry notice instead of source prose."""
+        document = ChapterDocument.parse(content, source_path)
+        notice = f"⚠ Stet · /retry {index}"
+        for _, slots in document.paragraphs():
+            for slot in slots:
+                setattr(slot.element, slot.attribute, notice)
+                notice = ""
+        return document.render()
+
+    @staticmethod
     def update(content: bytes, chapter: Chapter, *, bilingual: bool = False) -> bytes:
         """Replace editable text in an existing document, preserving its elements."""
         if not chapter.corrected or chapter.corrected == chapter.paragraphs:
