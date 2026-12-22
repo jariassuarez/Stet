@@ -5,13 +5,15 @@ import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 
-from stet.prompts import EditIntensity
+from stet.epub import inline_phrases, inline_text, language_to_bcp47, translation_hint
+from stet.prompts import EditIntensity, Mode
 
 _NUMBER_RE = re.compile(r"(?<!\d)[+−-]?\d+(?:[\u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)*(?!\d)")
 _WORD_RE = re.compile(r"[a-zA-ZÀ-ÿĀ-ž]+")
 _LATIN_ALNUM_CHARS = "0-9A-Za-zÀ-ÿĀ-ž"
 _MIN_CHECK_CHARS = 25
 _MAX_WATERMARK_CHARS = 250
+_NAVIGATION_LABELS = frozenset({"next", "previous", "back", "contents", "chapter", "first", "last", "home"})
 
 _LANGUAGE_STOPWORDS: dict[str, frozenset[str]] = {
     "en": frozenset({"the", "and", "that", "with", "from", "this", "have", "were", "they", "their", "was", "for"}),
@@ -227,6 +229,21 @@ def paragraph_similarity(original: str, edited: str) -> float:
     return difflib.SequenceMatcher(None, original, edited).ratio()
 
 
+def _copied_prose(original: str, candidate: str, target: str) -> bool:
+    """Catch verbatim prose while allowing numbers, proper names and likely target-language lines."""
+    words = re.findall(r"[^\W\d_]+", original)
+    if not words or [w.casefold() for w in words] != re.findall(r"[^\W\d_]+", candidate.casefold()):
+        return False
+    if _dominant_script(original) == "cjk":
+        return sum(map(len, words)) >= 5
+    code = language_to_bcp47(target)
+    if code and code.partition("-")[0] != "en" and words[0].casefold() in _NAVIGATION_LABELS:
+        return True
+    if len(words) < 2 or all(word[0].isupper() for word in words):
+        return False
+    return not code or _dominant_latin_language(original) != code.partition("-")[0]
+
+
 def find_paragraph_guard_issue(
     originals: list[str],
     edited: list[str],
@@ -235,6 +252,9 @@ def find_paragraph_guard_issue(
     glossary: dict[str, str] | None = None,
     enforce_similarity: bool = True,
     is_translation: bool | None = None,
+    mode: Mode | None = None,
+    source_language: str = "",
+    target_language: str = "",
 ) -> tuple[int | None, str] | None:
     """Run fast deterministic drift checks across aligned paragraphs.
 
@@ -248,6 +268,14 @@ def find_paragraph_guard_issue(
     joined_edit = " ".join(edited)
     orig_script = _dominant_script(joined_orig)
     edit_script = _dominant_script(joined_edit)
+    if mode == "translation":
+        code = language_to_bcp47(target_language)
+        detected = _dominant_latin_language(joined_orig)
+        is_translation = translation_hint(source_language, target_language) is not False or bool(
+            detected and code and detected != code.partition("-")[0]
+        )
+    elif mode == "correction":
+        is_translation = False
     same_script = orig_script == edit_script
     cross_language = (
         is_translation
@@ -272,6 +300,17 @@ def find_paragraph_guard_issue(
         )
 
     for idx, (orig, new) in enumerate(zip(originals, edited, strict=True)):
+        copied_label = False
+        if mode == "translation":
+            plain = inline_text(orig, new)
+            if plain is None:
+                return idx, f"Paragraph {idx} must preserve each numbered ⟦1:phrase⟧ marker around its translation."
+            if is_translation:
+                copied_label = any(
+                    _copied_prose(a, b, target_language)
+                    for a, b in zip(inline_phrases(orig), inline_phrases(new), strict=True)
+                )
+            orig, new = plain
         orig_clean = orig.strip()
         new_clean = new.strip()
         if not new_clean:
@@ -283,6 +322,22 @@ def find_paragraph_guard_issue(
                 )
             # Intentional watermark removal slot.
             continue
+
+        if (
+            mode == "correction"
+            and _dominant_script(orig_clean) != _dominant_script(new_clean)
+            and (sum(c.isalpha() for c in orig_clean) >= 5 and any(c.isalpha() for c in new_clean))
+        ):
+            return idx, f"Paragraph {idx} changed script. Correct the existing language without translating."
+        if (
+            mode == "translation"
+            and is_translation
+            and (copied_label or _copied_prose(orig_clean, new_clean, target_language))
+        ):
+            return idx, (
+                f"Paragraph {idx} appears untranslated. Translate all source prose into {target_language}, "
+                "including headings and text inside numbered markers."
+            )
 
         missing_nums = _missing_numbers(orig_clean, new_clean)
         if missing_nums:
@@ -333,6 +388,9 @@ def check_paragraph_guards(
     glossary: dict[str, str] | None = None,
     enforce_similarity: bool = True,
     is_translation: bool | None = None,
+    mode: Mode | None = None,
+    source_language: str = "",
+    target_language: str = "",
 ) -> str | None:
     """Run fast deterministic drift checks across aligned paragraphs.
 
@@ -345,5 +403,8 @@ def check_paragraph_guards(
         glossary=glossary,
         enforce_similarity=enforce_similarity,
         is_translation=is_translation,
+        mode=mode,
+        source_language=source_language,
+        target_language=target_language,
     )
     return issue[1] if issue is not None else None

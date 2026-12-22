@@ -6,11 +6,11 @@ Running `stet` with no arguments in an interactive terminal opens a full-screen,
 stet
 ```
 
-You can also pre-populate the console from CLI flags with `stet --tui --input book.epub --language Spanish`, or bypass the console for scripts and CI with `stet --no-tui ...` (passing any flags without `--tui` already runs headlessly).
+You can also pre-populate the console from CLI flags with `stet --tui --input book.epub --mode translation --language Spanish`, or bypass the console for scripts and CI with `stet --no-tui ...` (passing any flags without `--tui` already runs headlessly).
 
 ## Workspace layout
 
-- **Top bar**: Displays the installed Stet version, active editor model, masked API key (`sk••••1234`), target language, edit intensity, and temperature.
+- **Top bar**: Displays the installed Stet version, current mode, active editor model, masked API key (`sk••••1234`), target language, edit intensity, and temperature.
 - **Session summary**: Shows the selected EPUB, chapter count, selected chapter range, output directory, and active pipeline checks/workers.
 - **Chapters pane**: Live table of chapters in the selected range showing status (`ready`, `queued`, `editing...`, `reviewing...`, `fidelity...`, `re-editing`, `accepted`, `kept original`, `skipped`) and attempt count.
 - **Console pane**: Scrollable activity log for command output, `/test` endpoint checks, run summaries, and errors (API keys and raw provider error bodies are never logged).
@@ -36,7 +36,8 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/book [path]` | Open the book picker modal, or select an `.epub` file directly |
 | `/model [name]` | Open the provider/API key modal, or set the editor model name directly |
 | `/options` | Open the editing & translation options modal |
-| `/language <lang>` | Set the target language (e.g., `English`, `Spanish`, `French`, `Japanese`) |
+| `/mode [correction\|translation]` | Show or change the current mode. Correction is the default. Changing modes clears stale review and report state. |
+| `/language <lang>` | Set the editing language or translation target (e.g., `English`, `Spanish`, `French`, `Japanese`) |
 | `/intensity <level>` | Set how heavily to edit prose: `light`, `balanced`, or `deep` |
 | `/temp <0.0-2.0\|default>` | Set the editor sampling temperature, or reset to provider default |
 | `/workers <N>` | Set maximum chapters processed concurrently (`>= 1`) |
@@ -48,7 +49,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
 | `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`). Switching endpoints resets the editor key to the preset default. Supply the new provider’s key if required. |
-| `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and minimum model requests |
+| `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and the model request range for one pass |
 | `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a separate Markdown/JSON file. After batch review, counts reflect committed choices |
 | `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |
 | `/review [on\|off\|<chapter>]` | Toggle manual review mode (defers EPUB save until you double-click chapters to inspect side-by-side diffs & verdicts or run `/commit`), or review a single chapter directly |
@@ -76,7 +77,9 @@ In the review screen, press `c` to toggle changed-only view and `f` to cycle thr
 
 ## Edit intensity levels & guardrails
 
-Use the book’s current language for correction, including when you’re editing an existing translation. Choose a different target language for translation. Intensity controls how heavily the editor revises the prose.
+Use **Correction** to polish a book in its current language, including an existing translation. Intensity controls how heavily the editor revises the prose. To translate, use **Ctrl+O** to select **Translation** and the destination language, or run `/mode translation` followed by `/language French`. Use `/mode correction` to switch back. Use `/save` to persist your selection.
+
+When manually editing translations, keep each numbered link or ruby marker, such as `⟦1:chapitre suivant⟧`, around the equivalent phrase. You can move the phrase within the paragraph while keeping the numbers in order. The markers do not appear in the saved book.
 
 | Intensity | Behavior |
 | --- | --- |
@@ -92,8 +95,8 @@ Stet stores saved settings in `$XDG_CONFIG_HOME/stet/config.json` (defaulting to
 
 Settings are resolved in this precedence order:
 
-1. **CLI flags** (`--model`, `--language`, `--intensity`, `--temperature`, etc.)
-2. **Process environment variables** (`EDITOR_*`, `REVIEWER_*`, `FIDELITY_*`, `TARGET_LANGUAGE`, `EDIT_INTENSITY`, `MAX_WORKERS`, `INPUT_PATH`, `OUTPUT_PATH`)
+1. **CLI flags** (`--model`, `--mode`, `--language`, `--intensity`, `--temperature`, etc.)
+2. **Process environment variables** (`EDITOR_*`, `REVIEWER_*`, `FIDELITY_*`, `STET_MODE`, `TARGET_LANGUAGE`, `EDIT_INTENSITY`, `MAX_WORKERS`, `INPUT_PATH`, `OUTPUT_PATH`)
 3. **Config file** (`~/.config/stet/config.json`)
 4. **Built-in defaults** (`http://localhost:1234/v1`, `lm-studio`, `local`, `English`, `balanced`, `4` workers)
 
@@ -111,6 +114,7 @@ Example `config.json`:
   "max_workers": 4,
   "opinion": true,
   "output_path": "output",
+  "mode": "correction",
   "target_language": "English"
 }
 ```
