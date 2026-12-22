@@ -45,7 +45,7 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/skip [N ...\|clear]` | Replace the list of excluded zero-based chapter indices, clear it, or show it with no arguments |
 | `/opinion <on\|off>` | Enable or disable the style-review pass |
 | `/fidelity <on\|off>` | Enable or disable the factual-fidelity check |
-| `/glossary [add\|rm\|scan [--ai]\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`), scan for recurring proper nouns, or run an AI glossary scan (`scan --ai`) |
+| `/glossary [add\|rm\|scan [--ai]\|clear]` | Show learned and manual terms, manage entries, or scan the book |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
 | `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`). Switching endpoints resets the editor key to the preset default. Supply the new provider’s key if required. |
@@ -92,6 +92,17 @@ When manually editing translations, keep each numbered link or ruby marker, such
 | `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
 
 All runs automatically preserve numbers, enforce locked glossary terms, randomize style-review A/B presentation order to avoid position bias, chunk long chapters at paragraph boundaries, and checkpoint completed chapters next to the output EPUB so interrupted or cancelled runs resume automatically.
+
+## Book glossary
+
+Type `/glossary` or `glossary` to print the current mappings, even during a run. Stet learns character and place names from accepted chapters. Manual review saves names on commit. Earlier runs may have no saved names. In that case the console shows possible names from the opening pages when available. These suggestions do not affect editing.
+
+- `/glossary add Mira=Mira` locks the spelling for this book across modes. Manual entries take precedence.
+- `/glossary rm Mira` removes the manual entry and any learned mapping for that name in the current mode and translation language. A later chapter can teach Stet the name again.
+- `/glossary clear` clears the book’s manual terms and the current set of learned names. Other translation languages keep their learned names.
+- `/glossary scan` lists recurring names from the full book. `/glossary scan --ai` sends an excerpt to the editor and adds its suggestions to the manual glossary.
+
+These changes and scans require an idle console. For chapter-order learning use `/workers 1`. With multiple workers the first accepted spelling wins.
 
 ## Persistent configuration (`~/.config/stet/config.json`)
 

@@ -733,3 +733,98 @@ def test_translation_keeps_blank_lines_inside_one_epub_paragraph(mocker):
     prompt = request.call_args.kwargs["messages"][1]["content"]
     assert json.loads(prompt.partition("=== SOURCE PARAGRAPHS ===")[2]) == {"p0": "Yes\n\nindeed.", "p1": "End"}
     assert chapter.corrected == ["Oui", "Fin"]
+
+
+@pytest.mark.parametrize(
+    "mode,model,structured",
+    [
+        ("correction", "m", True),
+        ("correction", "google/gemma-4-e4b", True),
+        ("translation", "google/gemma-4-e4b", True),
+        ("translation", "m", False),
+    ],
+)
+def test_editor_learns_without_extra_requests_and_refreshes_role_prompts(
+    tmp_path, monkeypatch, mocker, mode, model, structured
+):
+    from stet.domain import Chapter
+    from stet.glossary import LearnedGlossary
+    from stet.services import CorrectionService
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    factory = mocker.patch("stet.llm.OpenAI")
+    chat = factory.return_value.chat.completions
+    request = chat.parse if structured else chat.create
+    target = "York" if mode == "correction" else "Londres"
+    result = (
+        ["Lena met Mira in York.", "Goodbye."] if mode == "correction" else ["Lena rencontre Mira à Londres.", "Adieu."]
+    )
+    source = "York" if mode == "correction" else "London"
+    names = LearnedGlossary(tmp_path / "book.epub", mode, "French")
+    content = {"p0": result[0], "p1": result[1]} if model.startswith("google/") else {"paragraphs": result}
+    content["names"] = [
+        {"source": "Mira", "target": "Mira", "kind": "character"},
+        {"source": source, "target": target, "kind": "place"},
+        {"source": "Unknown", "target": "Mira", "kind": "character"},
+    ]
+
+    def reply(data):
+        return MagicMock(choices=[MagicMock(message=MagicMock(parsed=None, refusal=None, content=json.dumps(data)))])
+
+    request.side_effect = [
+        reply(content),
+        reply({"paragraphs": [target], "names": []}),
+        reply(
+            {
+                "text_a_quality": "",
+                "text_b_quality": "",
+                "comparison": "",
+                "better": "TEXT_B",
+                "reasoning": "",
+                "recommendation": "",
+            }
+        ),
+        reply({"has_issues": False, "issues": "", "recommendation": ""}),
+    ]
+    with OpenAILLMClient(
+        "http://localhost:1235/v1",
+        "test",
+        model,
+        language="French",
+        mode=mode,
+        structured_output=structured,
+        learned=names,
+    ) as client:
+        chapter = Chapter([f"Lena met Mira in {source}.", "Goodbye."])
+        CorrectionService(client).correct(chapter)
+        assert chapter.corrected == result
+        assert request.call_count == 1
+        assert names.entries == {}
+        names.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
+        assert names.entries == {"Mira": "Mira", source: target}
+        if structured:
+            schema = request.call_args.kwargs["response_format"].model_json_schema()
+            assert "names" in schema["properties"]
+            assert next(iter(schema["properties"])) == "names"
+        client.correct(source)
+        client.review(source, target)
+        client.check_fidelity(source, target)
+        for call in request.call_args_list[1:]:
+            system = call.kwargs["messages"][0]["content"]
+            assert f"{source} -> {target}" in system
+            assert "Mira -> Mira" not in system
+
+
+def test_malformed_name_does_not_discard_valid_prose_or_other_names():
+    from stet.models import NamedChapter, translation_schema
+
+    entries = [{"source": "Mira", "target": "Mira", "kind": "character"}, {"kind": "object"}, None]
+    for schema, prose in (
+        (NamedChapter, {"paragraphs": ["Mira."]}),
+        (translation_schema(1, names=True), {"p0": "Mira."}),
+    ):
+        result = schema.model_validate({"names": entries, **prose})
+        assert result.model_dump() == {"names": entries[:1], **prose}
+        assert schema.model_validate({"names": None, **prose}).model_dump() == {"names": [], **prose}
+        with pytest.raises(ValueError):
+            schema.model_validate({"names": entries})

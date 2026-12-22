@@ -91,6 +91,8 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 
 For correction, set `--language` to the language the book already uses (English by default). Choose `light` for proofreading, `balanced` for natural phrasing, or `deep` for literary editing. Changing the language setting alone keeps the selected mode.
 
+Stet learns character and place names as chapters are accepted, or when you commit a manual review. Type `/glossary` during a run to see saved names and manual entries. Correction keeps original spellings. Translation remembers the form used for each target language, such as `London -> Londres` for French. Discovery uses the editor response and costs some extra tokens without a separate model request. You can override an entry with `/glossary add Source=Target`.
+
 Both checks are enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
 
 In translation mode, Stet checks for copied prose and missing link or ruby labels before and after review. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.

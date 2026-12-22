@@ -16,7 +16,7 @@ from stet.checkpoint import settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import PROVIDER_PRESETS, Config, load_config, load_style_guide
 from stet.epub import EpubParser
-from stet.glossary import load_glossary
+from stet.glossary import LearnedGlossary, glossary_path, load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline
 from stet.prompts import VALID_INTENSITIES, VALID_MODES
@@ -280,23 +280,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         repository = EpubRepository()
         style_guide = config.style_guide or None
         chunk_limit = config.max_chunk_tokens or None
-        checkpoint_settings = settings_fingerprint(
-            language=config.target_language,
-            intensity=config.edit_intensity,
-            mode=config.mode,
-            chunk_limit=chunk_limit,
-            glossary=glossary_entries or {},
-            style_guide=style_guide,
-            structured_output=use_structured,
-            editor=(config.editor_base_url, config.editor_model, config.editor_temperature),
-            reviewer=(config.reviewer_base_url, config.reviewer_model, config.reviewer_temperature)
-            if use_opinion
-            else None,
-            fidelity=(config.fidelity_base_url, config.fidelity_model, config.fidelity_temperature)
-            if use_fidelity
-            else None,
-        )
-
         for book_source in sources:
             book = EpubParser().parse(str(book_source), protect_inline=config.mode == "translation")
             if not book.chapters:
@@ -334,6 +317,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.no_copy and not destination.is_file():
                 raise FileNotFoundError(f"Output EPUB not found: {destination}")
 
+            manual = (
+                glossary_entries if glossary_entries is not None else load_glossary(glossary_path(book_source)).entries
+            )
+            learned = LearnedGlossary(book_source, config.mode, config.target_language, manual)
+            checkpoint_settings = settings_fingerprint(
+                language=config.target_language,
+                intensity=config.edit_intensity,
+                mode=config.mode,
+                chunk_limit=chunk_limit,
+                glossary=manual,
+                style_guide=style_guide,
+                structured_output=use_structured,
+                editor=(config.editor_base_url, config.editor_model, config.editor_temperature),
+                reviewer=(config.reviewer_base_url, config.reviewer_model, config.reviewer_temperature)
+                if use_opinion
+                else None,
+                fidelity=(config.fidelity_base_url, config.fidelity_model, config.fidelity_temperature)
+                if use_fidelity
+                else None,
+            )
+
             with ExitStack() as stack:
                 editor = stack.enter_context(
                     OpenAILLMClient(
@@ -344,7 +348,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         language=config.target_language,
                         intensity=config.edit_intensity,
                         mode=config.mode,
-                        glossary=glossary_entries,
+                        glossary=manual or None,
+                        learned=learned,
                         style_guide=style_guide,
                         structured_output=use_structured,
                         cancel_event=cancel_event,
@@ -362,7 +367,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             language=config.target_language,
                             intensity=config.edit_intensity,
                             mode=config.mode,
-                            glossary=glossary_entries,
+                            glossary=manual or None,
+                            learned=learned,
                             style_guide=style_guide,
                             structured_output=use_structured,
                             cancel_event=cancel_event,
@@ -378,7 +384,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             language=config.target_language,
                             intensity=config.edit_intensity,
                             mode=config.mode,
-                            glossary=glossary_entries,
+                            glossary=manual or None,
+                            learned=learned,
                             style_guide=style_guide,
                             structured_output=use_structured,
                             cancel_event=cancel_event,
@@ -408,7 +415,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     intensity=config.edit_intensity,
                     mode=config.mode,
                     enable_guards=True,
-                    glossary=glossary_entries,
+                    glossary=manual or None,
+                    learned=learned,
                     resume=args.resume,
                     settings_hash=checkpoint_settings,
                     bilingual=args.bilingual,

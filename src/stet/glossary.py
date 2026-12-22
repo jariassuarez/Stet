@@ -3,17 +3,20 @@
 import hashlib
 import json
 import re
+import threading
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from stet.config import config_dir
-from stet.prompts import format_glossary_block
+from stet.guards import contains_term
+from stet.prompts import Mode, format_glossary_block
 from stet.utils import atomic_write_text
 
 __all__ = [
     "Glossary",
+    "LearnedGlossary",
     "extract_glossary_candidates",
     "format_glossary_block",
     "glossary_path",
@@ -103,6 +106,107 @@ def save_glossary(glossary: Glossary, path: Path) -> Path:
     """Atomically write a glossary JSON file with owner-only permissions on POSIX."""
     payload = json.dumps(glossary.entries, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     return atomic_write_text(path, payload, prefix=".glossary-", owner_only=True)
+
+
+_PRONOUNS = frozenset(
+    [
+        "i",
+        "me",
+        "my",
+        "we",
+        "us",
+        "our",
+        "you",
+        "your",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "it",
+        "its",
+        "they",
+        "them",
+        "their",
+    ]
+)
+
+
+class LearnedGlossary:
+    """Names confirmed by accepted prose for one book, mode and target language."""
+
+    def __init__(self, book: Path, mode: Mode, language: str, manual: dict[str, str] | None = None) -> None:
+        scope: str = mode
+        if mode == "translation":
+            digest = hashlib.sha256(language.strip().casefold().encode()).hexdigest()[:12]
+            scope = f"translation-{digest}"
+        self.path = glossary_path(book).with_suffix(f".{scope}.auto.json")
+        self._mode = mode
+        self._manual = {term.casefold() for term in manual or {}}
+        self.lock = threading.RLock()
+        self._entries = load_glossary(self.path).entries
+        self.revision = 0
+
+    @property
+    def entries(self) -> dict[str, str]:
+        with self.lock:
+            return {k: v for k, v in self._entries.items() if k.casefold() not in self._manual}
+
+    def relevant(self, text: str) -> dict[str, str]:
+        """Only send terms used in this request, even for very long books."""
+        folded = text.casefold()
+        return {k: v for k, v in self.entries.items() if k.casefold() in folded and contains_term(text, k)}
+
+    def forget(self, source: str | None = None) -> None:
+        """Remove one learned spelling or clear the current book and language."""
+        with self.lock:
+            updated = {k: v for k, v in self._entries.items() if source and k.casefold() != source.casefold()}
+            if updated != self._entries:
+                save_glossary(Glossary(updated), self.path)
+                self._entries = updated
+                self.revision += 1
+
+    def learn(self, originals: list[str], edited: list[str], proposed: dict[str, str]) -> int:
+        """Require actual aligned occurrences and never replace established mappings."""
+        if not proposed or len(originals) != len(edited):
+            return 0
+        with self.lock:
+            known = self._manual | {k.casefold() for k in self._entries}
+            new: dict[str, str] = {}
+            for source, target in proposed.items():
+                if source.casefold() in known or not all(_valid_name(v) for v in (source, target)):
+                    continue
+                if source.islower() or source.casefold() in _PRONOUNS:
+                    continue
+                if self._mode == "correction" and source != target:
+                    continue
+                matches = [i for i, p in enumerate(originals) if contains_term(p, source)]
+                if not any(source in originals[i] for i in matches):
+                    continue
+                if source.casefold() != target.casefold() and any(contains_term(originals[i], target) for i in matches):
+                    continue
+                if not all(contains_term(edited[i], target) for i in matches):
+                    continue
+                if not any(target in edited[i] for i in matches):
+                    continue
+                new[source] = target
+                known.add(source.casefold())
+            if new:
+                updated = self._entries | new
+                save_glossary(Glossary(updated), self.path)
+                self._entries = updated
+                self.revision += 1
+            return len(new)
+
+
+def _valid_name(value: str) -> bool:
+    return (
+        0 < len(value) <= 100
+        and value not in _STOPWORDS
+        and value.isprintable()
+        and any(ch.isalpha() for ch in value)
+        and not any(ch in value for ch in "⟦⟧<>[]{}:/=")
+    )
 
 
 def extract_glossary_candidates(paragraphs: list[str], *, min_count: int = 3, limit: int = 30) -> list[str]:

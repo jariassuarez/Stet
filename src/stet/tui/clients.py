@@ -9,6 +9,7 @@ from typing import Any
 from openai import OpenAIError
 from rich.markup import escape as escape_markup
 
+from stet.glossary import LearnedGlossary
 from stet.llm import TokenUsage
 from stet.tui.state import SessionState
 
@@ -38,6 +39,7 @@ def open_editor_client(
     client_factory: ClientFactory,
     state: SessionState,
     *,
+    learned: LearnedGlossary | None = None,
     include_editing_context: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[Any]:
@@ -50,6 +52,7 @@ def open_editor_client(
         "structured_output": state.structured_output,
     }
     if include_editing_context:
+        kwargs["learned"] = learned
         kwargs["glossary"] = state.glossary or None
         kwargs["style_guide"] = state.style_guide or None
     if cancel_event is not None:
@@ -68,6 +71,7 @@ def open_role_clients(
     client_factory: ClientFactory,
     state: SessionState,
     *,
+    learned: LearnedGlossary | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[RoleClients]:
     """Open editor, reviewer, and fidelity clients under a single ExitStack."""
@@ -78,6 +82,7 @@ def open_role_clients(
         "language": state.target_language,
         "intensity": state.edit_intensity,
         "glossary": state.glossary or None,
+        "learned": learned,
         "style_guide": state.style_guide or None,
         "structured_output": state.structured_output,
     }

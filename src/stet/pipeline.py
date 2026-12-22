@@ -11,6 +11,7 @@ from typing import Literal
 
 from stet.checkpoint import CheckpointStore, ReviewDraft, checkpoint_path, file_sha256
 from stet.domain import Book, Chapter
+from stet.glossary import LearnedGlossary
 from stet.guards import find_paragraph_guard_issue
 from stet.llm import RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
@@ -96,6 +97,7 @@ class BookCorrectionPipeline:
         mode: Mode = "correction",
         enable_guards: bool = False,
         glossary: dict[str, str] | None = None,
+        learned: LearnedGlossary | None = None,
         resume: bool = False,
         settings_hash: str = "",
         review_checkpoint: CheckpointStore | None = None,
@@ -124,6 +126,7 @@ class BookCorrectionPipeline:
         self._mode = mode
         self._enable_guards = enable_guards
         self._glossary = glossary
+        self._learned = learned
         self._resume = resume
         self._settings_hash = settings_hash
         self._review_checkpoint = review_checkpoint
@@ -185,11 +188,14 @@ class BookCorrectionPipeline:
     def _guard_failure(self, chapter: Chapter, verdict: ReviewVerdict | None = None) -> _EvaluationResult | None:
         if not self._enable_guards:
             return None
+        terms = self._glossary
+        if self._learned is not None:
+            terms = self._learned.relevant("\n".join(chapter.paragraphs)) | (terms or {})
         issue = find_paragraph_guard_issue(
             chapter.paragraphs,
             chapter.corrected,
             intensity=self._intensity,
-            glossary=self._glossary,
+            glossary=terms,
             mode=self._mode,
             source_language=chapter.source_language,
             target_language=self._target_language,
@@ -222,7 +228,9 @@ class BookCorrectionPipeline:
         if self._opinion:
             verdict = self._run_review(chapter, index, attempt, total)
             # Review can reinstate untranslated prose or an original that violates the glossary.
-            if (self._glossary or self._mode == "translation") and (failure := self._guard_failure(chapter, verdict)):
+            if (self._glossary or self._learned or self._mode == "translation") and (
+                failure := self._guard_failure(chapter, verdict)
+            ):
                 return failure
 
         fidelity: FidelityCheck | None = None
@@ -283,7 +291,17 @@ class BookCorrectionPipeline:
         last_verdict: ReviewVerdict | None = None
         last_fidelity: FidelityCheck | None = None
         for attempt in range(3):
+            learned = self._learned
+            revision = learned.revision if learned else 0
             evaluation = self._evaluate_attempt(chapter, index, attempt + 1, total)
+            if learned and evaluation.feedback is None and not self._defer_save and self._on_chapter_review is None:
+                # Another worker may have settled on a spelling while these checks ran.
+                with learned.lock:
+                    self._check_cancelled()
+                    if learned.revision != revision:
+                        evaluation = self._guard_failure(chapter, evaluation.review_verdict) or evaluation
+                    if evaluation.feedback is None:
+                        learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
             last_guard = evaluation.guard_note
             last_verdict = evaluation.review_verdict
             last_fidelity = evaluation.fidelity_check
@@ -293,6 +311,7 @@ class BookCorrectionPipeline:
                     attempts=attempt + 1,
                     feedback_history=tuple(feedback_history),
                     candidate=tuple(chapter.corrected),
+                    proposed_names=chapter.proposed_names or None,
                     guard_note=last_guard,
                     review_verdict=last_verdict,
                     fidelity_check=last_fidelity,
@@ -326,6 +345,7 @@ class BookCorrectionPipeline:
             chapter, index, total, last_verdict, last_fidelity
         )
         last_candidate = tuple(chapter.corrected)
+        chapter.proposed_names.clear()
         chapter.corrected = []
         return ReviewDraft(
             outcome="kept_original",
@@ -405,6 +425,7 @@ class BookCorrectionPipeline:
                 if restored is None:
                     restored = list(draft.candidate) if draft.outcome == "accepted" else []
                 res = draft
+                chapter.proposed_names = dict(draft.proposed_names or {})
             elif idx in store.chapters:
                 restored = store.chapters[idx]
                 outcome: ChapterOutcome = (

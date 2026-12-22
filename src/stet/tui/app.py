@@ -20,6 +20,7 @@ from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
 from stet.domain import Book, Chapter
 from stet.epub import EpubParser
+from stet.glossary import LearnedGlossary
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
@@ -75,6 +76,7 @@ class StetApp(App[int]):
         self._chapter_results: dict[int, tuple[str, str]] = {}
         self._last_report: RunReport | None = None
         self._last_book: Book | None = None
+        self._run_glossary: LearnedGlossary | None = None
         self._chapter_reviews: dict[int, ChapterReviewContext] = {}
         self._committed_chapters: set[int] = set()
         self._pending_batch: set[int] = set()
@@ -385,6 +387,7 @@ class StetApp(App[int]):
         self._active_chapters.clear()
         self._chapter_results.clear()
         self._last_book = None
+        self._run_glossary = None
         self._chapter_reviews.clear()
         self._committed_chapters.clear()
         self._fresh_commit_pending = False
@@ -393,7 +396,8 @@ class StetApp(App[int]):
         self._last_report = None
         self._review_checkpoint = None
 
-    def _set_active_book(self, book: Book) -> None:
+    def _set_active_book(self, book: Book, learned: LearnedGlossary | None) -> None:
+        self._run_glossary = learned
         self._last_book = book
 
     def _refresh_live_view(self, live: LiveChapter, changed: range | None = None) -> None:
@@ -440,7 +444,8 @@ class StetApp(App[int]):
         try:
             book = EpubParser().parse(str(snap.book_path), protect_inline=snap.mode == "translation")
             selected = select_chapters(len(book.chapters), snap.initial, snap.final, snap.excluded)
-            self.call_from_thread(self._set_active_book, book)
+            learned = snap.learned_glossary()
+            self.call_from_thread(self._set_active_book, book, learned)
             repository = EpubRepository()
             destination = repository.output_path(book, snap.output_dir)
             if snap.no_copy and not destination.is_file():
@@ -494,8 +499,12 @@ class StetApp(App[int]):
                         bilingual=snap.bilingual,
                         target_language=snap.target_language if snap.update_language else None,
                     )
+                    if learned:
+                        for idx, paragraphs in decisions.items():
+                            proposed = review_checkpoint.reviews[idx].proposed_names or {}
+                            learned.learn(book.chapters[idx].paragraphs, paragraphs, proposed)
                 self.call_from_thread(self._activate_review_checkpoint, review_checkpoint)
-            with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
+            with open_role_clients(self._client_factory, snap, learned=learned, cancel_event=cancel_event) as clients:
                 progress = self._paragraph_progress(book, selected, cancel_event)
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
@@ -523,6 +532,7 @@ class StetApp(App[int]):
                     mode=snap.mode,
                     enable_guards=True,
                     glossary=snap.glossary or None,
+                    learned=learned,
                     resume=snap.resume and not snap.manual_review,
                     settings_hash=checkpoint_settings,
                     review_checkpoint=review_checkpoint,
@@ -730,7 +740,8 @@ class StetApp(App[int]):
         """Run the same checks for a retry or a single manual review, deferring publication."""
         chunk_limit = snap.max_chunk_tokens or None
         progress = self._paragraph_progress(book, [index], cancel_event)
-        with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
+        learned = snap.learned_glossary()
+        with open_role_clients(self._client_factory, snap, learned=learned, cancel_event=cancel_event) as clients:
             pipeline = BookCorrectionPipeline(
                 CorrectionService(
                     clients.editor,
@@ -758,6 +769,7 @@ class StetApp(App[int]):
                 mode=snap.mode,
                 enable_guards=True,
                 glossary=snap.glossary or None,
+                learned=learned,
                 resume=False,
                 bilingual=snap.bilingual,
                 target_language=snap.target_language,
@@ -802,6 +814,8 @@ class StetApp(App[int]):
                 bilingual=snap.bilingual,
                 target_language=snap.target_language if snap.update_language else None,
             )
+            if learned := snap.learned_glossary():
+                learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
             self.call_from_thread(self._on_chapter_retried, index, dest)
         except PipelineCancelledError:
             self.call_from_thread(self._on_run_finished, "[yellow]Retry cancelled. Output unchanged.[/]")
@@ -824,7 +838,8 @@ class StetApp(App[int]):
             if not chapter.paragraphs:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
                 return
-            with open_editor_client(self._client_factory, snap, cancel_event=cancel_event) as editor:
+            learned = snap.learned_glossary()
+            with open_editor_client(self._client_factory, snap, learned=learned, cancel_event=cancel_event) as editor:
                 service = CorrectionService(
                     editor,
                     max_chunk_tokens=snap.max_chunk_tokens or None,
@@ -837,7 +852,7 @@ class StetApp(App[int]):
                 chapter.corrected,
                 intensity=snap.edit_intensity,
                 mode=snap.mode,
-                glossary=snap.glossary or None,
+                glossary=(learned.entries if learned else {}) | snap.glossary,
                 source_language=chapter.source_language,
                 target_language=snap.target_language,
             )
@@ -949,7 +964,11 @@ class StetApp(App[int]):
             target_language=self.state.target_language if self.state.update_language else None,
         )
         self._fresh_commit_pending = False
+        learned = self._run_glossary if self._pipeline_running else self.state.learned_glossary()
         for idx in indices:
+            if learned:
+                chapter = book.chapters[idx]
+                learned.learn(chapter.paragraphs, chapter.corrected, chapter.proposed_names)
             self._committed_chapters.add(idx)
             self._pending_batch.discard(idx)
             _, attempt = self._chapter_results.get(idx, ("", "-"))
@@ -1002,6 +1021,7 @@ class StetApp(App[int]):
             self.pop_screen()
         if self._last_book is not None and self._last_book.source_epub == book.source_epub:
             self._last_book.chapters[index].corrected = list(book.chapters[index].corrected)
+            self._last_book.chapters[index].proposed_names = dict(book.chapters[index].proposed_names)
             target_book = self._last_book
         else:
             target_book = book

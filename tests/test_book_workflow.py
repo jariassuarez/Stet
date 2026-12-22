@@ -644,3 +644,200 @@ def test_mode_switch_never_reuses_previous_mode_checkpoint(tmp_path):
         assert cli.main([*args, "--mode", "translation"]) == 0
     assert translation.requests == 1
     assert paragraphs(out) == ["Le train était en retard."]
+
+
+@pytest.mark.parametrize("mode", ["correction", "translation"])
+def test_cli_collects_names_and_reuses_them_after_restart(tmp_path, mode):
+    import httpx
+    from openai import OpenAI
+
+    path = make_book(tmp_path, "<p>Mira arrived in London.</p>")
+    requests = []
+    place = "Londres" if mode == "translation" else "London"
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        output = "Mira est arrivée à Londres." if mode == "translation" else "Mira arrived in London."
+        content = {
+            "paragraphs": [output],
+            "names": [
+                {"source": "London", "target": place, "kind": "place"},
+                {"source": "Mira", "target": "Mira", "kind": "character"},
+                {"source": "Invented", "target": "Mira", "kind": "character"},
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={
+                "id": "test",
+                "created": 0,
+                "model": "editor",
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": json.dumps(content)},
+                    }
+                ],
+            },
+        )
+
+    def client(**kwargs):
+        return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+    args = [
+        "--input",
+        str(path),
+        "--output",
+        str(tmp_path / "out"),
+        "--mode",
+        mode,
+        "--language",
+        "French",
+        "--no-opinion",
+        "--no-fidelity",
+    ]
+    with patch("stet.llm.OpenAI", client):
+        assert cli.main(args) == 0
+        assert cli.main(args) == 0
+    assert len(requests) == 2
+    assert "names" in requests[0]["response_format"]["json_schema"]["schema"]["properties"]
+    assert next(iter(requests[0]["response_format"]["json_schema"]["schema"]["properties"])) == "names"
+    assert "characters and places" in requests[0]["messages"][1]["content"]
+    system = requests[1]["messages"][0]["content"]
+    assert f"London -> {place}" in system
+    assert "Mira -> Mira" in system
+    assert "Invented" not in system
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_tui_learns_only_on_acceptance_and_manages_entries(tmp_path, manual):
+    from stet.glossary import LearnedGlossary
+    from stet.models import NamedChapter
+
+    path = make_book(tmp_path, "<p>Mira walk to London.</p>")
+    state = SessionState.from_config(load_config(), input_path=path, output_dir=tmp_path / "out")
+    state.manual_review = manual
+    state.opinion = state.fidelity = False
+
+    class Editor(Model):
+        def edit_paragraphs(self, paragraphs, previous, feedback):
+            return NamedChapter.model_validate(
+                {
+                    "paragraphs": ["Mira walks to London."],
+                    "names": [
+                        {"kind": "character", "source": "Mira", "target": "Mira"},
+                        {"kind": "place", "source": "London", "target": "London"},
+                    ],
+                }
+            )
+
+    def saved():
+        return LearnedGlossary(path, "correction", "English").entries
+
+    async def scenario():
+        app = StetApp(state, client_factory=lambda *a, **k: Editor([]))
+        async with app.run_test(size=(120, 48)) as pilot:
+            execute_command(app, "/run")
+            if manual:
+                async with asyncio.timeout(5):
+                    while not app._pending_batch:
+                        await pilot.pause(0.03)
+                assert saved() == {}
+                execute_command(app, "/commit")
+            await app.workers.wait_for_complete()
+            assert saved() == {"Mira": "Mira", "London": "London"}
+            with patch.object(app, "_write_log") as log:
+                execute_command(app, "/glossary")
+                assert "Mira -> Mira" in log.call_args.args[0]
+                execute_command(app, "/mode translation")
+                execute_command(app, "/glossary")
+                assert "Mira" not in log.call_args.args[0]
+                execute_command(app, "/mode correction")
+            execute_command(app, "/glossary rm Mira")
+            assert saved() == {"London": "London"}
+            execute_command(app, "/glossary clear")
+            assert saved() == {}
+        assert paragraphs(path) == ["Mira walk to London."]
+
+    asyncio.run(scenario())
+
+
+def test_console_shows_glossary_during_next_chapter(tmp_path, minimal_epub_path):
+    from textual.widgets import Input, RichLog
+
+    from stet.models import DiscoveredName, NamedChapter
+
+    path = tmp_path / "ongoing.epub"
+    with zipfile.ZipFile(minimal_epub_path) as source, zipfile.ZipFile(path, "w") as archive:
+        for member in source.infolist():
+            archive.writestr(member, source.read(member).replace(b"A strange figure", b"Mira from London"))
+    state = SessionState.from_config(load_config(), input_path=path, output_dir=tmp_path / "out")
+    state.opinion = state.fidelity = False
+    state.max_workers = 1
+    state.glossary = {"Elias": "Elias"}
+    editing_second = threading.Event()
+    release = threading.Event()
+
+    class Editor(Model):
+        def edit_paragraphs(self, paragraphs, previous, feedback):
+            if "Chapter 2" in paragraphs[0]:
+                editing_second.set()
+                assert release.wait(timeout=10)
+                return paragraphs
+            return NamedChapter(
+                paragraphs=paragraphs,
+                names=[
+                    DiscoveredName(kind="character", source="Mira", target="Mira"),
+                    DiscoveredName(kind="place", source="London", target="London"),
+                ],
+            )
+
+    async def scenario():
+        app = StetApp(state, client_factory=lambda *a, **k: Editor([]))
+        async with app.run_test(size=(140, 48)) as pilot:
+            execute_command(app, "/run")
+            try:
+                async with asyncio.timeout(5):
+                    while not editing_second.is_set():
+                        await pilot.pause(0.03)
+                log = app.query_one("#log", RichLog)
+                cmd = app.query_one("#command-input", Input)
+                for command in ("/glossary", "glossary"):
+                    log.clear()
+                    cmd.focus()
+                    cmd.value = command
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    text = "\n".join(line.text for line in log.lines)
+                    assert "Mira -> Mira" in text and "London -> London" in text
+                    assert "Elias -> Elias" in text
+                    assert "Learned (2)" in text and "Manual (1)" in text
+                    assert app._pipeline_running
+            finally:
+                release.set()
+                await app.workers.wait_for_complete()
+
+    asyncio.run(scenario())
+
+
+def test_glossary_without_saved_entries_shows_unconfirmed_names_locally(tmp_path):
+    from textual.widgets import RichLog
+
+    from stet.glossary import LearnedGlossary, glossary_path
+
+    path = make_book(tmp_path, "<p>We met Mira in London.</p><p>We saw Mira near London.</p>")
+    state = SessionState.from_config(load_config(), input_path=path, output_dir=tmp_path / "out")
+
+    async def scenario():
+        app = StetApp(state)
+        async with app.run_test(size=(140, 48)) as pilot:
+            app.handle_command("/glossary")
+            await pilot.pause()
+            text = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "Unconfirmed" in text and "Mira" in text and "London" in text
+            assert not glossary_path(path).exists()
+            assert not LearnedGlossary(path, "correction", "English").path.exists()
+
+    asyncio.run(scenario())
