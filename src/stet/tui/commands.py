@@ -19,7 +19,7 @@ from stet.config import (
 )
 from stet.epub import EpubParser
 from stet.glossary import extract_glossary_candidates
-from stet.prompts import validate_intensity, validate_language
+from stet.prompts import validate_intensity, validate_language, validate_mode
 from stet.report import estimate_book_run, format_run_estimate, write_report
 from stet.tui.state import SessionState
 from stet.utils import select_chapters, validate_chapter_range
@@ -31,6 +31,7 @@ SLASH_COMMANDS = [
     "/book",
     "/model",
     "/options",
+    "/mode",
     "/language",
     "/intensity",
     "/temp",
@@ -62,6 +63,7 @@ HELP_TEXT = (
     "  [cyan]/book[/] [path]           Open book picker or select an EPUB\n"
     "  [cyan]/model[/] [name]          Open provider/API key modal or set editor model\n"
     "  [cyan]/options[/]               Open editing & translation options modal\n"
+    "  [cyan]/mode[/] <mode>          Choose correction (default) or translation\n"
     "  [cyan]/language[/] <lang>       Set target language (e.g. English, Spanish)\n"
     "  [cyan]/intensity[/] <level>     Set edit intensity: light, balanced, deep\n"
     "  [cyan]/temp[/] <0-2|default>    Set editor temperature\n"
@@ -150,13 +152,28 @@ def _cmd_skip(app: "StetApp", args: list[str]) -> None:
     app._write_log(f"Excluded chapters: {indices}")
 
 
+def _cmd_mode(app: "StetApp", args: list[str]) -> None:
+    if args:
+        if not _require_idle(app, "change mode"):
+            return
+        mode = validate_mode(" ".join(args))
+        if mode != app.state.mode:
+            app.state.mode = mode
+            app.reset_run_state()
+            app._refresh_ui()
+    app._write_log(f"Mode: [bold]{app.state.mode}[/]")
+
+
 def _cmd_language(app: "StetApp", args: list[str]) -> None:
     if not args:
         app._write_log(f"Target language: [bold]{escape_markup(app.state.target_language)}[/]")
         return
     if not _require_idle(app, "change target language"):
         return
-    app.state.target_language = validate_language(" ".join(args))
+    language = validate_language(" ".join(args))
+    if language != app.state.target_language:
+        app.state.target_language = language
+        app.reset_run_state()
     app._refresh_ui()
     app._write_log(f"[green]Target language set to[/] {escape_markup(app.state.target_language)}")
 
@@ -393,7 +410,7 @@ def _cmd_estimate(app: "StetApp", _args: list[str]) -> None:
     if app.state.book_path is None:
         app._write_log("[red]No book selected. Use /book or ^B first.[/]")
         return
-    book = EpubParser().parse(str(app.state.book_path))
+    book = EpubParser().parse(str(app.state.book_path), protect_inline=app.state.mode == "translation")
     estimate = estimate_book_run(
         book,
         app.state.initial,
@@ -511,6 +528,7 @@ _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "/model": _cmd_model,
     "/options": _cmd_options,
     "/language": _cmd_language,
+    "/mode": _cmd_mode,
     "/intensity": _cmd_intensity,
     "/temp": _cmd_temp,
     "/workers": _cmd_workers,

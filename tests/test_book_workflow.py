@@ -98,7 +98,7 @@ class Model:
         return next(self.checks, FidelityCheck(has_issues=False, issues="", recommendation=""))
 
 
-def run(path, model, *args, language="Spanish"):
+def run(path, model, *args, language="Spanish", mode="translation"):
     out = path.parent / "out"
     with patch.object(cli, "OpenAILLMClient", return_value=model):
         result = cli.main(
@@ -107,6 +107,8 @@ def run(path, model, *args, language="Spanish"):
                 str(path),
                 "--output",
                 str(out),
+                "--mode",
+                mode,
                 "--language",
                 language,
                 "--report",
@@ -176,10 +178,11 @@ def test_translation_should_not_require_character_overlap(tmp_path, source, targ
 
 def test_ruby_base_text_survives(tmp_path):
     path = make_book(tmp_path, "<p><ruby>東京<rt>とうきょう</rt></ruby>へ。</p>", "ja")
-    output = run(path, Model([["To Tokyo."]], prefer=["To Tokyo."]), language="English")
+    output = run(path, Model([["To ⟦1:Tokyo⟧."]], prefer=["To ⟦1:Tokyo⟧."]), language="English")
     with zipfile.ZipFile(output) as archive:
         p = ET.fromstring(archive.read("c.xhtml")).find(".//{*}p")
     assert p.findtext(".//{*}rt") == "とうきょう"
+    assert p.findtext(".//{*}ruby") == "Tokyo"
     main_text = "".join(p.itertext()).replace("とうきょう", "")
     assert main_text == "To Tokyo.", ET.tostring(p, encoding="unicode")
 
@@ -333,10 +336,12 @@ def test_tui_new_provider_does_not_inherit_other_provider_key(tmp_path):
 def test_translated_link_remains_usable(tmp_path):
     path = make_book(tmp_path, '<p><a href="#n">Next</a> chapter</p><p id="n">Here.</p>')
     text = ["Chapitre suivant", "Ici."]
-    output = run(path, Model([text], prefer=text), language="French")
+    marked = ["Chapitre ⟦1:suivant⟧", "Ici."]
+    output = run(path, Model([marked], prefer=marked), language="French")
     with zipfile.ZipFile(output) as archive:
         link = ET.fromstring(archive.read("c.xhtml")).find(".//{*}a")
     assert link.get("href") == "#n"
+    assert link.text == "suivant"
     assert "".join(link.itertext()).strip(), ET.tostring(link, encoding="unicode")
     assert paragraphs(output) == text
 
@@ -347,7 +352,7 @@ def test_minimum_request_count_is_a_lower_bound(tmp_path):
     path = make_book(tmp_path, "<p>Wait!</p><p>Room 42.</p>")
     estimate = estimate_book_run(EpubParser().parse(str(path)))
     model = Model([paragraphs(path)])
-    run(path, model, language="English")
+    run(path, model, language="English", mode="correction")
     assert estimate.min_requests <= model.requests
 
 
@@ -379,6 +384,263 @@ def test_report_cannot_overwrite_target_of_source_symlink(tmp_path):
 def test_same_language_light_guard_still_rejects_rewrites(tmp_path):
     path = make_book(tmp_path, "<p>Nobody knew what would happen next.</p>", "en-US")
     model = Model([["Blue moons glittered on distant hills."]] * 3)
-    output = run(path, model, "--no-opinion", "--no-fidelity", "--intensity", "light", language="English")
+    output = run(
+        path, model, "--no-opinion", "--no-fidelity", "--intensity", "light", language="English", mode="correction"
+    )
     assert len(model.retries) == 2
     assert paragraphs(output) == paragraphs(path)
+
+
+def test_mode_config_and_precedence(tmp_path, monkeypatch):
+    assert load_config().mode == "correction"
+    cfg = tmp_path / "settings.json"
+    cfg.write_text('{"mode":"translation","profiles":{"edit":{"mode":"correction"}}}')
+    assert load_config(config_file=cfg).mode == "translation"
+    assert load_config(config_file=cfg, profile="edit").mode == "correction"
+    monkeypatch.setenv("STET_MODE", "translation")
+    assert load_config(config_file=cfg, profile="edit").mode == "translation"
+    assert load_config(mode="correction").mode == "correction"
+    with pytest.raises(ValueError, match="mode"):
+        load_config(mode="other")
+
+
+def test_tui_mode_switch_and_save(tmp_path):
+    from textual.widgets import Select
+
+    path = make_book(tmp_path, "<p>Wait!</p>")
+    state = SessionState.from_config(load_config(), input_path=path, output_dir=tmp_path / "out")
+
+    async def scenario():
+        app = StetApp(state)
+        async with app.run_test(size=(110, 52)) as pilot:
+            execute_command(app, "/mode translation")
+            assert state.mode == "translation"
+            assert state.snapshot().mode == "translation"
+            execute_command(app, "/mode correction")
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            select = app.screen.query_one("#mode-select", Select)
+            assert select.value == "correction"
+            select.value = "translation"
+            await pilot.click("#save-btn")
+            await pilot.pause()
+            assert state.mode == load_config().mode == "translation"
+
+    asyncio.run(scenario())
+
+
+def test_cli_default_correction_even_if_language_differs(tmp_path):
+    path = make_book(tmp_path, "<p>Nobody knew what would happen next.</p>")
+    model = Model([["Nadie sabía qué sucedería después."]] * 3)
+    with patch.object(cli, "OpenAILLMClient", return_value=model) as factory:
+        assert (
+            cli.main(
+                [
+                    "--input",
+                    str(path),
+                    "--output",
+                    str(tmp_path / "out"),
+                    "--language",
+                    "Spanish",
+                    "--no-opinion",
+                    "--no-fidelity",
+                ]
+            )
+            == 0
+        )
+    assert factory.call_args.kwargs["mode"] == "correction"
+    assert paragraphs(tmp_path / "out" / path.name) == paragraphs(path)
+
+
+def test_translation_retries_copied_prose_after_review(tmp_path):
+    source = "The train arrived late."
+    path = make_book(tmp_path, f"<p>{source}</p><p>It was raining.</p>")
+    first = ["El tren llegó tarde.", "Llovía."]
+    second = ["El tren llegó con retraso.", "Llovía."]
+    model = Model([first, second], prefer=[source, "Llovía."])
+    # The reviewer reinstates the source once and prefers the next translation.
+    old_review = model.review
+
+    def review(a, b):
+        if second[0] in (a, b):
+            model.prefer = second
+        return old_review(a, b)
+
+    model.review = review
+    output = run(path, model)
+    assert paragraphs(output) == second
+    assert len(model.retries) == 1
+    assert "Spanish" in model.retries[0][1]
+
+
+def test_translation_retries_untranslated_paragraph_even_without_model_checks(tmp_path):
+    path = make_book(
+        tmp_path, "<p>The train arrived.</p><p>The passengers stepped onto the platform.</p><p>It was raining.</p>"
+    )
+    model = Model([["Llegó el tren.", "The passengers stepped onto the platform.", "Llovía."]] * 3)
+    output = run(path, model, "--no-opinion", "--no-fidelity")
+    assert len(model.retries) == 2
+    assert paragraphs(output) == paragraphs(path)
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["chapters"][0]["status"] == "kept_original"
+
+
+def test_translation_keeps_names_numbers_and_target_text(tmp_path):
+    path = make_book(tmp_path, "<p>Mira</p><p>Leo Smith</p><p>42</p><p>La casa fue una sorpresa para todos.</p>")
+    model = Model([paragraphs(path)])
+    output = run(path, model)
+    assert paragraphs(output) == paragraphs(path)
+    assert not model.retries
+
+
+def test_translation_retries_unchanged_headings(tmp_path):
+    path = make_book(tmp_path, "<p>Next chapter</p><p>First</p><p>Second word</p>")
+    target = ["Chapitre suivant", "Premier", "Deuxième mot"]
+    model = Model([paragraphs(path), target], prefer=target)
+    output = run(path, model, language="French")
+    assert paragraphs(output) == target
+    assert len(model.retries) == 1
+
+
+def test_translation_preserves_whole_link_and_bilingual_source(tmp_path):
+    path = make_book(tmp_path, '<p>Read the <a href="#n">next chapter</a> before you leave.</p>')
+    marked = ["Lisez le ⟦1:chapitre suivant⟧ avant de partir."]
+    model = Model([marked], prefer=marked)
+    out = run(path, model, "--bilingual", language="French")
+    with zipfile.ZipFile(out) as archive:
+        root = ET.fromstring(archive.read("c.xhtml"))
+        assert root.findtext(".//{*}a") == "chapitre suivant"
+    assert paragraphs(out) == ["Lisez le chapitre suivant avant de partir.", "Read the next chapter before you leave."]
+
+
+@pytest.mark.parametrize("bad", ["Le train arrive.", "⟦2:Le train⟧ arrive.", "⟦1: ⟧Le train arrive."])
+def test_translation_rejects_lost_or_empty_markers(tmp_path, bad):
+    path = make_book(tmp_path, '<p><a href="#n">The train</a> arrives.</p>')
+    model = Model([[bad]] * 3)
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert len(model.retries) == 2
+    assert "⟦1:The train⟧ arrives." in model.retries[0][0]
+    assert paragraphs(output) == paragraphs(path)
+
+
+def test_correction_refuses_script_switch(tmp_path):
+    path = make_book(tmp_path, "<p>The last train was already gone.</p>")
+    model = Model([["最終列車はもう行ってしまった。"]] * 3)
+    output = run(path, model, "--no-opinion", "--no-fidelity", mode="correction", language="Japanese")
+    assert paragraphs(output) == paragraphs(path)
+    assert len(model.retries) == 2
+
+
+def test_translation_detects_copied_prose_with_stale_target_metadata(tmp_path):
+    path = make_book(tmp_path, "<p>The train arrived late.</p>", "fr")
+    model = Model([["The train arrived late."], ["Le train est arrivé en retard."]])
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert paragraphs(output) == ["Le train est arrivé en retard."]
+
+
+def test_translation_preserves_unmarked_numbers_in_link(tmp_path):
+    path = make_book(tmp_path, '<p><a href="#n">Room 1</a> is open.</p>')
+    model = Model([["⟦1:La chambre⟧ est ouverte."]] * 3)
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert len(model.retries) == 2
+    assert paragraphs(output) == paragraphs(path)
+
+
+def test_translation_retries_english_inside_translated_link(tmp_path):
+    path = make_book(tmp_path, '<p>Read the <a href="#n">next chapter</a> before you leave.</p>')
+    model = Model([["Lis le ⟦1:next chapter⟧ avant de partir."], ["Lis le ⟦1:chapitre suivant⟧ avant de partir."]])
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert len(model.retries) == 1
+    assert paragraphs(output) == ["Lis le chapitre suivant avant de partir."]
+
+
+def test_translated_emphasis_does_not_split_word(tmp_path):
+    path = make_book(tmp_path, "<p>Second <em>word</em></p>")
+    text = ["Deuxième mot"]
+    out = run(path, Model([text], prefer=text), language="French")
+    with zipfile.ZipFile(out) as archive:
+        assert ET.fromstring(archive.read("c.xhtml")).findtext(".//{*}em") == "mot"
+    assert paragraphs(out) == text
+
+
+def test_tui_mode_estimates_marked_input_and_forgets_stale_review(tmp_path):
+    from stet.report import estimate_book_run, format_run_estimate
+
+    path = make_book(tmp_path, '<p><a href="#n">Read the next chapter</a> now.</p>')
+    state = SessionState.from_config(load_config(mode="translation"), input_path=path)
+
+    async def scenario():
+        app = StetApp(state)
+        async with app.run_test(size=(110, 52)):
+            with patch.object(app, "_write_log") as log:
+                execute_command(app, "/estimate")
+                expected = estimate_book_run(EpubParser().parse(str(path), protect_inline=True))
+                assert format_run_estimate(expected) in log.call_args.args[0]
+            app._last_book = EpubParser().parse(str(path))
+            execute_command(app, "/language Portuguese")
+            assert app._last_book is None
+            app._last_book = EpubParser().parse(str(path))
+            execute_command(app, "/mode correction")
+            assert app._last_book is None
+
+    asyncio.run(scenario())
+
+
+def test_manual_review_refuses_to_drop_translation_marker():
+    from stet.pipeline import ChapterReviewContext
+    from stet.tui.review import ParagraphReviewModal
+
+    async def scenario():
+        result = []
+        app = StetApp(SessionState.from_config(load_config(mode="translation")))
+        ctx = ChapterReviewContext(0, "c.xhtml", ("⟦1:Next⟧",), ("Suivant",))
+        async with app.run_test(size=(110, 52)) as pilot:
+            modal = ParagraphReviewModal(ctx)
+            app.push_screen(modal, result.append)
+            await pilot.pause()
+            modal.action_commit()
+            await pilot.pause()
+            assert app.screen is modal and result == []
+            await pilot.click("#toggle-0")
+            modal.action_commit()
+            await pilot.pause()
+            assert result == [["⟦1:Next⟧"]]
+
+    asyncio.run(scenario())
+
+
+def test_translation_retries_copied_navigation_word(tmp_path):
+    path = make_book(tmp_path, '<p><a href="#n">Next</a> chapter</p>')
+    model = Model([["⟦1:Next⟧ chapitre"], ["Chapitre ⟦1:suivant⟧"]])
+    output = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert len(model.retries) == 1
+    assert paragraphs(output) == ["Chapitre suivant"]
+
+
+def test_translation_avoids_moving_text_across_break_inside_link(tmp_path):
+    path = make_book(tmp_path, '<p><a href="#n">Next<br/>chapter</a> here</p>')
+    assert EpubParser().parse(str(path), protect_inline=True).chapters[0].paragraphs == ["Next", "chapter here"]
+    model = Model([["Voir le", "chapitre ici"]] * 3)
+    out = run(path, model, "--no-opinion", "--no-fidelity", language="French")
+    assert paragraphs(out) == ["Voir le", "chapitre ici"]
+
+
+def test_mode_switch_never_reuses_previous_mode_checkpoint(tmp_path):
+    from stet.checkpoint import checkpoint_path
+
+    path = make_book(tmp_path, "<p>The train were late.</p>")
+    out = tmp_path / "out" / path.name
+    out.parent.mkdir()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr("other.xhtml", "<p>Other book</p>")
+    args = ["--input", str(path), "--output", str(out.parent), "--language", "French", "--no-fidelity", "--no-opinion"]
+    correction = Model([["The train was late."]])
+    with patch.object(cli, "OpenAILLMClient", return_value=correction):
+        assert cli.main([*args, "--mode", "correction", "--no-copy"]) == 1
+    assert correction.requests == 1
+    assert checkpoint_path(out).is_file()
+    translation = Model([["Le train était en retard."]])
+    with patch.object(cli, "OpenAILLMClient", return_value=translation):
+        assert cli.main([*args, "--mode", "translation"]) == 0
+    assert translation.requests == 1
+    assert paragraphs(out) == ["Le train était en retard."]

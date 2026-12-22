@@ -24,7 +24,7 @@ from textual.widgets import (
 
 from stet.config import parse_temperature
 from stet.llm import list_models
-from stet.prompts import validate_intensity, validate_language
+from stet.prompts import validate_intensity, validate_language, validate_mode
 from stet.tui.review import DiffPreviewModal, ParagraphReviewModal, highlight_side_by_side_diff
 from stet.tui.state import SessionState, discover_epubs, inspect_epub
 from stet.utils import validate_chapter_range
@@ -440,8 +440,15 @@ class OptionsModal(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-card"):
             yield Static("Editing & Translation Options", classes="modal-title")
-            yield Label("Target language (e.g. English, Spanish, French, Japanese)", classes="field-label")
-            yield Input(value=self._state.target_language, id="language-input")
+            yield Label("Mode and language", classes="field-label")
+            with Horizontal(classes="row mode-row"):
+                yield Select[str](
+                    options=[("Correction", "correction"), ("Translation", "translation")],
+                    value=self._state.mode,
+                    allow_blank=False,
+                    id="mode-select",
+                )
+                yield Input(value=self._state.target_language, id="language-input")
             yield Label("Edit intensity (how much to change)", classes="field-label")
             yield Select[str](
                 options=[
@@ -504,6 +511,7 @@ class OptionsModal(ModalScreen[bool]):
             if workers < 1:
                 raise ValueError("Max workers must be at least 1")
 
+            self._state.mode = validate_mode(cast(str, self.query_one("#mode-select", Select).value))
             self._state.target_language = language
             self._state.edit_intensity = intensity
             self._state.editor_temperature = temperature

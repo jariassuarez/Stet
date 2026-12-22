@@ -10,6 +10,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, RichLog, Static, TextArea
 
+from stet.epub import inline_text
 from stet.guards import paragraph_similarity
 from stet.pipeline import ChapterReviewContext
 
@@ -310,6 +311,10 @@ class ParagraphReviewModal(ModalScreen[list[str] | None]):
             edited if keep_edited else orig
             for orig, edited, keep_edited in zip(self._ctx.originals, self._edited, self._accepted, strict=True)
         ]
+        for index, (source, edited) in enumerate(zip(self._ctx.originals, chosen, strict=True)):
+            if "⟦" in source and source != edited and inline_text(source, edited) is None:
+                self.notify(f"Keep the numbered markers in paragraph {index} or choose Original.", severity="error")
+                return
         self.dismiss(chosen)
 
     def action_cancel(self) -> None:

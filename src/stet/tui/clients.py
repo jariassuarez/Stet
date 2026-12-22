@@ -44,6 +44,7 @@ def open_editor_client(
     """Open a single editor client configured from the current TUI session state."""
     kwargs: dict[str, Any] = {
         "temperature": state.editor_temperature,
+        "mode": state.mode,
         "language": state.target_language,
         "intensity": state.edit_intensity,
         "structured_output": state.structured_output,
@@ -73,6 +74,7 @@ def open_role_clients(
     rev_url, rev_key, rev_model, rev_temp = state.effective_reviewer()
     fid_url, fid_key, fid_model, fid_temp = state.effective_fidelity()
     common_kwargs: dict[str, Any] = {
+        "mode": state.mode,
         "language": state.target_language,
         "intensity": state.edit_intensity,
         "glossary": state.glossary or None,
