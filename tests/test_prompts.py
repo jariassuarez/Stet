@@ -42,12 +42,14 @@ def test_prompts_incorporate_target_language():
 
 
 @pytest.mark.parametrize("intensity", VALID_INTENSITIES)
-def test_correction_is_primary_and_translation_is_conditional(intensity):
+def test_correction_is_primary_and_translation_is_explicit(intensity):
     prompt = build_editor_prompt("Japanese", intensity)
-    assert prompt.index("Correct") < prompt.index("Translate")
+    assert "Correct" in prompt and "Do not translate" in prompt
     assert "already in Japanese" in prompt
     assert "unchanged" in prompt
-    assert "only when" in prompt and "another language" in prompt
+    translated = build_editor_prompt("Japanese", intensity, mode="translation")
+    assert "Translate every source paragraph into Japanese" in translated
+    assert "one string per input paragraph" in translated
     assert "one string per input paragraph" in prompt
     assert "empty string" in prompt
     assert "Previous context" in prompt
@@ -69,7 +71,9 @@ def test_fidelity_prompt_covers_the_response_schema():
         assert field in prompt
     for issue_type in schema["issue_type"]["enum"]:
         assert issue_type in prompt
-    assert "untranslated" in prompt
+    translated = build_fidelity_prompt("German", mode="translation")
+    assert "untranslated" in translated and "concept_drift" in translated
+    assert "zero-based" in translated
     assert "zero-based" in prompt
 
 
@@ -97,3 +101,15 @@ def test_prompts_incorporate_style_guide():
     assert guide in review
     assert guide in fidelity
     assert build_editor_prompt(style_guide="   ") == SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize(
+    "build", [build_editor_prompt, build_review_prompt, build_fidelity_prompt, build_glossary_prompt]
+)
+def test_explicit_modes_keep_translation_out_of_correction(build):
+    correction = build("French")
+    assert "do not translate" in correction.lower()
+    translation = build("French", mode="translation")
+    assert "translation" in translation.lower()
+    assert "French" in translation
+    assert correction != translation

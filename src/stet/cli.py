@@ -19,7 +19,7 @@ from stet.epub import EpubParser
 from stet.glossary import load_glossary
 from stet.llm import OpenAILLMClient, TokenUsage
 from stet.pipeline import BookCorrectionPipeline
-from stet.prompts import VALID_INTENSITIES
+from stet.prompts import VALID_INTENSITIES, VALID_MODES
 from stet.report import estimate_book_run, format_run_estimate, validate_report_path, write_report
 from stet.repository import EpubRepository
 from stet.services import CorrectionService, ReviewService
@@ -68,7 +68,10 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument(
             f"--{prefix}temperature", type=float, help=f"{role.capitalize()} sampling temperature (0-2)"
         )
-    parser.add_argument("--language", help="Target language for editing or translation (default: English)")
+    parser.add_argument(
+        "--mode", choices=VALID_MODES, help="Correct in the original language (default) or translate into --language"
+    )
+    parser.add_argument("--language", help="Editing language or translation target (default: English)")
     parser.add_argument(
         "--intensity",
         choices=list(VALID_INTENSITIES),
@@ -213,6 +216,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             editor_temperature=args.temperature,
             reviewer_temperature=args.reviewer_temperature,
             fidelity_temperature=args.fidelity_temperature,
+            mode=args.mode,
             target_language=args.language,
             edit_intensity=args.intensity,
             max_chunk_tokens=args.max_chunk_tokens,
@@ -279,6 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_settings = settings_fingerprint(
             language=config.target_language,
             intensity=config.edit_intensity,
+            mode=config.mode,
             chunk_limit=chunk_limit,
             glossary=glossary_entries or {},
             style_guide=style_guide,
@@ -293,7 +298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         for book_source in sources:
-            book = EpubParser().parse(str(book_source))
+            book = EpubParser().parse(str(book_source), protect_inline=config.mode == "translation")
             if not book.chapters:
                 raise ValueError(f"No editable HTML chapters in {book_source}")
             select_chapters(len(book.chapters), args.initial, args.final, args.skip_chapter)
@@ -338,6 +343,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         temperature=config.editor_temperature,
                         language=config.target_language,
                         intensity=config.edit_intensity,
+                        mode=config.mode,
                         glossary=glossary_entries,
                         style_guide=style_guide,
                         structured_output=use_structured,
@@ -355,6 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             temperature=config.reviewer_temperature,
                             language=config.target_language,
                             intensity=config.edit_intensity,
+                            mode=config.mode,
                             glossary=glossary_entries,
                             style_guide=style_guide,
                             structured_output=use_structured,
@@ -370,6 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             temperature=config.fidelity_temperature,
                             language=config.target_language,
                             intensity=config.edit_intensity,
+                            mode=config.mode,
                             glossary=glossary_entries,
                             style_guide=style_guide,
                             structured_output=use_structured,
@@ -397,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output_dir=output,
                     fresh_copy=not args.no_copy,
                     intensity=config.edit_intensity,
+                    mode=config.mode,
                     enable_guards=True,
                     glossary=glossary_entries,
                     resume=args.resume,

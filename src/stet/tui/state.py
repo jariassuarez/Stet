@@ -9,7 +9,7 @@ from stet.config import Config, load_stored_config, save_config
 from stet.domain import Book
 from stet.epub import EpubParser
 from stet.glossary import Glossary, glossary_path, load_glossary, save_glossary
-from stet.prompts import EditIntensity
+from stet.prompts import EditIntensity, Mode
 from stet.utils import discover_epubs, select_chapters
 
 __all__ = ["SessionState", "discover_epubs", "inspect_epub", "mask_secret"]
@@ -81,6 +81,7 @@ class SessionState:
     bilingual: bool = False
     update_language: bool = False
     resume: bool = True
+    mode: Mode = "correction"
 
     def snapshot(self) -> "SessionState":
         """Return an isolated copy safe for read-only use by background worker threads."""
@@ -138,6 +139,7 @@ class SessionState:
             fidelity_api_key=config.fidelity_api_key,
             fidelity_model=config.fidelity_model,
             fidelity_temperature=config.fidelity_temperature,
+            mode=config.mode,
             target_language=config.target_language,
             edit_intensity=config.edit_intensity,
             max_workers=config.default_max_workers,
@@ -231,6 +233,7 @@ class SessionState:
             "editor_api_key": self.editor_api_key,
             "editor_model": self.editor_model,
             "editor_temperature": self.editor_temperature,
+            "mode": self.mode,
             "target_language": self.target_language,
             "edit_intensity": self.edit_intensity,
             "max_workers": self.max_workers,

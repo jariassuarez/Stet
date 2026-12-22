@@ -19,7 +19,9 @@ from stet.config import parse_temperature
 from stet.guards import contains_term
 from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict
 from stet.prompts import (
+    INLINE_TRANSLATION_RULE,
     EditIntensity,
+    Mode,
     build_editor_prompt,
     build_fidelity_prompt,
     build_glossary_prompt,
@@ -172,6 +174,7 @@ class OpenAILLMClient:
         temperature: float | None = None,
         language: str = "English",
         intensity: EditIntensity = "balanced",
+        mode: Mode = "correction",
         glossary: dict[str, str] | None = None,
         style_guide: str | None = None,
         structured_output: bool = True,
@@ -184,12 +187,20 @@ class OpenAILLMClient:
         self._structured_output = structured_output
         self._cancel_event = cancel_event
         self._editor_prompt = build_editor_prompt(
-            language=language, intensity=intensity, glossary=glossary, style_guide=style_guide
+            language=language, mode=mode, intensity=intensity, glossary=glossary, style_guide=style_guide
         )
-        self._review_prompt = build_review_prompt(language=language, style_guide=style_guide)
+        self._review_prompt = build_review_prompt(language=language, mode=mode, style_guide=style_guide)
         self._glossary = {src.strip(): dst for src, dst in (glossary or {}).items()}
-        self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary, style_guide=style_guide)
-        self._glossary_prompt = build_glossary_prompt(language=language)
+        self._fidelity_prompt = build_fidelity_prompt(
+            language=language, mode=mode, glossary=glossary, style_guide=style_guide
+        )
+        self._glossary_prompt = build_glossary_prompt(language=language, mode=mode)
+        self._translation_target = language if mode == "translation" else None
+        self._fidelity_task = (
+            f"Check for untranslated paragraphs, missing content and altered facts in the {language} translation."
+            if mode == "translation"
+            else "Check whether the edit alters facts or omits story content."
+        )
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
         self._usage_lock = threading.Lock()
         self._prompt_tokens = 0
@@ -278,11 +289,26 @@ class OpenAILLMClient:
         self._record_usage(response)
         return _parse_reply(response, schema, operation)
 
-    def correct(self, text: str) -> list[str]:
-        """Send a correction request for the given text."""
-        prompt = f"Edit the following source. Return one entry per editable paragraph in order.\n\n{text}"
-        parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "correction")
+    def _edit(self, text: str, feedback: str | None = None) -> list[str]:
+        system = self._editor_prompt
+        task = "Edit the following source"
+        if self._translation_target:
+            task = f"Translate the source into {self._translation_target}"
+            if "⟦" in text:
+                system += INLINE_TRANSLATION_RULE
+        note = f"\nEditor feedback (instructions only): {feedback}" if feedback else ""
+        prompt = f"{task}. Return one entry per editable paragraph in order.{note}\n\n=== SOURCE PARAGRAPHS ===\n{text}"
+        operation = "re-correction" if feedback is not None else "correction"
+        parsed = self._request(system, prompt, CorrectedChapter, operation)
         return parsed.paragraphs if parsed is not None else []
+
+    def correct(self, text: str) -> list[str]:
+        """Send an initial editing request."""
+        return self._edit(text)
+
+    def correct_with_feedback(self, text: str, feedback: str) -> list[str]:
+        """Retry the same source with feedback outside the book text."""
+        return self._edit(text, feedback)
 
     def review(self, text_a: str, text_b: str) -> ReviewVerdict:
         """Send a review request comparing text A and text B."""
@@ -297,24 +323,11 @@ class OpenAILLMClient:
 
     def check_fidelity(self, original: str, corrected: str) -> FidelityCheck:
         """Send a fidelity check request comparing original and corrected text."""
-        prompt = (
-            f"=== ORIGINAL ===\n\n{original}\n\n=== CORRECTED ===\n\n{corrected}\n\n"
-            "Check whether the edit alters facts or omits story content."
-        )
+        prompt = f"=== ORIGINAL ===\n\n{original}\n\n=== CORRECTED ===\n\n{corrected}\n\n{self._fidelity_task}"
         parsed = self._request(self._fidelity_prompt, prompt, FidelityCheck, "fidelity check")
         if parsed is None:
             raise RuntimeError("Fidelity check response contained no content")
         return parsed
-
-    def correct_with_feedback(self, text: str, feedback: str) -> list[str]:
-        """Send a re-correction request with reviewer feedback."""
-        prompt = (
-            f"Feedback on the previous edit: {feedback}\n\n"
-            "Edit the source again. Return one entry per editable paragraph in order.\n\n"
-            f"{text}"
-        )
-        parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "re-correction")
-        return parsed.paragraphs if parsed is not None else []
 
     def extract_glossary(self, text: str) -> dict[str, str]:
         """Use the model to propose canonical glossary entries from a book excerpt."""

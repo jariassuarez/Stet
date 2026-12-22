@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from stet.chunking import DEFAULT_MAX_CHUNK_TOKENS
-from stet.prompts import EditIntensity, validate_intensity, validate_language
+from stet.prompts import EditIntensity, Mode, validate_intensity, validate_language, validate_mode
 from stet.utils import atomic_write_text
 
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
@@ -91,6 +91,7 @@ class Config:
     style_guide: str = ""
     structured_output: bool = True
     manual_review: bool = False
+    mode: Mode = "correction"
 
 
 def load_style_guide(path: Path) -> str:
@@ -249,6 +250,7 @@ def load_config(
     editor_temperature: float | None = None,
     reviewer_temperature: float | None = None,
     fidelity_temperature: float | None = None,
+    mode: str | None = None,
     target_language: str | None = None,
     edit_intensity: str | None = None,
     max_chunk_tokens: int | None = None,
@@ -399,6 +401,7 @@ def load_config(
         editor_temperature=resolved_editor_temp,
         reviewer_temperature=resolved_reviewer_temp,
         fidelity_temperature=resolved_fidelity_temp,
+        mode=validate_mode(mode or _env("STET_MODE") or _stored_str(stored, "mode") or "correction"),
         target_language=resolved_language,
         edit_intensity=resolved_intensity,
         opinion=_resolve_bool(stored, "opinion", True),

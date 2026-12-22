@@ -554,3 +554,32 @@ def test_literal_backticks_in_valid_json_prose(mocker, wrapper):
     factory.return_value.chat.completions.create.return_value.choices = [MagicMock(message=message)]
     with OpenAILLMClient("https://example.invalid", "synthetic", "example", structured_output=False) as client:
         assert client.correct(prose) == [prose]
+
+
+def test_translation_feedback_is_separate_from_book_text(mocker):
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["Premier"])))
+    ]
+    with OpenAILLMClient("http://test", "key", "m", mode="translation", language="French") as client:
+        assert client.correct_with_feedback("First", "Include headings.") == ["Premier"]
+    system, user = request.call_args.kwargs["messages"]
+    instructions, delimiter, source = user["content"].partition("=== SOURCE PARAGRAPHS ===")
+    assert delimiter and source.strip() == "First"
+    assert "French" in instructions and "Include headings." in instructions
+    assert "SOURCE PARAGRAPHS" in system["content"]
+
+
+def test_translation_markers_allow_natural_word_order(mocker):
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["To ⟦1:Tokyo⟧."])))
+    ]
+    with OpenAILLMClient("http://test", "key", "m", mode="translation") as client:
+        assert client.correct("⟦1:東京⟧へ。") == ["To ⟦1:Tokyo⟧."]
+    system, user = request.call_args.kwargs["messages"]
+    assert "word order" in system["content"]
+    assert "⟦1:" in system["content"]
+    assert "東京" in user["content"] and "東京" not in system["content"]

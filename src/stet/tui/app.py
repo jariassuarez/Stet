@@ -19,7 +19,7 @@ from stet.checkpoint import CheckpointStore, file_sha256, settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
 from stet.domain import Book
-from stet.epub import EpubParser, translation_hint
+from stet.epub import EpubParser
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
@@ -95,7 +95,7 @@ class StetApp(App[int]):
         with Horizontal(id="command-box"):
             yield Static(">", id="command-prefix")
             yield Input(
-                placeholder="Type a /command (/book, /model, /options, /language, /intensity, /temp, /run, /help)...",
+                placeholder="Type a /command (/book, /model, /options, /mode, /language, /intensity, /temp, /run, /help)...",
                 suggester=SuggestFromList(SLASH_COMMANDS, case_sensitive=False),
                 id="command-input",
             )
@@ -122,7 +122,7 @@ class StetApp(App[int]):
     def _refresh_ui(self) -> None:
         temp_label = "default" if self.state.editor_temperature is None else f"{self.state.editor_temperature:g}"
         topbar = (
-            f"stet v{stet_version()}   │   "
+            f"stet v{stet_version()}   │   {self.state.mode}   │   "
             f"model: {escape_markup(self.state.editor_model)} "
             f"({escape_markup(mask_secret(self.state.editor_api_key))})   │   "
             f"lang: {escape_markup(self.state.target_language)}   │   "
@@ -202,8 +202,12 @@ class StetApp(App[int]):
         self.push_screen(OptionsModal(self.state), self._on_modal_closed("Editing options updated."))
 
     def _on_modal_closed(self, success_message: str) -> Callable[[bool | None], None]:
+        previous_settings = self.state.mode, self.state.target_language
+
         def callback(changed: bool | None) -> None:
             if changed:
+                if previous_settings != (self.state.mode, self.state.target_language):
+                    self.reset_run_state()
                 self._refresh_ui()
                 self._write_log(f"[green]{success_message}[/]")
             self.query_one("#command-input", Input).focus()
@@ -338,7 +342,7 @@ class StetApp(App[int]):
         self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
         self._write_log(
             f"[cyan]Starting run:[/] {escape_markup(str(self.state.book_path))} "
-            f"(chapters {self.state.initial}..{stop}, lang={escape_markup(self.state.target_language)}, "
+            f"({self.state.mode}, chapters {self.state.initial}..{stop}, lang={escape_markup(self.state.target_language)}, "
             f"intensity={self.state.edit_intensity})"
         )
 
@@ -376,7 +380,7 @@ class StetApp(App[int]):
             self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
             return
         try:
-            book = EpubParser().parse(str(snap.book_path))
+            book = EpubParser().parse(str(snap.book_path), protect_inline=snap.mode == "translation")
             selected = select_chapters(len(book.chapters), snap.initial, snap.final, snap.excluded)
             self.call_from_thread(self._set_active_book, book)
             repository = EpubRepository()
@@ -390,6 +394,7 @@ class StetApp(App[int]):
             checkpoint_settings = settings_fingerprint(
                 language=snap.target_language,
                 intensity=snap.edit_intensity,
+                mode=snap.mode,
                 chunk_limit=chunk_limit,
                 glossary=snap.glossary,
                 style_guide=snap.style_guide or None,
@@ -454,6 +459,7 @@ class StetApp(App[int]):
                     output_dir=snap.output_dir,
                     fresh_copy=not snap.no_copy,
                     intensity=snap.edit_intensity,
+                    mode=snap.mode,
                     enable_guards=True,
                     glossary=snap.glossary or None,
                     resume=snap.resume and not snap.manual_review,
@@ -647,6 +653,7 @@ class StetApp(App[int]):
                 output_dir=snap.output_dir,
                 fresh_copy=not snap.no_copy,
                 intensity=snap.edit_intensity,
+                mode=snap.mode,
                 enable_guards=True,
                 glossary=snap.glossary or None,
                 resume=False,
@@ -668,7 +675,7 @@ class StetApp(App[int]):
             self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
             return
         try:
-            book = EpubParser().parse(str(snap.book_path))
+            book = EpubParser().parse(str(snap.book_path), protect_inline=snap.mode == "translation")
             chapter = book.chapters[index]
             if not chapter.paragraphs:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
@@ -709,7 +716,7 @@ class StetApp(App[int]):
             self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
             return
         try:
-            book = EpubParser().parse(str(snap.book_path))
+            book = EpubParser().parse(str(snap.book_path), protect_inline=snap.mode == "translation")
             chapter = book.chapters[index]
             if not chapter.paragraphs:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
@@ -726,8 +733,10 @@ class StetApp(App[int]):
                 chapter.paragraphs,
                 chapter.corrected,
                 intensity=snap.edit_intensity,
+                mode=snap.mode,
                 glossary=snap.glossary or None,
-                is_translation=translation_hint(chapter.source_language, snap.target_language),
+                source_language=chapter.source_language,
+                target_language=snap.target_language,
             )
             self.call_from_thread(
                 self._open_diff_modal,
@@ -861,7 +870,7 @@ class StetApp(App[int]):
             self.call_from_thread(self._on_run_finished, "[red]No book selected.[/]")
             return
         try:
-            book = EpubParser().parse(str(snap.book_path))
+            book = EpubParser().parse(str(snap.book_path), protect_inline=snap.mode == "translation")
             ctx = self._evaluate_single_chapter(book, index, snap, cancel_event)
             if ctx is None:
                 self.call_from_thread(self._on_run_finished, f"[dim]Chapter {index:02d} has no editable paragraphs.[/]")
