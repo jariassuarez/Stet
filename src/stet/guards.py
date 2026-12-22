@@ -10,6 +10,7 @@ from stet.prompts import EditIntensity, Mode
 
 _NUMBER_RE = re.compile(r"(?<!\d)[+−-]?\d+(?:[\u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)*(?!\d)")
 _WORD_RE = re.compile(r"[a-zA-ZÀ-ÿĀ-ž]+")
+_WEB_ADDRESS = re.compile(r"\b(?:https?://|www\.)\S+", re.IGNORECASE)
 _LATIN_ALNUM_CHARS = "0-9A-Za-zÀ-ÿĀ-ž"
 _MIN_CHECK_CHARS = 25
 _MAX_WATERMARK_CHARS = 250
@@ -231,6 +232,8 @@ def paragraph_similarity(original: str, edited: str) -> float:
 
 def _copied_prose(original: str, candidate: str, target: str) -> bool:
     """Catch verbatim prose while allowing numbers, proper names and likely target-language lines."""
+    original = _WEB_ADDRESS.sub("", original)
+    candidate = _WEB_ADDRESS.sub("", candidate)
     words = re.findall(r"[^\W\d_]+", original)
     if not words or [w.casefold() for w in words] != re.findall(r"[^\W\d_]+", candidate.casefold()):
         return False

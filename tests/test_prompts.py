@@ -113,3 +113,11 @@ def test_explicit_modes_keep_translation_out_of_correction(build):
     assert "translation" in translation.lower()
     assert "French" in translation
     assert correction != translation
+
+
+def test_translation_reviewer_identifies_language_before_comparing_style():
+    prompt = build_review_prompt("French", mode="translation")
+    assert "language" in prompt and "text_a_quality" in prompt and "text_b_quality" in prompt
+    assert "only A is in French, choose TEXT_A" in prompt
+    assert "only B is in French, choose TEXT_B" in prompt
+    assert "only A is in French" not in build_review_prompt("French")

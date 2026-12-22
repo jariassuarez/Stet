@@ -1,14 +1,22 @@
 """Pydantic models for structured LLM responses."""
 
-from typing import Literal
+from functools import lru_cache
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 
 class CorrectedChapter(BaseModel):
     """Structured response format for corrected chapter text."""
 
     paragraphs: list[str]
+
+
+@lru_cache(maxsize=32)
+def translation_schema(count: int) -> type[BaseModel]:
+    """Reserve one required string for each paragraph, including repeated short lines."""
+    fields: dict[str, Any] = {f"p{i}": (str, ...) for i in range(count)}
+    return create_model("Translation", __config__=ConfigDict(extra="forbid"), **fields)
 
 
 class FidelityCheck(BaseModel):

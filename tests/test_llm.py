@@ -583,3 +583,153 @@ def test_translation_markers_allow_natural_word_order(mocker):
     assert "word order" in system["content"]
     assert "⟦1:" in system["content"]
     assert "東京" in user["content"] and "東京" not in system["content"]
+
+
+@pytest.mark.parametrize("structured", [True, False])
+@pytest.mark.parametrize("mode", ["correction", "translation"])
+def test_local_gemma_disables_reasoning_for_all_roles(mocker, structured, mode):
+    import httpx
+    from openai import OpenAI
+
+    payloads = []
+    replies = iter(
+        [
+            {"paragraphs": ["Bonjour."]},
+            {"paragraphs": ["Bonjour."]},
+            {
+                "better": "TEXT_B",
+                "text_a_quality": "",
+                "text_b_quality": "",
+                "comparison": "",
+                "reasoning": "",
+                "recommendation": "",
+            },
+            {"has_issues": False, "issues": "", "recommendation": "", "flagged_paragraphs": [], "issue_type": "none"},
+            {"entries": []},
+        ]
+    )
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        message = {"role": "assistant", "content": json.dumps(next(replies))}
+        return httpx.Response(
+            200,
+            json={
+                "id": "example",
+                "model": "google/gemma-4-e4b",
+                "created": 0,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+            },
+        )
+
+    def factory(**kwargs):
+        return OpenAI(http_client=httpx.Client(transport=httpx.MockTransport(respond)), **kwargs)
+
+    mocker.patch("stet.llm.OpenAI", factory)
+    with OpenAILLMClient(
+        "http://127.0.0.1:1235/v1",
+        "test",
+        "google/gemma-4-e4b",
+        language="French",
+        mode=mode,
+        structured_output=structured,
+        temperature=0 if structured else None,
+    ) as client:
+        client.correct("Hello.")
+        client.correct_with_feedback("Hello.", "Check the greeting.")
+        client.review("Hello.", "Bonjour.")
+        client.check_fidelity("Hello.", "Bonjour.")
+        client.extract_glossary("Hello.")
+    assert len(payloads) == 5
+    assert all(p.get("reasoning_effort") == "none" for p in payloads)
+    assert all(p.get("logit_bias") == {"98": -100, "100": -100} for p in payloads)
+    assert all(("temperature" in p) == structured for p in payloads)
+
+
+@pytest.mark.parametrize(
+    "url,model",
+    [
+        ("https://example.invalid/v1", "google/gemma-4-e4b"),
+        ("http://localhost:1235/v1", "other-model"),
+    ],
+)
+def test_unrelated_endpoints_keep_request_options(mocker, url, model):
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["OK"])))
+    ]
+    with OpenAILLMClient(url, "test", model) as client:
+        assert client.correct("OK") == ["OK"]
+    assert "reasoning_effort" not in request.call_args.kwargs
+    assert "logit_bias" not in request.call_args.kwargs
+
+
+def test_translation_sends_explicit_paragraph_boundaries_excluding_context(mocker):
+    from stet.chunking import format_chunk_with_context
+
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=CorrectedChapter(paragraphs=["Oui.", "Oui."])))
+    ]
+    source = ['"Yes."', '"Yes."']
+    with OpenAILLMClient("http://test", "key", "m", mode="translation", language="French") as client:
+        for previous in ([], ["Previous.", "Context."]):
+            text = format_chunk_with_context(source, previous)
+            if previous:
+                client.correct_with_feedback(text, "Keep repeats.")
+            else:
+                client.correct(text)
+            prompt = request.call_args.kwargs["messages"][1]["content"]
+            instructions, _, body = prompt.partition("=== SOURCE PARAGRAPHS ===")
+            assert "exactly 2 strings" in instructions
+            assert json.loads(body) == source
+            if previous:
+                assert "Previous.\n\nContext." in instructions
+                assert "Chapter text to edit" in instructions
+                assert "Keep repeats." in instructions
+
+
+def test_local_gemma_structured_translation_requires_every_paragraph_key(mocker):
+    from stet.chunking import format_chunk_with_context
+
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=None, content='{"p2":"Fin","p1":"Oui","p0":"Oui"}'))
+    ]
+    text = format_chunk_with_context(["Yes", "Yes", "End"], ["Before"])
+    with OpenAILLMClient(
+        "http://localhost:1235/v1", "key", "gemma-4-e4b", mode="translation", language="French"
+    ) as client:
+        for feedback in (None, "Preserve both replies."):
+            output = client.correct_with_feedback(text, feedback) if feedback else client.correct(text)
+            assert output == ["Oui", "Oui", "Fin"]
+            schema = request.call_args.kwargs["response_format"].model_json_schema()
+            assert schema["required"] == ["p0", "p1", "p2"]
+            assert schema["additionalProperties"] is False
+            prompt = request.call_args.kwargs["messages"][1]["content"]
+            instructions, _, body = prompt.partition("=== SOURCE PARAGRAPHS ===")
+            assert json.loads(body) == {"p0": "Yes", "p1": "Yes", "p2": "End"}
+            assert "Before" in instructions
+
+
+def test_translation_keeps_blank_lines_inside_one_epub_paragraph(mocker):
+    from stet.domain import Chapter
+    from stet.services import CorrectionService
+
+    factory = mocker.patch("stet.llm.OpenAI")
+    request = factory.return_value.chat.completions.parse
+    request.return_value.choices = [
+        MagicMock(message=MagicMock(refusal=None, parsed=None, content='{"p0":"Oui","p1":"Fin"}'))
+    ]
+    chapter = Chapter(["Yes\n\nindeed.", "End"])
+    with OpenAILLMClient(
+        "http://localhost:1235/v1", "key", "gemma-4-e4b", mode="translation", language="French"
+    ) as client:
+        CorrectionService(client).correct(chapter)
+    prompt = request.call_args.kwargs["messages"][1]["content"]
+    assert json.loads(prompt.partition("=== SOURCE PARAGRAPHS ===")[2]) == {"p0": "Yes\n\nindeed.", "p1": "End"}
+    assert chapter.corrected == ["Oui", "Fin"]

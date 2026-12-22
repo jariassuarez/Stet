@@ -207,3 +207,12 @@ def test_changed_numbers_rejected(orig, new):
 )
 def test_localized_numbers_accepted(orig, new):
     assert check_paragraph_guards([orig], [new]) is None
+
+
+def test_translation_allows_unchanged_web_addresses_but_still_checks_prose():
+    url = "https://example.org/books/some-title"
+    original = f"Read the book at ⟦1:{url}⟧."
+    translated = f"Lisez le livre sur ⟦1:{url}⟧."
+    options = {"mode": "translation", "source_language": "en", "target_language": "French"}
+    assert check_paragraph_guards([original, url], [translated, url], **options) is None
+    assert "untranslated" in check_paragraph_guards([original], [original], **options)

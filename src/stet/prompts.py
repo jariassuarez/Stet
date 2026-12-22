@@ -111,7 +111,7 @@ def build_editor_prompt(
         "When uncertain, keep the text.\n"
         "Use any section headed 'Previous context' only for continuity. In that case, start after the "
         "'Chapter text to edit' heading. Use feedback to revise the source without quoting the feedback.\n"
-        "In the paragraphs array return one string per input paragraph in order. Never split, combine or move content "
+        "Return one string per input paragraph in order using the required JSON schema. Never split, combine or move content "
         "between paragraphs. Use an empty string only for a paragraph consisting entirely of a watermark. "
         "Return plain prose without added headings, markup, notes or explanations."
         f"{format_glossary_block(glossary)}"
@@ -164,15 +164,22 @@ def build_review_prompt(language: str = "English", *, mode: Mode = "correction",
     """Build the paragraph-by-paragraph style-review system prompt for the requested target language."""
     target = validate_language(language)
     if validate_mode(mode) == "translation":
-        task = (
-            f"Review a translation into {target}. Prefer the faithful {target} version over source-language "
-            "prose in either position. Reject untranslated passages and omissions. "
+        return (
+            f"Choose the best {target} translation. TEXT A and TEXT B are in random order.\n"
+            f"{_BOOK_TEXT_RULE}"
+            "In text_a_quality write only the language of A. In text_b_quality write only the language of B. "
+            f"If only A is in {target}, choose TEXT_A. If only B is in {target}, choose TEXT_B. "
+            f"Never choose source-language prose over a {target} translation for style. "
+            f"If both are in {target}, prefer accuracy, completeness, natural phrasing and the author's voice. "
+            "Respect glossary forms, names and intentional foreign expressions. "
+            "Keep comparison and reasoning under eight words each. In recommendation flag any omissions or "
+            "meaning changes briefly, or leave it empty."
+            f"{_style_guide_suffix(style_guide)}"
         )
-    else:
-        task = (
-            f"Review a correction. Do not translate. Prefer the original language. When both are already in {target}, "
-            "judge grammar, clarity, idiom, rhythm and voice. "
-        )
+    task = (
+        f"Review a correction. Do not translate. Prefer the original language. When both are already in {target}, "
+        "judge grammar, clarity, idiom, rhythm and voice. "
+    )
     return (
         f"{task}TEXT A and TEXT B are in random order. "
         "Reward a precise fix. Avoid favoring a rewrite for its length, novelty or formality. "

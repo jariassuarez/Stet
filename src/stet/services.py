@@ -7,7 +7,7 @@ import threading
 
 from stet.chunking import chunk_paragraph_ranges, format_chunk_with_context
 from stet.domain import Chapter
-from stet.llm import LLMClient, RequestCancelledError
+from stet.llm import LLMClient, ParagraphEditor, RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 
 logger = logging.getLogger(__name__)
@@ -88,12 +88,13 @@ class CorrectionService:
             return [(0, len(chapter.paragraphs))]
         return chunk_paragraph_ranges(chapter.paragraphs, max_tokens=self._max_chunk_tokens)
 
-    def _format_chunk(self, paragraphs: list[str], start: int, end: int) -> str:
+    def _edit_chunk(self, paragraphs: list[str], start: int, end: int, feedback: str | None) -> list[str]:
         chunk = paragraphs[start:end]
-        if self._chunk_overlap <= 0 or start == 0:
-            return "\n\n".join(chunk)
-        prev_start = max(0, start - self._chunk_overlap)
-        return format_chunk_with_context(chunk, paragraphs[prev_start:start])
+        previous = paragraphs[max(0, start - self._chunk_overlap) : start]
+        if isinstance(self._llm, ParagraphEditor):
+            return self._llm.edit_paragraphs(chunk, previous, feedback)
+        text = format_chunk_with_context(chunk, previous)
+        return self._llm.correct(text) if feedback is None else self._llm.correct_with_feedback(text, feedback)
 
     def correct(self, chapter: Chapter) -> None:
         """Correct a chapter in-place using the LLM."""
@@ -135,8 +136,7 @@ class CorrectionService:
                     merged.extend(chapter.corrected[start:end])
                     continue
                 note = _localize_chunk_feedback(feedback, start, end, local)
-            text = self._format_chunk(chapter.paragraphs, start, end)
-            result = self._llm.correct(text) if note is None else self._llm.correct_with_feedback(text, note)
+            result = self._edit_chunk(chapter.paragraphs, start, end, note)
             if len(ranges) > 1 and len(result) != end - start:
                 # A later chunk cannot compensate for a missing paragraph here.
                 chapter.corrected = []
