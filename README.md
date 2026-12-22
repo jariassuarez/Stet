@@ -68,10 +68,10 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--preset NAME` | Apply a built-in OpenAI-compatible provider preset (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`) |
 | `--batch` | Process all `.epub` files in the input directory sequentially |
 | `--bilingual` | Include the original source paragraph (`<p class="stet-source">`) beneath each edited paragraph |
-| `--update-language` | Update OPF `<dc:language>` metadata in the output EPUB to match `--language` |
+| `--update-language` | Update OPF `<dc:language>` metadata to match `--language` if at least one selected chapter changes |
 | `--no-structured-output` | Fall back to plain JSON-prompted Chat Completions for servers without JSON Schema structured outputs |
-| `--dry-run` | Estimate chapters, chunks, tokens, and minimum requests without calling any model or writing output |
-| `--report PATH` | Write a post-run audit report (`.json` for JSON, otherwise Markdown) with chapter outcomes, retry feedback, and API token usage |
+| `--dry-run` | Estimate chapters, chunks, tokens, and requests for one successful pass. The range covers zero to all paragraphs needing review and excludes retries and resume savings |
+| `--report PATH` | Write a post-run audit report to a separate path outside the EPUB files (`.json` for JSON, otherwise Markdown) with chapter outcomes, retry feedback, and API token usage |
 | `--resume`, `--no-resume` | Automatically checkpoint completed chapters and resume interrupted runs (enabled by default) |
 | `--no-opinion` | Skip style review |
 | `--no-fidelity` | Skip the separate fidelity check |
@@ -83,6 +83,8 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 For correction, set `--language` to the language the book already uses (English by default). Choose `light` for proofreading, `balanced` for natural phrasing, or `deep` for literary editing. To translate a book, set `--language` to the desired output language.
 
 Both checks are enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
+
+Stet uses the chapter language or, as a fallback, the book’s language metadata to distinguish correction from translation when checking similarity. Regional variants of the same language use correction checks. When language information is missing or unrecognized, Stet uses text heuristics.
 
 The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. A fatal request or file error leaves any existing output intact.
 

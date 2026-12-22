@@ -47,13 +47,13 @@ You can also pre-populate the console from CLI flags with `stet --tui --input bo
 | `/glossary [add\|rm\|scan [--ai]\|clear]` | Manage per-book locked glossary terms (`~/.config/stet/glossaries/<book>.json`), scan for recurring proper nouns, or run an AI glossary scan (`scan --ai`) |
 | `/style [text\|file <path>\|clear]` | Set inline custom style rules, load a style-guide file, or clear the active style guide |
 | `/profile [list\|use\|save\|rm]` | List, load, save, or delete named configuration profiles in `~/.config/stet/config.json` |
-| `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`) |
+| `/preset [list\|<name>]` | List or apply built-in provider endpoint presets (`lm-studio`, `ollama`, `vllm`, `openai`, `openrouter`, `deepseek`, `groq`). Switching endpoints resets the editor key to the preset default. Supply the new provider’s key if required. |
 | `/estimate` | Run a dry-run estimate of editable chapters, chunks, estimated input tokens, and minimum model requests |
-| `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a Markdown/JSON file |
+| `/report [path]` | Show the last run summary (outcomes and API token usage) or export it to a separate Markdown/JSON file. After batch review, counts reflect committed choices |
 | `/diff [chapter]` | Run a single-chapter preview edit and inspect before/after diffs, similarity ratios, and guard notes without writing an EPUB |
 | `/review [on\|off\|<chapter>]` | Toggle manual review mode (defers EPUB save until you double-click chapters to inspect side-by-side diffs & verdicts or run `/commit`), or review a single chapter directly |
 | `/commit` | Commit all reviewed chapters to the output EPUB |
-| `/retry <chapter> [feedback]` | Re-edit a single chapter with optional custom feedback and update the output EPUB |
+| `/retry <chapter> [feedback]` | Re-edit one chapter with optional feedback and the usual checks. Rejection or cancellation before saving leaves the output intact |
 | `/test` | Verify that each configured endpoint and API key works and check whether the configured model is listed |
 | `/save` | Persist current settings to `~/.config/stet/config.json` |
 | `/run` | Start processing the selected book |
