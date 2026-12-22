@@ -9,15 +9,17 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Literal, Protocol, Self, TypedDict, runtime_checkable
+from urllib.parse import urlsplit
 
 from openai import APIConnectionError, APIError, OpenAI, RateLimitError
 from openai.types.chat import ChatCompletion, ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
+from stet.chunking import format_chunk_with_context, split_chunk_context
 from stet.config import parse_temperature
 from stet.guards import contains_term
-from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict
+from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict, translation_schema
 from stet.prompts import (
     INLINE_TRANSLATION_RULE,
     EditIntensity,
@@ -74,6 +76,13 @@ def _retry_after_seconds(exc: APIError) -> float | None:
     if not math.isfinite(parsed) or parsed <= 0:
         return None
     return min(parsed, _MAX_RETRY_AFTER_SECONDS)
+
+
+@runtime_checkable
+class ParagraphEditor(Protocol):
+    """Optional editor capability preserving exact EPUB boundaries and read-only context."""
+
+    def edit_paragraphs(self, paragraphs: list[str], previous: list[str], feedback: str | None) -> list[str]: ...
 
 
 class LLMClient(Protocol):
@@ -162,6 +171,12 @@ def _parse_reply[T: BaseModel](
         raise RuntimeError(f"Failed to parse {operation} response") from exc
 
 
+class _RequestOptions(TypedDict, total=False):
+    temperature: float
+    reasoning_effort: Literal["none"]
+    logit_bias: dict[str, int]
+
+
 class OpenAILLMClient:
     """OpenAI-compatible LLM client with retry logic."""
 
@@ -183,7 +198,15 @@ class OpenAILLMClient:
         """Initialize the OpenAI client."""
         validated_temp = parse_temperature(temperature, "Model") if temperature is not None else None
         self._model = model
-        self._temperature = validated_temp
+        self._options: _RequestOptions = {}
+        if validated_temp is not None:
+            self._options["temperature"] = validated_temp
+        local = urlsplit(base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+        self._local_gemma = local and model.lower().removeprefix("google/") == "gemma-4-e4b"
+        if self._local_gemma:
+            self._options["reasoning_effort"] = "none"
+            # E4B can still open a thought channel spontaneously. Suppress <|think|> and <|channel>.
+            self._options["logit_bias"] = {"98": -100, "100": -100}
         self._structured_output = structured_output
         self._cancel_event = cancel_event
         self._editor_prompt = build_editor_prompt(
@@ -254,53 +277,66 @@ class OpenAILLMClient:
         try:
             response: ParsedChatCompletion[T] | ChatCompletion
             if self._structured_output:
-                if self._temperature is None:
-                    response = self._client.chat.completions.parse(
-                        model=self._model,
-                        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        response_format=schema,
-                    )
-                else:
-                    response = self._client.chat.completions.parse(
-                        model=self._model,
-                        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                        response_format=schema,
-                        temperature=self._temperature,
-                    )
+                response = self._client.chat.completions.parse(
+                    model=self._model,
+                    messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                    response_format=schema,
+                    **self._options,
+                )
             else:
                 schema_hint = json.dumps(schema.model_json_schema(), separators=(",", ":"))
                 json_system = (
                     f"{system}\n\nRespond ONLY with a valid JSON object matching this JSON Schema "
                     f"(no prose, no markdown fences):\n{schema_hint}"
                 )
-                if self._temperature is None:
-                    response = self._client.chat.completions.create(
-                        model=self._model,
-                        messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
-                    )
-                else:
-                    response = self._client.chat.completions.create(
-                        model=self._model,
-                        messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
-                        temperature=self._temperature,
-                    )
+                response = self._client.chat.completions.create(
+                    model=self._model,
+                    messages=[{"role": "system", "content": json_system}, {"role": "user", "content": prompt}],
+                    **self._options,
+                )
         except ValidationError as exc:
             raise RuntimeError(f"Failed to parse {operation} response") from exc
         self._record_usage(response)
         return _parse_reply(response, schema, operation)
 
-    def _edit(self, text: str, feedback: str | None = None) -> list[str]:
+    def edit_paragraphs(self, paragraphs: list[str], previous: list[str], feedback: str | None) -> list[str]:
+        """Edit a chunk without inferring paragraph boundaries from whitespace inside the book."""
         system = self._editor_prompt
-        task = "Edit the following source"
-        if self._translation_target:
-            task = f"Translate the source into {self._translation_target}"
-            if "⟦" in text:
+        instruction = "Edit the following source. Return one entry per editable paragraph in order."
+        fields: dict[str, str] = {}
+        target = self._translation_target
+        if not target:
+            text = format_chunk_with_context(paragraphs, previous)
+        else:
+            if any("⟦" in paragraph for paragraph in paragraphs):
                 system += INLINE_TRANSLATION_RULE
+            if len(paragraphs) <= 1:
+                instruction = f"Translate the source into {target}. Return one entry per editable paragraph in order."
+                text = "".join(paragraphs)
+            elif self._local_gemma and self._structured_output:
+                fields = {f"p{i}": value for i, value in enumerate(paragraphs)}
+                instruction = f"Translate each value into {target}. Preserve every key in the same order."
+                text = json.dumps(fields, ensure_ascii=False)
+            else:
+                instruction = (
+                    f"Translate this JSON array into {target}. "
+                    f"Return exactly {len(paragraphs)} strings in the same order, one per element."
+                )
+                text = json.dumps(paragraphs, ensure_ascii=False)
         note = f"\nEditor feedback (instructions only): {feedback}" if feedback else ""
-        prompt = f"{task}. Return one entry per editable paragraph in order.{note}\n\n=== SOURCE PARAGRAPHS ===\n{text}"
+        prompt = f"{instruction}{note}\n\n=== SOURCE PARAGRAPHS ===\n{text}"
+        if target and previous:
+            prompt = format_chunk_with_context([prompt], previous)
         operation = "re-correction" if feedback is not None else "correction"
+        if fields:
+            result = self._request(system, prompt, translation_schema(len(fields)), operation)
+            return [getattr(result, key) for key in fields] if result is not None else []
         parsed = self._request(system, prompt, CorrectedChapter, operation)
         return parsed.paragraphs if parsed is not None else []
+
+    def _edit(self, text: str, feedback: str | None = None) -> list[str]:
+        previous, paragraphs = split_chunk_context(text)
+        return self.edit_paragraphs(paragraphs, previous, feedback)
 
     def correct(self, text: str) -> list[str]:
         """Send an initial editing request."""

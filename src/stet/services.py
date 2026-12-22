@@ -4,13 +4,16 @@ import logging
 import random
 import re
 import threading
+from collections.abc import Callable
 
 from stet.chunking import chunk_paragraph_ranges, format_chunk_with_context
 from stet.domain import Chapter
-from stet.llm import LLMClient, RequestCancelledError
+from stet.llm import LLMClient, ParagraphEditor, RequestCancelledError
 from stet.models import FidelityCheck, ReviewVerdict
 
 logger = logging.getLogger(__name__)
+
+type ParagraphProgress = Callable[[Chapter, int, tuple[str, ...]], None]
 
 _TEXT_LABEL_RE = re.compile(r"\b(TEXT)([ _])([AB])\b", re.IGNORECASE)
 _GLOBAL_PARA_PREFIX_RE = re.compile(r"^Focus on paragraph\(s\)\s+[0-9,\s]+:\s*", re.IGNORECASE)
@@ -71,6 +74,7 @@ class CorrectionService:
         chunk_overlap: int = 0,
         initial_feedback: str = "",
         cancel_event: threading.Event | None = None,
+        on_progress: ParagraphProgress | None = None,
     ) -> None:
         """Initialize with an LLM client and optional token-based chapter chunking."""
         if chunk_overlap < 0:
@@ -79,6 +83,7 @@ class CorrectionService:
         self._max_chunk_tokens = max_chunk_tokens
         self._chunk_overlap = chunk_overlap
         self._initial_feedback = initial_feedback
+        self._on_progress = on_progress
         self._cancel_event = cancel_event
 
     def _chunk_ranges(self, chapter: Chapter) -> list[tuple[int, int]]:
@@ -88,12 +93,13 @@ class CorrectionService:
             return [(0, len(chapter.paragraphs))]
         return chunk_paragraph_ranges(chapter.paragraphs, max_tokens=self._max_chunk_tokens)
 
-    def _format_chunk(self, paragraphs: list[str], start: int, end: int) -> str:
+    def _edit_chunk(self, paragraphs: list[str], start: int, end: int, feedback: str | None) -> list[str]:
         chunk = paragraphs[start:end]
-        if self._chunk_overlap <= 0 or start == 0:
-            return "\n\n".join(chunk)
-        prev_start = max(0, start - self._chunk_overlap)
-        return format_chunk_with_context(chunk, paragraphs[prev_start:start])
+        previous = paragraphs[max(0, start - self._chunk_overlap) : start]
+        if isinstance(self._llm, ParagraphEditor):
+            return self._llm.edit_paragraphs(chunk, previous, feedback)
+        text = format_chunk_with_context(chunk, previous)
+        return self._llm.correct(text) if feedback is None else self._llm.correct_with_feedback(text, feedback)
 
     def correct(self, chapter: Chapter) -> None:
         """Correct a chapter in-place using the LLM."""
@@ -135,9 +141,11 @@ class CorrectionService:
                     merged.extend(chapter.corrected[start:end])
                     continue
                 note = _localize_chunk_feedback(feedback, start, end, local)
-            text = self._format_chunk(chapter.paragraphs, start, end)
-            result = self._llm.correct(text) if note is None else self._llm.correct_with_feedback(text, note)
-            if len(ranges) > 1 and len(result) != end - start:
+            result = self._edit_chunk(chapter.paragraphs, start, end, note)
+            if len(result) == end - start:
+                if self._on_progress is not None:
+                    self._on_progress(chapter, start, tuple(result))
+            elif len(ranges) > 1:
                 # A later chunk cannot compensate for a missing paragraph here.
                 chapter.corrected = []
                 return
@@ -157,9 +165,11 @@ class ReviewService:
         rng: random.Random | None = None,
         max_chunk_tokens: int | None = None,
         cancel_event: threading.Event | None = None,
+        on_progress: ParagraphProgress | None = None,
     ) -> None:
         """Initialize with separate LLM clients for review and fidelity."""
         self._reviewer_llm = reviewer_llm
+        self._on_progress = on_progress
         self._fidelity_llm = fidelity_llm or reviewer_llm
         self._randomize_order = randomize_order
         self._rng = rng or random.Random()
@@ -207,16 +217,18 @@ class ReviewService:
         for orig, edited in zip(chapter.paragraphs, chapter.corrected, strict=True):
             if orig == edited or not edited.strip():
                 selected.append(edited)
-                continue
-            _raise_if_cancelled(self._cancel_event)
-            verdict = self._review_pair(orig, edited)
-            verdicts.append(verdict)
-            if verdict.better == "TEXT_B":
-                selected.append(edited)
-                edited_wins += 1
             else:
-                selected.append(orig)
-                original_wins += 1
+                _raise_if_cancelled(self._cancel_event)
+                verdict = self._review_pair(orig, edited)
+                verdicts.append(verdict)
+                if verdict.better == "TEXT_B":
+                    selected.append(edited)
+                    edited_wins += 1
+                else:
+                    selected.append(orig)
+                    original_wins += 1
+            if self._on_progress is not None:
+                self._on_progress(chapter, len(selected) - 1, (selected[-1],))
 
         chapter.corrected = selected
 

@@ -382,3 +382,48 @@ def test_skip_chapter_applies_to_estimate_and_validates_index(minimal_epub_path,
     assert main([*args, "0"]) == 0
     assert "1/1 editable chapter" in capsys.readouterr().out
     assert main([*args, "100"]) == 1
+
+
+def test_cli_publishes_each_chapter_before_later_failure_and_resumes(tmp_path, minimal_epub_path, monkeypatch):
+    import time
+    from unittest.mock import MagicMock
+
+    from stet.checkpoint import checkpoint_path
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    source = Path(minimal_epub_path)
+    original = source.read_bytes()
+    dest = tmp_path / "out" / source.name
+    client = MagicMock()
+    monkeypatch.setattr("stet.cli.OpenAILLMClient", lambda *args, **kwargs: client)
+    editor = client.__enter__.return_value
+    calls = []
+
+    def edit(text):
+        calls.append(text)
+        if len(calls) == 2:
+            deadline = time.monotonic() + 3
+            while not dest.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            raise RuntimeError("interrupted")
+        return [
+            s.replace("dark and stormy", "cold and stormy").replace("morning sun", "rising sun")
+            for s in text.split("\n\n")
+        ]
+
+    editor.correct.side_effect = edit
+    args = ["--input", str(source), "--output", str(dest.parent), "--max-workers", "1", "--no-fidelity", "--no-opinion"]
+    assert main(args) == 1
+    assert dest.is_file()
+    with zipfile.ZipFile(dest) as partial:
+        assert partial.testzip() is None
+        assert b"cold and stormy" in partial.read("OEBPS/chapter1.xhtml")
+        assert b"morning sun" in partial.read("OEBPS/chapter2.xhtml")
+    assert checkpoint_path(dest).exists()
+    assert main(args) == 0
+    assert len(calls) == 3 and calls[1] == calls[2]
+    with zipfile.ZipFile(dest) as final:
+        assert b"cold and stormy" in final.read("OEBPS/chapter1.xhtml")
+        assert b"rising sun" in final.read("OEBPS/chapter2.xhtml")
+    assert source.read_bytes() == original
+    assert not checkpoint_path(dest).exists()

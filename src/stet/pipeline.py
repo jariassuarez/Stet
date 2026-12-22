@@ -103,6 +103,7 @@ class BookCorrectionPipeline:
         target_language_metadata: str | None = None,
         target_language: str = "",
         defer_save: bool = False,
+        publish_incrementally: bool = False,
         on_event: Callable[[PipelineEvent], None] | None = None,
         on_chapter_ready: Callable[[ChapterReviewContext], None] | None = None,
         on_batch_wait: Callable[[list[int]], bool] | None = None,
@@ -130,6 +131,10 @@ class BookCorrectionPipeline:
         self._target_language_metadata = target_language_metadata
         self._target_language = target_language or target_language_metadata or ""
         self._defer_save = defer_save
+        self._incremental = (
+            publish_incrementally and not defer_save and on_chapter_review is None and on_batch_wait is None
+        )
+        self._published = False
         self._on_event = on_event
         self._on_chapter_ready = on_chapter_ready
         self._on_batch_wait = on_batch_wait
@@ -415,9 +420,13 @@ class BookCorrectionPipeline:
                 remaining.append(idx)
                 continue
             chapter.corrected = list(restored)
-            completed += 1
             chapter_reports[idx] = self._chapter_report(chapter, idx, res.outcome, res.attempts, res.feedback_history)
             attempt_outcomes[idx] = res
+        if self._incremental and attempt_outcomes:
+            self._publish(book, list(attempt_outcomes))
+        for idx, res in attempt_outcomes.items():
+            chapter = book.chapters[idx]
+            completed += 1
             self._record_review_context(book, idx, res)
             self._emit(
                 PipelineEvent(
@@ -467,6 +476,8 @@ class BookCorrectionPipeline:
                         self._review_checkpoint.record_review(index, res)
                     elif store is not None:
                         store.record(index, chapter.corrected)
+                    if self._incremental:
+                        self._publish(book, [index])
                     self._record_review_context(book, index, res)
                     completed += 1
                     completed_tokens += estimate_tokens("\n\n".join(chapter.paragraphs))
@@ -548,27 +559,30 @@ class BookCorrectionPipeline:
                 )
             )
 
-    def _save_output(
-        self, book: Book, indices: Sequence[int], total: int, elapsed: float, store: CheckpointStore | None
-    ) -> None:
-        self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
+    def _publish(self, book: Book, indices: Sequence[int], *, final: bool = False) -> None:
+        """Only the coordinator publishes. Subsequent writes build on the last complete EPUB."""
+        self._check_cancelled()
+        if self._fresh_copy and not final and not any(book.chapters[i].corrected for i in indices):
+            # Unedited chapters already have their original bytes in a fresh copy.
+            return
+        fresh = self._fresh_copy and not self._published
         if self._bilingual or self._target_language_metadata:
             self._repo.replace_chapters(
                 book,
                 indices,
                 self._output_dir,
-                fresh_copy=self._fresh_copy,
+                fresh_copy=fresh,
                 bilingual=self._bilingual,
                 target_language=self._target_language_metadata,
             )
         else:
-            self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=self._fresh_copy)
-        if store is not None:
-            store.clear(indices)
+            self._repo.replace_chapters(book, indices, self._output_dir, fresh_copy=fresh)
+        self._published = True
 
     def run(self, book: Book, initial: int = 0, final: int = 0, *, excluded: Collection[int] = ()) -> None:
-        """Run correction on the specified range and save all selected chapters together."""
+        """Process the selected range using the configured publication policy."""
         indices = select_chapters(len(book.chapters), initial, final, excluded)
+        self._published = False
         total = len(indices)
         book_name = Path(book.source_epub).name if book.source_epub else "(unnamed book)"
         if not indices:
@@ -630,7 +644,11 @@ class BookCorrectionPipeline:
         self._check_cancelled()
         elapsed = time.perf_counter() - start
         if not self._defer_save:
-            self._save_output(book, indices, total, elapsed, store)
+            if not self._published:
+                self._emit(PipelineEvent(stage="saving", completed=total, total=total, elapsed=elapsed))
+                self._publish(book, indices, final=True)
+            if store is not None:
+                store.clear(indices)
         total_elapsed = time.perf_counter() - start
         self.last_report = RunReport(
             book_name=book_name,

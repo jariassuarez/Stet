@@ -404,6 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     fidelity=use_fidelity,
                     output_dir=output,
                     fresh_copy=not args.no_copy,
+                    publish_incrementally=True,
                     intensity=config.edit_intensity,
                     mode=config.mode,
                     enable_guards=True,
