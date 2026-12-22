@@ -26,10 +26,10 @@ From the console you can use keyboard shortcuts or `/` slash commands:
 
 - `Ctrl+B` or `/book [path]` — Select an EPUB, chapter range, output directory, and `--no-copy` update mode.
 - `Ctrl+K` or `/model [name]` — Configure provider base URLs, masked API keys, models (with automatic `/models` fetching and **Apply to all**), and per-role temperatures.
-- `Ctrl+O` or `/options` — Configure target language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
+- `Ctrl+O` or `/options` — Choose correction or translation, language, edit intensity (`light`, `balanced`, `deep`), temperature, workers, and review/fidelity checks.
 - `Ctrl+R` or `/run` — Start processing with live chapter-by-chapter progress and throughput metrics.
 - `Ctrl+X` or `/cancel` — Gracefully cancel an active run without modifying any existing output EPUB.
-- `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/skip [N ...|clear]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
+- `/mode <correction|translation>`, `/language <lang>`, `/intensity <light|balanced|deep>`, `/temp <0-2|default>`, `/workers <N>`, `/range <start> [end]`, `/skip [N ...|clear]`, `/glossary [add|rm|scan|clear]`, `/style [text|file <path>|clear]`, `/profile [list|use|save|rm]`, `/preset [list|<name>]`, `/estimate`, `/report [path]`, `/diff [chapter]`, `/review [on|off|<chapter>]`, `/retry <chapter> [feedback]`, `/test`, `/save`, `/help`, `/quit`.
 
 The chapter list shows EPUB navigation titles when available. In manual review, press `c` to show changed paragraphs, press `f` to jump to the next fidelity flag, or select **Edit** to revise a paragraph before committing. Start the same manual run again to resume saved suggestions and decisions.
 
@@ -45,6 +45,12 @@ Passing flags runs Stet non-interactively (for scripts and CI). Use `--tui` to o
 uv run --locked stet --input "books/Translated Book.epub" --output output --language English --intensity balanced
 ```
 
+To translate, explicitly select translation mode and name the destination language. Scripts that previously selected translation by changing `--language` alone need the new flag.
+
+```bash
+uv run --locked stet --input "books/Book.epub" --output translations --mode translation --language French
+```
+
 Chapter indexes start at zero. `--initial` is inclusive, `--final` is exclusive, and `--final 0` means through the end. Edit the first ten chapters, then continue with the same output EPUB:
 
 ```bash
@@ -55,7 +61,8 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | Option | Behavior |
 | --- | --- |
 | `--input`, `--output` | Select an EPUB file or input directory, and the output directory |
-| `--language` | Target language for editing or translation (default: `English`) |
+| `--mode` | `correction` (default) edits in the existing language. `translation` translates into the selected language. |
+| `--language` | Editing language or translation target (default: `English`) |
 | `--intensity` | How heavily to edit prose: `light`, `balanced` (default), or `deep` |
 | `--temperature` | Editor sampling temperature (`0.0`–`2.0`; also `--reviewer-temperature`, `--fidelity-temperature`) |
 | `--initial`, `--final` | Select a chapter range using the EPUB reading order |
@@ -80,11 +87,11 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--debug` | Show Stet's diagnostic logs |
 | `--help`, `--version` | Show options or the installed version |
 
-For correction, set `--language` to the language the book already uses (English by default). Choose `light` for proofreading, `balanced` for natural phrasing, or `deep` for literary editing. To translate a book, set `--language` to the desired output language.
+For correction, set `--language` to the language the book already uses (English by default). Choose `light` for proofreading, `balanced` for natural phrasing, or `deep` for literary editing. Changing the language setting alone keeps the selected mode.
 
 Both checks are enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
 
-Stet uses the chapter language or, as a fallback, the book’s language metadata to distinguish correction from translation when checking similarity. Regional variants of the same language use correction checks. When language information is missing or unrecognized, Stet uses text heuristics.
+In translation mode, Stet checks for copied prose and missing link or ruby labels before and after review. These checks use the book’s language metadata and text clues. Inspect mixed-language books, names and short headings manually. During review, keep numbered markers such as `⟦1:chapitre suivant⟧` around the corresponding translated words. Stet removes the markers when writing the EPUB.
 
 The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. A fatal request or file error leaves any existing output intact.
 
@@ -97,6 +104,7 @@ Stet resolves settings with the following precedence: **CLI flags > Process envi
 | Editor | `EDITOR_BASE_URL`, `EDITOR_API_KEY`, `EDITOR_MODEL`, `EDITOR_TEMPERATURE` | `--base-url`, `--api-key`, `--model`, `--temperature` | Legacy `LLM_*`, then `http://localhost:1234/v1`, `lm-studio`, `local`, provider default |
 | Reviewer | `REVIEWER_BASE_URL`, `REVIEWER_API_KEY`, `REVIEWER_MODEL`, `REVIEWER_TEMPERATURE` | `--reviewer-base-url`, `--reviewer-api-key`, `--reviewer-model`, `--reviewer-temperature` | Editor |
 | Fidelity | `FIDELITY_BASE_URL`, `FIDELITY_API_KEY`, `FIDELITY_MODEL`, `FIDELITY_TEMPERATURE` | `--fidelity-base-url`, `--fidelity-api-key`, `--fidelity-model`, `--fidelity-temperature` | Reviewer |
+| Mode | `STET_MODE` | `--mode` | `correction` |
 | Language | `TARGET_LANGUAGE` | `--language` | `English` |
 | Intensity | `EDIT_INTENSITY` | `--intensity` | `balanced` |
 | Workers | `MAX_WORKERS` | `--max-workers` | `4` |
