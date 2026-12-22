@@ -76,9 +76,11 @@ In the review screen, press `c` to toggle changed-only view and `f` to cycle thr
 
 ## Edit intensity levels & guardrails
 
+Use the book’s current language for correction, including when you’re editing an existing translation. Choose a different target language for translation. Intensity controls how heavily the editor revises the prose.
+
 | Intensity | Behavior |
 | --- | --- |
-| `light` | Proofread only: fixes grammar, spelling, punctuation, capitalization, obvious typos, and intrusive watermarks while keeping original phrasing intact. Enforces strict length-ratio and similarity guardrails. |
+| `light` | Proofreads with minimal changes to phrasing and rhythm. Uses the strictest length and similarity checks for same-language edits. |
 | `balanced` *(default)* | Produces natural, idiomatic prose in the target language, restructuring awkward sentences while preserving meaning, tone, and facts. |
 | `deep` | Heavy literary polish: freely restructures sentences and elevates rhythm and voice while strictly preserving plot events, facts, names, numbers, and dialogue intent. |
 

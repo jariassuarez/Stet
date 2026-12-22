@@ -4,8 +4,10 @@ from stet.prompts import (
     FIDELITY_SYSTEM_PROMPT,
     REVIEW_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
+    VALID_INTENSITIES,
     build_editor_prompt,
     build_fidelity_prompt,
+    build_glossary_prompt,
     build_review_prompt,
 )
 
@@ -36,6 +38,46 @@ def test_prompts_incorporate_target_language():
     assert "Spanish" in editor
     assert "Spanish" in review
     assert "Spanish" in fidelity
+    assert "Spanish" in build_glossary_prompt(language="Spanish")
+
+
+@pytest.mark.parametrize("intensity", VALID_INTENSITIES)
+def test_correction_is_primary_and_translation_is_conditional(intensity):
+    prompt = build_editor_prompt("Japanese", intensity)
+    assert prompt.index("Correct") < prompt.index("Translate")
+    assert "already in Japanese" in prompt
+    assert "unchanged" in prompt
+    assert "only when" in prompt and "another language" in prompt
+    assert "one string per input paragraph" in prompt
+    assert "empty string" in prompt
+    assert "Previous context" in prompt
+
+
+@pytest.mark.parametrize("build", [build_review_prompt, build_fidelity_prompt, build_glossary_prompt])
+def test_other_roles_support_same_language_correction(build):
+    prompt = build("Spanish")
+    assert "correction" in prompt.lower()
+    assert "already in Spanish" in prompt
+
+
+def test_fidelity_prompt_covers_the_response_schema():
+    from stet.models import FidelityCheck
+
+    prompt = build_fidelity_prompt("German")
+    schema = FidelityCheck.model_json_schema()["properties"]
+    for field in schema:
+        assert field in prompt
+    for issue_type in schema["issue_type"]["enum"]:
+        assert issue_type in prompt
+    assert "untranslated" in prompt
+    assert "zero-based" in prompt
+
+
+def test_glossary_prompt_describes_empty_and_populated_results():
+    prompt = build_glossary_prompt("English")
+    assert "verbatim" in prompt
+    assert "source" in prompt and "target" in prompt
+    assert "25" in prompt and "empty" in prompt
 
 
 def test_invalid_intensity_or_empty_language_rejected():

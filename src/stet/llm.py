@@ -17,6 +17,7 @@ from openai.types.chat import ChatCompletion, ParsedChatCompletion
 from pydantic import BaseModel, ValidationError
 
 from stet.config import parse_temperature
+from stet.guards import contains_term
 from stet.models import CorrectedChapter, FidelityCheck, GlossaryExtraction, ReviewVerdict
 from stet.prompts import (
     EditIntensity,
@@ -24,6 +25,7 @@ from stet.prompts import (
     build_fidelity_prompt,
     build_glossary_prompt,
     build_review_prompt,
+    format_glossary_block,
 )
 
 logger = logging.getLogger(__name__)
@@ -192,6 +194,7 @@ class OpenAILLMClient:
             language=language, intensity=intensity, glossary=glossary, style_guide=style_guide
         )
         self._review_prompt = build_review_prompt(language=language, style_guide=style_guide)
+        self._glossary = {src.strip(): dst for src, dst in (glossary or {}).items()}
         self._fidelity_prompt = build_fidelity_prompt(language=language, glossary=glossary, style_guide=style_guide)
         self._glossary_prompt = build_glossary_prompt(language=language)
         self._client = OpenAI(base_url=base_url, api_key=api_key, max_retries=0, timeout=300.0)
@@ -284,18 +287,17 @@ class OpenAILLMClient:
 
     def correct(self, text: str) -> list[str]:
         """Send a correction request for the given text."""
-        prompt = (
-            "Edit the following chapter. Return exactly one entry per input paragraph, in the same order. "
-            "Use an empty string if removing a watermark leaves a paragraph blank.\n\n"
-            f"{text}"
-        )
+        prompt = f"Edit the following source. Return one entry per editable paragraph in order.\n\n{text}"
         parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "correction")
         return parsed.paragraphs if parsed is not None else []
 
     def review(self, text_a: str, text_b: str) -> ReviewVerdict:
         """Send a review request comparing text A and text B."""
         prompt = f"=== TEXT A ===\n\n{text_a}\n\n=== TEXT B ===\n\n{text_b}\n\nCompare the two versions."
-        parsed = self._request(self._review_prompt, prompt, ReviewVerdict, "review")
+        terms = {
+            src: dst for src, dst in self._glossary.items() if contains_term(text_a, src) or contains_term(text_b, src)
+        }
+        parsed = self._request(self._review_prompt + format_glossary_block(terms), prompt, ReviewVerdict, "review")
         if parsed is None:
             raise RuntimeError("Review response contained no content")
         return parsed
@@ -315,8 +317,7 @@ class OpenAILLMClient:
         """Send a re-correction request with reviewer feedback."""
         prompt = (
             f"Feedback on the previous edit: {feedback}\n\n"
-            "Edit the source chapter again. Return exactly one entry per input paragraph, in the same order. "
-            "Use an empty string if removing a watermark leaves a paragraph blank.\n\n"
+            "Edit the source again. Return one entry per editable paragraph in order.\n\n"
             f"{text}"
         )
         parsed = self._request(self._editor_prompt, prompt, CorrectedChapter, "re-correction")

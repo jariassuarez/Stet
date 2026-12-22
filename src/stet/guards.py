@@ -67,7 +67,10 @@ def _is_latin_word_char(ch: str) -> bool:
     return ch.isalpha() and ord(ch) < 0x0250
 
 
-def _contains_term(text: str, term: str) -> bool:
+def contains_term(text: str, term: str) -> bool:
+    """Match a glossary term using Latin word boundaries while allowing adjacent CJK text."""
+    if not term:
+        return False
     escaped = re.escape(term)
     prefix = f"(?<![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[0]) or term[0].isdigit()) else ""
     suffix = f"(?![{_LATIN_ALNUM_CHARS}])" if (_is_latin_word_char(term[-1]) or term[-1].isdigit()) else ""
@@ -256,7 +259,7 @@ def find_paragraph_guard_issue(
             for source_term, target_term in glossary.items():
                 src = source_term.strip()
                 dst = target_term.strip()
-                if src and dst and _contains_term(orig_clean, src) and not _contains_term(new_clean, dst):
+                if src and dst and contains_term(orig_clean, src) and not contains_term(new_clean, dst):
                     return (idx, f"Paragraph {idx} must use '{dst}' for '{src}' per the glossary.")
 
         if len(orig_clean) < _MIN_CHECK_CHARS:

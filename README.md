@@ -1,6 +1,6 @@
 # Stet
 
-Stet edits or translates EPUBs with an OpenAI-compatible language model. It sends chapter text to an editor, optionally checks style and fidelity, and writes a separate EPUB. Accepted edits retain the chapter's markup, links, images, and stylesheets.
+Stet corrects and polishes EPUBs, including books that have already been translated. It can also translate books into another language. Stet sends chapter text to an OpenAI-compatible model, optionally checks style and fidelity, and writes a separate EPUB. Accepted edits retain the chapter's markup, links, images, and stylesheets.
 
 ## Install
 
@@ -80,7 +80,11 @@ uv run --locked stet --input "books/Book.epub" --initial 10 --no-copy
 | `--debug` | Show Stet's diagnostic logs |
 | `--help`, `--version` | Show options or the installed version |
 
-Both checks are enabled by default. The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. A fatal request or file error leaves any existing output intact.
+For correction, set `--language` to the language the book already uses (English by default). Choose `light` for proofreading, `balanced` for natural phrasing, or `deep` for literary editing. To translate a book, set `--language` to the desired output language.
+
+Both checks are enabled by default. Style review compares each changed paragraph in random order and receives the glossary entries whose source terms appear in either version. Fidelity checks the selected text for changes in meaning, facts and tone. Use manual review to inspect the model’s choices.
+
+The editor makes up to three content attempts for a chapter. If every attempt fails the enabled checks or returns the wrong number of paragraphs, Stet uses the source chapter. A fatal request or file error leaves any existing output intact.
 
 ## Configuration
 

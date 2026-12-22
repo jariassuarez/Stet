@@ -171,6 +171,47 @@ class TestOpenAILLMClient:
         with pytest.raises(RuntimeError, match="Failed to parse correction response"):
             client.correct("original text")
 
+    @pytest.mark.parametrize("structured", [True, False])
+    @pytest.mark.parametrize("reverse", [True, False])
+    def test_review_includes_only_glossary_terms_in_the_pair(self, mock_openai, structured, reverse):
+        client = OpenAILLMClient(
+            "http://test",
+            "key",
+            "m",
+            language="Spanish",
+            glossary={"Mr Fox": "Sr. Zorro", "Art": "Arte", "黒鉄": "Kurogane", "Absent": "Ausente"},
+            style_guide="Use formal address.",
+            structured_output=structured,
+        )
+        pair = ("Mr Fox started.", "El Sr. Zorro empezó.")
+        if reverse:
+            pair = pair[::-1]
+        verdict = ReviewVerdict(
+            better="TEXT_A" if reverse else "TEXT_B",
+            text_a_quality="A",
+            text_b_quality="B",
+            comparison="One translation.",
+            reasoning="Spanish.",
+            recommendation="",
+        )
+        completions = mock_openai.return_value.chat.completions
+        request = completions.parse if structured else completions.create
+        message = self._make_content_message(verdict.model_dump_json())
+        request.return_value.choices = [MagicMock(message=message)]
+
+        assert client.review(*pair) == verdict
+        system, user = request.call_args.kwargs["messages"]
+        assert "Mr Fox -> Sr. Zorro" in system["content"]
+        assert "Art -> Arte" not in system["content"]
+        assert "Absent" not in system["content"]
+        assert "Spanish" in system["content"] and "Use formal address." in system["content"]
+        assert user["content"].index(pair[0]) < user["content"].index(pair[1])
+
+        client.review("黒鉄が来た。", "Llegó Kurogane.")
+        next_system = request.call_args.kwargs["messages"][0]["content"]
+        assert "黒鉄 -> Kurogane" in next_system
+        assert "Mr Fox" not in next_system
+
     def test_review_parsed_response(self, client, mock_openai):
         verdict = ReviewVerdict(
             better="TEXT_B",
