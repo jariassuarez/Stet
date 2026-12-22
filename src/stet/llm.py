@@ -4,7 +4,6 @@ import functools
 import json
 import logging
 import math
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -133,19 +132,13 @@ def retry_api_call[**P, T](max_retries: int = 3) -> Callable[[Callable[P, T]], C
     return decorator
 
 
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.DOTALL | re.IGNORECASE)
-
-
 def _strip_json_fences(raw: str) -> str:
-    match = _JSON_FENCE_RE.search(raw)
-    if match is not None:
-        return match.group(1).strip()
-    stripped = raw.strip()
-    start = stripped.find("{")
-    end = stripped.rfind("}")
+    """Extract the JSON object without interpreting backticks inside its strings."""
+    start = raw.find("{")
+    end = raw.rfind("}")
     if start != -1 and end > start:
-        return stripped[start : end + 1].strip()
-    return stripped
+        return raw[start : end + 1]
+    return raw.strip()
 
 
 def _parse_reply[T: BaseModel](

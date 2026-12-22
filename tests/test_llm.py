@@ -544,3 +544,13 @@ def test_openai_client_raises_before_calling_api_when_cancelled(mocker):
 
     mock_openai.return_value.chat.completions.parse.assert_not_called()
     mock_openai.return_value.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.parametrize("wrapper", ["{}", "Here it is.\n```json\n{}\n```"])
+def test_literal_backticks_in_valid_json_prose(mocker, wrapper):
+    prose = "Type ```hello``` and press Enter."
+    message = MagicMock(refusal=None, content=wrapper.format(json.dumps({"paragraphs": [prose]})))
+    factory = mocker.patch("stet.llm.OpenAI")
+    factory.return_value.chat.completions.create.return_value.choices = [MagicMock(message=message)]
+    with OpenAILLMClient("https://example.invalid", "synthetic", "example", structured_output=False) as client:
+        assert client.correct(prose) == [prose]
