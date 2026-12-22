@@ -364,3 +364,29 @@ def test_check_fidelity_stops_before_next_chunk_when_cancelled(mocker):
         service.check_fidelity(chapter)
 
     assert mock_fidelity.check_fidelity.call_count == 1
+
+
+def test_progress_reports_aligned_chunks_and_review_choices_without_partial_publication(mocker):
+    chapter = Chapter(["One", "Two", "Three"])
+    model = mocker.MagicMock()
+    model.correct.side_effect = [["First"], ["Two"], ["Third"]]
+    model.review.return_value = ReviewVerdict(
+        text_a_quality="", text_b_quality="", comparison="", better="TEXT_A", reasoning="", recommendation=""
+    )
+    updates = []
+
+    def capture(source, start, values):
+        assert source is chapter
+        updates.append((start, values, list(source.corrected)))
+
+    CorrectionService(model, max_chunk_tokens=1, on_progress=capture).correct(chapter)
+    assert updates == [(0, ("First",), []), (1, ("Two",), []), (2, ("Third",), [])]
+    updates.clear()
+    before = list(chapter.corrected)
+    ReviewService(model, on_progress=capture).review(chapter)
+    assert updates == [(0, ("One",), before), (1, ("Two",), before), (2, ("Three",), before)]
+    assert chapter.corrected == chapter.paragraphs
+    updates.clear()
+    model.correct.side_effect = [["misaligned"]]
+    CorrectionService(model, on_progress=capture).correct(chapter)
+    assert not updates

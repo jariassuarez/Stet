@@ -47,3 +47,12 @@ def format_chunk_with_context(chunk: list[str], previous_tail: list[str]) -> str
         return body
     context = "\n\n".join(previous_tail)
     return f"{_CONTEXT_HEADER}{context}{_BODY_HEADER}{body}"
+
+
+def split_chunk_context(text: str) -> tuple[list[str], list[str]]:
+    """Separate an optional read-only prefix from the editable paragraphs."""
+    if text.startswith(_CONTEXT_HEADER):
+        context, separator, body = text.partition(_BODY_HEADER)
+        if separator:
+            return context.removeprefix(_CONTEXT_HEADER).split("\n\n"), body.split("\n\n")
+    return [], text.split("\n\n")

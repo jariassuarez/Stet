@@ -18,14 +18,14 @@ from textual.widgets import DataTable, Footer, Input, ProgressBar, RichLog, Stat
 from stet.checkpoint import CheckpointStore, file_sha256, settings_fingerprint
 from stet.chunking import DEFAULT_CHUNK_OVERLAP
 from stet.config import config_path
-from stet.domain import Book
+from stet.domain import Book, Chapter
 from stet.epub import EpubParser
 from stet.guards import check_paragraph_guards
 from stet.llm import OpenAILLMClient, list_models
 from stet.pipeline import BookCorrectionPipeline, ChapterReviewContext, PipelineCancelledError, PipelineEvent
 from stet.report import RunReport
 from stet.repository import EpubRepository
-from stet.services import CorrectionService, ReviewService
+from stet.services import CorrectionService, ParagraphProgress, ReviewService
 from stet.tui.clients import ClientFactory, format_worker_error, open_editor_client, open_role_clients
 from stet.tui.commands import SLASH_COMMANDS, execute_command
 from stet.tui.modals import (
@@ -36,6 +36,7 @@ from stet.tui.modals import (
     OptionsModal,
     ParagraphReviewModal,
 )
+from stet.tui.review import LiveChapter, LiveChapterModal
 from stet.tui.state import SessionState, mask_secret
 from stet.utils import select_chapters, stet_version
 
@@ -70,6 +71,8 @@ class StetApp(App[int]):
         self._cancel_event: threading.Event | None = None
         self._pipeline_running = False
         self._row_keys: dict[int, str] = {}
+        self._active_chapters: dict[int, LiveChapter] = {}
+        self._chapter_results: dict[int, tuple[str, str]] = {}
         self._last_report: RunReport | None = None
         self._last_book: Book | None = None
         self._chapter_reviews: dict[int, ChapterReviewContext] = {}
@@ -85,7 +88,7 @@ class StetApp(App[int]):
         with Horizontal(id="workspace"):
             with Vertical(id="chapters-pane"):
                 yield Static("Chapters", classes="pane-title")
-                yield DataTable(id="chapters", cursor_type="row")
+                yield DataTable(id="chapters", cursor_type="row", cursor_foreground_priority="renderable")
             with Vertical(id="log-pane"):
                 yield Static("Console", classes="pane-title")
                 yield RichLog(id="log", highlight=False, markup=True, wrap=True)
@@ -167,8 +170,37 @@ class StetApp(App[int]):
         for idx in range(self.state.initial, min(stop, len(self.state.chapter_paths))):
             key = str(idx)
             self._row_keys[idx] = key
-            status = "excluded" if idx in self.state.excluded else "ready"
-            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), status, "-", key=key)
+            if idx in self._chapter_results and idx not in self.state.excluded:
+                cells = self._chapter_cells(idx, *self._chapter_results[idx], color="green")
+            else:
+                cells = self._chapter_cells(idx, "excluded" if idx in self.state.excluded else "ready")
+            table.add_row(*cells, key=key)
+
+    def _chapter_cells(self, index: int, status: str, attempt: str = "-", color: str = "") -> tuple[Text, ...]:
+        values = (f"{index:02d}", self.state.chapter_titles[index], status, attempt)
+        return tuple(Text(value, style=color) for value in values)
+
+    def _set_chapter_row(self, index: int, status: str, attempt: str = "-", *, done: bool = False) -> None:
+        if done:
+            live = self._active_chapters.pop(index, None)
+            if live is not None:
+                live.status = status
+                live.stage = ""
+                if self._last_book is not None and status in ("accepted", "kept original", "committed"):
+                    chapter = self._last_book.chapters[index]
+                    live.values = dict(enumerate(chapter.corrected or chapter.paragraphs))
+                self._refresh_live_view(live)
+            self._chapter_results[index] = (status, attempt)
+        else:
+            live = self._active_chapters.setdefault(index, LiveChapter(status))
+            live.status = status
+        if index not in self._row_keys:
+            return
+        table = self.query_one("#chapters", DataTable)
+        color = "green" if done else "yellow"
+        cells = self._chapter_cells(index, status, attempt, color)
+        for column, cell in zip(("idx", "chapter", "status", "attempt"), cells, strict=True):
+            table.update_cell(self._row_keys[index], column, cell, update_width=column == "status")
 
     def _modal_is_open(self) -> bool:
         return len(self.screen_stack) > 1
@@ -329,6 +361,8 @@ class StetApp(App[int]):
             self.call_from_thread(self._write_log, msg)
 
     def _populate_for_run(self, selected: Sequence[int]) -> None:
+        self._active_chapters.clear()
+        self._chapter_results.clear()
         table = self.query_one("#chapters", DataTable)
         table.clear()
         self._row_keys.clear()
@@ -336,7 +370,7 @@ class StetApp(App[int]):
         for idx in selected:
             key = str(idx)
             self._row_keys[idx] = key
-            table.add_row(f"{idx:02d}", Text(self.state.chapter_titles[idx]), "queued", "-", key=key)
+            table.add_row(*self._chapter_cells(idx, "queued"), key=key)
         progress = self.query_one("#progress", ProgressBar)
         progress.update(total=max(len(selected), 1), progress=0)
         self.query_one("#metrics", Static).update(f"0/{len(selected)} chapters · starting...")
@@ -348,6 +382,8 @@ class StetApp(App[int]):
 
     def reset_run_state(self) -> None:
         """Forget all per-book run state after the selected book changes."""
+        self._active_chapters.clear()
+        self._chapter_results.clear()
         self._last_book = None
         self._chapter_reviews.clear()
         self._committed_chapters.clear()
@@ -359,6 +395,28 @@ class StetApp(App[int]):
 
     def _set_active_book(self, book: Book) -> None:
         self._last_book = book
+
+    def _refresh_live_view(self, live: LiveChapter, changed: range | None = None) -> None:
+        screen = self.screen
+        if isinstance(screen, LiveChapterModal) and screen.progress is live and screen.is_mounted:
+            screen.refresh_progress(changed)
+
+    def _paragraph_progress(self, book: Book, selected: Sequence[int], cancel: threading.Event) -> ParagraphProgress:
+        indices = {book.chapters[i]: i for i in selected}
+
+        def report(chapter: Chapter, start: int, values: tuple[str, ...]) -> None:
+            if not cancel.is_set():
+                self.call_from_thread(self._update_paragraphs, cancel, indices[chapter], start, values)
+
+        return report
+
+    def _update_paragraphs(self, cancel: threading.Event, index: int, start: int, values: tuple[str, ...]) -> None:
+        live = self._active_chapters.get(index)
+        if live is None or cancel is not self._cancel_event:
+            return
+        live.values.update(enumerate(values, start))
+        live.completed = start + len(values)
+        self._refresh_live_view(live, range(start, live.completed))
 
     def _record_run_completion(
         self, book: Book, reviews: dict[int, ChapterReviewContext], report: RunReport | None
@@ -438,12 +496,14 @@ class StetApp(App[int]):
                     )
                 self.call_from_thread(self._activate_review_checkpoint, review_checkpoint)
             with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
+                progress = self._paragraph_progress(book, selected, cancel_event)
                 pipeline = BookCorrectionPipeline(
                     CorrectionService(
                         clients.editor,
                         max_chunk_tokens=chunk_limit,
                         chunk_overlap=DEFAULT_CHUNK_OVERLAP,
                         cancel_event=cancel_event,
+                        on_progress=progress,
                     ),
                     ReviewService(
                         clients.reviewer,
@@ -451,6 +511,7 @@ class StetApp(App[int]):
                         randomize_order=True,
                         max_chunk_tokens=chunk_limit,
                         cancel_event=cancel_event,
+                        on_progress=progress,
                     ),
                     repository,
                     max_workers=snap.max_workers,
@@ -469,7 +530,8 @@ class StetApp(App[int]):
                     target_language=snap.target_language,
                     target_language_metadata=snap.target_language if snap.update_language else None,
                     defer_save=snap.manual_review,
-                    on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt),
+                    publish_incrementally=not snap.manual_review,
+                    on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt, cancel_event),
                     on_chapter_ready=lambda ctx: self.call_from_thread(self._store_chapter_review, ctx),
                     on_batch_wait=self._wait_for_batch_commit if snap.manual_review else None,
                     cancel_event=cancel_event,
@@ -499,14 +561,24 @@ class StetApp(App[int]):
                     "[dim](double-click any chapter to inspect diffs & verdicts)[/]",
                 )
         except PipelineCancelledError:
-            self.call_from_thread(self._on_run_finished, "[yellow]Run cancelled. Existing output left intact.[/]")
+            self.call_from_thread(
+                self._on_run_finished, "[yellow]Run cancelled. Saved chapters remain in the output.[/]"
+            )
         except Exception as exc:
             self.call_from_thread(self._on_run_finished, format_worker_error("Model request", exc))
 
-    def _handle_pipeline_event(self, event: PipelineEvent) -> None:
-        table = self.query_one("#chapters", DataTable)
+    def _handle_pipeline_event(
+        self, event: PipelineEvent, cancel: threading.Event | None = None, single_book: Book | None = None
+    ) -> None:
+        if cancel is not None and cancel is not self._cancel_event:
+            return
+        if single_book is not None:
+            if event.chapter_index is None:
+                return
+            if self._last_book is None:
+                self._last_book = single_book
+        done = event.stage in ("accepted", "kept_original", "skipped")
         if event.chapter_index is not None and event.chapter_index in self._row_keys:
-            row_key = self._row_keys[event.chapter_index]
             stage_labels = {
                 "editing": "editing...",
                 "reviewing": "reviewing...",
@@ -521,9 +593,29 @@ class StetApp(App[int]):
                 if event.chapter_index in self._committed_chapters and event.message == "resumed from checkpoint"
                 else stage_labels.get(event.stage, event.stage)
             )
-            table.update_cell(row_key, "status", label)
-            table.update_cell(row_key, "attempt", str(event.attempt) if event.attempt else "-")
-        if event.stage in ("accepted", "kept_original", "skipped"):
+            index = event.chapter_index
+            previous = self._active_chapters.get(index)
+            if previous is not None:
+                finished = {
+                    "editing": "edited",
+                    "re_editing": "re-edited",
+                    "reviewing": "reviewed",
+                    "fidelity": "fidelity check finished",
+                }.get(previous.stage)
+                if finished:
+                    self._write_log(f"Chapter {index:02d} {finished}.")
+            suffix = " (resumed)" if event.message == "resumed from checkpoint" else ""
+            self._write_log(f"Chapter {index:02d} {label}{suffix}")
+            if done and single_book is not None:
+                # The single-chapter worker still has to publish or open manual review.
+                return
+            self._set_chapter_row(index, label, str(event.attempt or "-"), done=done)
+            if not done:
+                live = self._active_chapters[index]
+                live.stage = event.stage
+                live.completed = 0
+                self._refresh_live_view(live, range(0))
+        if done:
             self.query_one("#progress", ProgressBar).update(progress=event.completed)
             self.query_one("#metrics", Static).update(
                 f"{event.completed}/{event.total} chapters · {event.elapsed:.1f}s · {event.tokens_per_sec:.0f} tok/s"
@@ -537,6 +629,13 @@ class StetApp(App[int]):
 
     def _on_run_finished(self, summary: str) -> None:
         self._pipeline_running = False
+        if self._active_chapters:
+            for live in self._active_chapters.values():
+                live.status = "Stopped · incomplete"
+                live.stage = ""
+                self._refresh_live_view(live, range(0))
+            self._active_chapters.clear()
+            self._populate_chapter_table()
         self._cancel_event = None
         self._pending_batch.clear()
         self._batch_continue_event = None
@@ -610,12 +709,12 @@ class StetApp(App[int]):
         self._pipeline_running = False
         self._cancel_event = None
         self._chapter_reviews.pop(index, None)
-        if index in self._row_keys:
-            self.query_one("#chapters", DataTable).update_cell(self._row_keys[index], "status", "retried")
+        self._set_chapter_row(index, "retried", done=True)
         self._write_log(f"[bold green]Updated chapter {index:02d} in {escape_markup(str(dest))}[/]")
 
     def _start_retry_chapter(self, index: int, feedback: str) -> None:
         self._pipeline_running = True
+        self._set_chapter_row(index, "retrying...")
         self._cancel_event = threading.Event()
         self._retry_chapter_worker(index, feedback, self.state.snapshot(), self._cancel_event)
 
@@ -630,11 +729,13 @@ class StetApp(App[int]):
     ) -> ChapterReviewContext | None:
         """Run the same checks for a retry or a single manual review, deferring publication."""
         chunk_limit = snap.max_chunk_tokens or None
+        progress = self._paragraph_progress(book, [index], cancel_event)
         with open_role_clients(self._client_factory, snap, cancel_event=cancel_event) as clients:
             pipeline = BookCorrectionPipeline(
                 CorrectionService(
                     clients.editor,
                     initial_feedback=feedback or "",
+                    on_progress=progress,
                     max_chunk_tokens=chunk_limit,
                     chunk_overlap=DEFAULT_CHUNK_OVERLAP,
                     cancel_event=cancel_event,
@@ -643,6 +744,7 @@ class StetApp(App[int]):
                     clients.reviewer,
                     clients.fidelity,
                     randomize_order=True,
+                    on_progress=progress,
                     max_chunk_tokens=chunk_limit,
                     cancel_event=cancel_event,
                 ),
@@ -661,6 +763,7 @@ class StetApp(App[int]):
                 target_language=snap.target_language,
                 target_language_metadata=snap.target_language if snap.update_language else None,
                 defer_save=True,
+                on_event=lambda evt: self.call_from_thread(self._handle_pipeline_event, evt, cancel_event, book),
                 on_batch_wait=(lambda _batch: True) if feedback is None else None,
                 cancel_event=cancel_event,
             )
@@ -799,7 +902,7 @@ class StetApp(App[int]):
         return index in self._pending_batch and self._batch_continue_event is not None
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        if event.data_table.id != "chapters":
+        if event.data_table.id != "chapters" or self._modal_is_open():
             return
         raw_key = event.row_key.value
         if not isinstance(raw_key, str) or not raw_key.isdigit():
@@ -809,11 +912,21 @@ class StetApp(App[int]):
             self._write_log(f"[dim]Chapter {index:02d} is excluded from the run.[/]")
             return
         ctx = self._chapter_reviews.get(index)
-        if ctx is not None and self._last_book is not None:
-            if self._review_modal_allowed(index):
-                self._open_single_chapter_review_modal(self._last_book, index, ctx)
+        if not self._review_modal_allowed(index):
+            live = self._active_chapters.get(index)
+            if self._last_book is not None and (
+                live is not None or (index in self._chapter_results and ctx is not None)
+            ):
+                chapter = self._last_book.chapters[index]
+                if live is None:
+                    live = LiveChapter(self._chapter_results[index][0])
+                    live.values = dict(enumerate(chapter.corrected or chapter.paragraphs))
+                self.push_screen(LiveChapterModal(index, tuple(chapter.paragraphs), live))
             else:
                 self._write_log(f"[dim]Chapter {index:02d} is still in progress or queued.[/]")
+            return
+        if ctx is not None and self._last_book is not None:
+            self._open_single_chapter_review_modal(self._last_book, index, ctx)
             return
         if not self._pipeline_running and self.state.book_path is not None:
             self._write_log(f"[cyan]Running edit & checks for manual review of chapter {index:02d}...[/]")
@@ -836,12 +949,11 @@ class StetApp(App[int]):
             target_language=self.state.target_language if self.state.update_language else None,
         )
         self._fresh_commit_pending = False
-        table = self.query_one("#chapters", DataTable)
         for idx in indices:
             self._committed_chapters.add(idx)
             self._pending_batch.discard(idx)
-            if idx in self._row_keys:
-                table.update_cell(self._row_keys[idx], "status", "committed")
+            _, attempt = self._chapter_results.get(idx, ("", "-"))
+            self._set_chapter_row(idx, "committed", attempt, done=True)
         self._write_log(f"[bold green]Committed {label} to {escape_markup(str(dest))}[/]")
         if self._batch_continue_event is not None and not self._pending_batch:
             self._batch_continue_event.set()
@@ -861,6 +973,7 @@ class StetApp(App[int]):
 
     def _start_single_chapter_review(self, index: int) -> None:
         self._pipeline_running = True
+        self._set_chapter_row(index, "reviewing...")
         self._cancel_event = threading.Event()
         self._single_chapter_review_worker(index, self.state.snapshot(), self._cancel_event)
 
@@ -883,7 +996,10 @@ class StetApp(App[int]):
 
     def _finish_single_chapter_review(self, book: Book, index: int, ctx: ChapterReviewContext) -> None:
         self._pipeline_running = False
+        self._set_chapter_row(index, "reviewed", done=True)
         self._cancel_event = None
+        if isinstance(self.screen, LiveChapterModal) and self.screen.index == index:
+            self.pop_screen()
         if self._last_book is not None and self._last_book.source_epub == book.source_epub:
             self._last_book.chapters[index].corrected = list(book.chapters[index].corrected)
             target_book = self._last_book

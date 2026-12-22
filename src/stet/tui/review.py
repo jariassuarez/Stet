@@ -2,6 +2,7 @@
 
 import difflib
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.markup import escape as escape_markup
@@ -44,6 +45,65 @@ def highlight_side_by_side_diff(original: str, edited: str) -> tuple[str, str]:
             left_parts.append(f"[bold red on #3d181e]{orig_seg}[/]")
             right_parts.append(f"[bold green on #153624]{edit_seg}[/]")
     return ("".join(left_parts), "".join(right_parts))
+
+
+@dataclass
+class LiveChapter:
+    """Display state owned by the UI thread, separate from the chapter being edited."""
+
+    status: str
+    stage: str = ""
+    completed: int = 0
+    values: dict[int, str] = field(default_factory=dict)
+
+
+class LiveChapterModal(ModalScreen[None]):
+    """Read-only view that keeps the reader's scroll position as results arrive."""
+
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, index: int, originals: tuple[str, ...], progress: LiveChapter) -> None:
+        super().__init__()
+        self.index = index
+        self._originals = originals
+        self.progress = progress
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-card review-card"):
+            yield Static(f"Chapter {self.index:02d} · Read only", classes="modal-title")
+            yield Static(id="live-status", markup=False)
+            with Horizontal(id="review-columns-header"):
+                yield Static("Original", id="review-col-left", classes="review-col-title")
+                yield Static("Current result", classes="review-col-title")
+            with VerticalScroll(id="review-scroll"):
+                for i, original in enumerate(self._originals):
+                    with Vertical(classes="para-block"):
+                        yield Static(f"#{i}", classes="para-label")
+                        with Horizontal(classes="para-split"):
+                            yield Static(original, markup=False, id=f"original-{i}", classes="para-left")
+                            yield Static(markup=False, id=f"edited-{i}", classes="para-right")
+            with Horizontal(classes="modal-actions"):
+                yield Button("Close (Esc)", id="close-btn")
+
+    def on_mount(self) -> None:
+        self.refresh_progress()
+        self.query_one("#review-scroll", VerticalScroll).focus()
+
+    def refresh_progress(self, changed: range | None = None) -> None:
+        total = len(self._originals)
+        status = self.progress.status
+        if self.progress.stage in ("editing", "re_editing", "reviewing"):
+            status += f" · {self.progress.completed}/{total} paragraphs"
+        self.query_one("#live-status", Static).update(status)
+        for i in range(total) if changed is None else changed:
+            value = self.progress.values.get(i, "Waiting for edit…")
+            self.query_one(f"#edited-{i}", Static).update(value or "(removed)")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.action_close()
 
 
 class DiffPreviewModal(ModalScreen[None]):
