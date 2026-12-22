@@ -692,6 +692,8 @@ def test_highlight_side_by_side_diff_marks_changes_and_escapes_brackets():
 
 
 def test_tui_single_chapter_review_command_and_invalid_temp(tmp_path, minimal_epub_path):
+    from textual.widgets import RichLog
+
     from stet.tui.app import StetApp
     from stet.tui.modals import ParagraphReviewModal
     from stet.tui.state import SessionState
@@ -718,6 +720,8 @@ def test_tui_single_chapter_review_command_and_invalid_temp(tmp_path, minimal_ep
             await app.workers.wait_for_complete()
             await pilot.pause()
 
+            log = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "Chapter 00 edited" in log and "Chapter 00 reviewed" in log
             assert isinstance(app.screen, ParagraphReviewModal)
             verdict_text = app.screen._verdicts_markup()
             assert "TEXT_B (edited)" in verdict_text
@@ -1218,5 +1222,126 @@ def test_chapter_row_colors_follow_progress(tmp_path, minimal_epub_path):
             app.reset_run_state()
             app._refresh_ui()
             assert colors(0) == {""}
+
+    asyncio.run(scenario())
+
+
+def test_live_chapter_preview_during_edit_review_and_after_acceptance(tmp_path, minimal_epub_path):
+    import threading
+
+    from textual.widgets import DataTable, RichLog, Static
+
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    edit = threading.Event()
+    review = threading.Event()
+    finish = threading.Event()
+    calls = []
+
+    class ControlledClient(_FakeLLMClient):
+        def correct(self, text):
+            calls.append("edit")
+            assert (edit if len(calls) == 1 else finish).wait(15)
+            return super().correct(text)
+
+        def review(self, text_a, text_b):
+            calls.append("review")
+            if calls.count("review") == 2:
+                assert review.wait(15)
+            return super().review(text_a, text_b)
+
+    async def scenario() -> None:
+        state = SessionState.from_config(
+            load_config(max_workers=1),
+            input_path=Path(minimal_epub_path),
+            output_dir=tmp_path / "out",
+            opinion=True,
+            fidelity=True,
+            resume=False,
+        )
+        app = StetApp(state, client_factory=ControlledClient)
+        async with app.run_test(size=(140, 50)) as pilot:
+            table = app.query_one("#chapters", DataTable)
+
+            async def wait_for(predicate):
+                async with asyncio.timeout(6):
+                    while not predicate():
+                        await pilot.pause(0.05)
+
+            def status():
+                return str(app.screen.query_one("#live-status", Static).render())
+
+            try:
+                app.action_start_run()
+                await wait_for(lambda: calls == ["edit"])
+                await pilot.click(table, offset=(7, 1), times=2)
+                await pilot.pause()
+                assert app.screen.query("#live-status")
+                assert "editing" in status()
+                assert "Beginning" in str(app.screen.query_one("#original-0", Static).render())
+                assert not app.screen.query("#commit-btn")
+                edit.set()
+                await wait_for(lambda: "reviewing" in status() and "1/4" in status())
+                assert "Edited:" in str(app.screen.query_one("#edited-0", Static).render())
+                review.set()
+                await wait_for(lambda: "accepted" in status() and calls.count("edit") == 2)
+                await pilot.press("escape")
+                table.focus()
+                await pilot.press("enter")
+                await pilot.pause()
+                assert "accepted" in status()
+                assert app._pipeline_running
+                with zipfile.ZipFile(tmp_path / "out" / "minimal.epub") as partial:
+                    assert b"Edited:" in partial.read("OEBPS/chapter1.xhtml")
+                    assert b"Edited:" not in partial.read("OEBPS/chapter2.xhtml")
+                finish.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert "accepted" in status()
+                assert not app._pipeline_running and calls.count("edit") == 2
+                assert (tmp_path / "out" / "minimal.epub").is_file()
+                await pilot.press("escape")
+                log = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+                for action in ("edited", "reviewed", "accepted"):
+                    assert f"Chapter 00 {action}" in log
+                assert "Beginning" not in log
+            finally:
+                edit.set()
+                review.set()
+                finish.set()
+
+    asyncio.run(scenario())
+
+
+def test_console_reports_each_chapters_own_stages_without_feedback(tmp_path, minimal_epub_path):
+    from textual.widgets import RichLog
+
+    from stet.pipeline import PipelineEvent
+    from stet.tui.app import StetApp
+    from stet.tui.state import SessionState
+
+    async def scenario() -> None:
+        state = SessionState.from_config(load_config(), input_path=Path(minimal_epub_path), output_dir=tmp_path / "out")
+        app = StetApp(state, client_factory=_FakeLLMClient)
+        async with app.run_test(size=(140, 48)) as pilot:
+            for stage, index, attempt in (
+                ("editing", 0, 1),
+                ("editing", 1, 1),
+                ("reviewing", 0, 1),
+                ("accepted", 1, 1),
+                ("fidelity", 0, 1),
+                ("re_editing", 0, 2),
+                ("kept_original", 0, 3),
+            ):
+                app._handle_pipeline_event(
+                    PipelineEvent(stage, chapter_index=index, attempt=attempt, message="private")
+                )
+            await pilot.pause()
+            log = "\n".join(line.text for line in app.query_one("#log", RichLog).lines)
+            assert "Chapter 00 edited" in log and "Chapter 00 reviewed" in log
+            assert "Chapter 00 re-editing (2/3)" in log and "Chapter 00 kept original" in log
+            assert "Chapter 01 accepted" in log and "Chapter 01 reviewed" not in log
+            assert "private" not in log
 
     asyncio.run(scenario())
